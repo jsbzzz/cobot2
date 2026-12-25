@@ -13,8 +13,12 @@
 | [`docs/robot_task_design.md`](docs/robot_task_design.md) | `ArmStep`+`GripStep` 통일 프리미티브, 태스크 카탈로그, Fail-Hold 복구, `rosbag2_py` Raw MCAP 녹화/학습 확장 설계 |
 | `src/universal_seg_tools/` | 내재화한 범용 2D/3D 세그멘테이션 패키지 (`YOLOE`/`FastSAM` + `mask_to_3d_node`) |
 | `config/cyclonedds/` | IP 단편화 방지용 팀 공용 CycloneDDS 설정 및 대화형 스크립트 (`setup_cyclonedds.sh`) |
+| `config/zones.yaml` | 작업 공간 안전 경계(`AREA_X/Y`, `FLOOR_Z`), 관찰 자세 및 구역/정리 트레이 슬롯 설정 |
 | `m0609_arm.py`, `test_m0609_arm.py` | M0609 비동기 어댑터(RT 우선 + 서비스 폴백, CSV 기록) 및 GUI/Mock/CLI 테스터 |
 | `rg2_gripper.py`, `test_rg2_fork.py` | RG2 브링업 ROS 2 래퍼 및 fork 검증용 GUI/Mock/CLI 테스터 |
+| `robot_tasks.py`, `test_robot_tasks.py` | Wave 1 통일 프리미티브(`ArmStep`+`GripStep`)·`SkillRegistry`·Fail-Hold 복구 실행기 및 합동 Mock GUI/CLI 테스터 |
+| `bag_recorder.py` | `rosbag2_py` Raw MCAP 녹화(`debug`/`train` 프로필)·검사·선택 토픽 재발행·CSV 변환 도구 |
+| `tests/test_wave1_tasks.py` | Wave 1 단위 테스트 + ROS 2 합동 Mock & MCAP 왕복 E2E pytest 스위트 |
 
 > **하드웨어-소프트웨어 경계 안내**: 로봇·그리퍼 제어와 상태 조회는 기본적으로 브링업 ROS 인터페이스(`/dsr01/dsr_controller2/*`, `/onrobot/*`)를 통해 진행합니다. 만약 이 경계를 넘어 하위 통신(Modbus 등)을 직접 다뤄야 한다면, 충돌이나 시뮬·실기 호환성 영향을 고려해 **왜 필요한지 이유를 정리한 뒤 팀원과 먼저 상의해 주세요.**
 
