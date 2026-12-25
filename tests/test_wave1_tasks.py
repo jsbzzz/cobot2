@@ -17,7 +17,7 @@ from typing import List
 import numpy as np
 import pytest
 
-from m0609_arm import ArmForceExceeded
+from m0609_arm import ArmCanceled, ArmError, ArmForceExceeded
 from robot_tasks import (
     AllOf,
     AnyOf,
@@ -32,11 +32,14 @@ from robot_tasks import (
     GraspTarget,
     GripStep,
     HoldCurrent,
+    RG2LegacyAdapter,
     ReachPose,
     StepObservation,
+    StopFlags,
     TargetJoints,
     TargetPose,
     TaskCommand,
+    TaskExecutionError,
     TaskExecutor,
     TaskPhase,
     TaskStatus,
@@ -49,6 +52,8 @@ from robot_tasks import (
     compute_place_on_object_pose,
     load_zone_config,
     resolve_constraints,
+    resolve_stop_decision,
+    stop_flags_to_names,
 )
 
 
@@ -458,7 +463,412 @@ def test_place_on_object_and_tidy_slots_and_lookout():
 
 
 # ---------------------------------------------------------------------------
-# 5. ROS 2 합동 Mock E2E + Raw MCAP 녹화/검사/CSV/재발행 통합 테스트
+# 5. StopFlags 비트마스크 · 상태 전이 시퀀스 · 단계별 중단 매트릭스 · 엣지 케이스
+# ---------------------------------------------------------------------------
+
+def _dedup_phases(events: List[ExecutionEvent]) -> List[TaskPhase]:
+    out: List[TaskPhase] = []
+    for ev in events:
+        if not out or out[-1] != ev.phase:
+            out.append(ev.phase)
+    return out
+
+
+def test_stop_flags_simultaneous_events_and_policy_table():
+    # 1) 순수 정책 결정 테이블 검증 (동시 발생 비트 전량 보존 + 안전 분기)
+    d1 = resolve_stop_decision(
+        StopFlags.CANCELED | StopFlags.SAFETY_FORCE,
+        [],
+        is_hold=False,
+        step_label="s1",
+        delta_norm=24.0,
+        safety_limit=20.0,
+    )
+    assert d1.is_fault and d1.should_stop_arm
+    assert d1.exception_kind == "ArmForceExceeded"
+    assert d1.flag_names == ["CANCELED", "SAFETY_FORCE"]
+
+    d2 = resolve_stop_decision(
+        StopFlags.CANCELED | StopFlags.ROBOT_FAULT,
+        [],
+        is_hold=False,
+        step_label="s2",
+        robot_state=5,
+    )
+    assert d2.is_fault and d2.exception_kind == "ArmError"
+    assert d2.flag_names == ["CANCELED", "ROBOT_FAULT"]
+
+    d3 = resolve_stop_decision(
+        StopFlags.FORCE_TRIGGER | StopFlags.SAFETY_FORCE,
+        ["ForceExceed(z=24N)"],
+        is_hold=False,
+        step_label="s3",
+        delta_norm=24.0,
+        safety_limit=20.0,
+    )
+    assert d3.is_fault and d3.exception_kind == "ArmForceExceeded"
+    assert d3.flag_names == ["FORCE_TRIGGER", "SAFETY_FORCE"]
+
+    d4 = resolve_stop_decision(
+        StopFlags.REACHED | StopFlags.FORCE_TRIGGER,
+        ["ReachPose(...)", "ForceExceed(...)"],
+        is_hold=False,
+        step_label="s4",
+    )
+    assert not d4.is_fault and d4.should_stop_arm is True
+    assert d4.flag_names == ["REACHED", "FORCE_TRIGGER"]
+
+    d5 = resolve_stop_decision(
+        StopFlags.REACHED, ["ReachPose(...)"], is_hold=False, step_label="s5"
+    )
+    assert not d5.is_fault and d5.should_stop_arm is False
+
+    # 2) 실제 execute_arm_step()에서 같은 틱에 cancel + safety_force 동시 주입 -> 두 비트 모두 보존!
+    cfg = load_zone_config()
+    arm = _FakeArmBackend()
+    grip = _FakeGripperBackend()
+    ex = TaskExecutor(arm, grip, zone_config=cfg)
+    cancel_ev = threading.Event()
+    ticks = [0]
+
+    def _dual_fault_tick():
+        ticks[0] += 1
+        if ticks[0] == 2:
+            cancel_ev.set()
+            arm.force = np.array([0.0, 0.0, 26.0])
+
+    arm.on_tick = _dual_fault_tick
+    with pytest.raises(ArmForceExceeded) as exc_info:
+        ex.execute_arm_step(
+            ArmStep(
+                generator=TargetPose([400.0, 0.0, 150.0, 0.0, 180.0, 0.0], vel_mm_s=15.0),
+                termination=AnyOf(ReachPose(), ForceExceed("z", 8.0)),
+                constraints=Constraints(safety_max_force_n=20.0, workspace_bounds=cfg.bounds),
+                label="dual_fault",
+            ),
+            cancel_event=cancel_ev,
+        )
+    exc = exc_info.value
+    # 같은 틱에 FORCE_TRIGGER(26>=8) + CANCELED + SAFETY_FORCE(26>20) 3비트가 모두 보존됨!
+    assert exc.stop_flags == (
+        StopFlags.FORCE_TRIGGER | StopFlags.CANCELED | StopFlags.SAFETY_FORCE
+    )
+    assert exc.stop_flag_names == ["FORCE_TRIGGER", "CANCELED", "SAFETY_FORCE"]
+
+    # 3) 같은 틱에 ReachPose + ForceExceed 동시 충족 -> 정상 완료 + 두 비트 모두 보존!
+    arm.on_tick = None
+    arm.force = np.zeros(3)
+    arm.pose = [400.0, 0.0, 320.0, 0.0, 180.0, 0.0]
+    goal = [400.0, 0.0, 320.0, 0.0, 180.0, 0.0]  # 이미 목표 위치 -> settle 후 REACHED
+
+    def _force_at_settle():
+        if not arm.is_motion_busy():
+            arm.force = np.array([0.0, 0.0, 9.0])
+
+    arm.on_tick = _force_at_settle
+    out_dual_ok = ex.execute_arm_step(
+        ArmStep(
+            generator=TargetPose(goal, vel_mm_s=40.0),
+            termination=AnyOf(
+                ReachPose(settle_s=0.0, min_wait_s=0.0),
+                ForceExceed("z", 8.0),
+            ),
+            constraints=Constraints(safety_max_force_n=20.0, workspace_bounds=cfg.bounds),
+            label="dual_normal",
+        )
+    )
+    assert out_dual_ok.stop_flags == (StopFlags.REACHED | StopFlags.FORCE_TRIGGER)
+    assert out_dual_ok.stop_flag_names == ["REACHED", "FORCE_TRIGGER"]
+
+    # 4) HANDOVER에서 TERM_TIMEOUT과 EXTERNAL_SIGNAL이 같은 틱에 동시 켜지면 수령 의사로 정상 완료
+    arm.on_tick = None
+    arm.force = np.zeros(3)
+    confirm = threading.Event()
+    confirm.set()
+    res_tie = ex.run(
+        TaskCommand(
+            task_id="ho-tie",
+            action="HANDOVER",
+            target=_sample_cup(),
+            constraints={"handover_timeout_s": 0.0},
+        ),
+        confirm_event=confirm,
+    )
+    assert res_tie.status == TaskStatus.SUCCEEDED, res_tie
+    hold_step = [s for s in res_tie.step_history if s.label == "handover_hold_wait"][0]
+    assert StopFlags.EXTERNAL_SIGNAL in hold_step.stop_flags
+    assert StopFlags.TERM_TIMEOUT in hold_step.stop_flags
+
+
+def test_phase_transition_sequences_and_holding_invariants():
+    expected_full_flow = [
+        TaskPhase.PRECHECK,
+        TaskPhase.APPROACH,
+        TaskPhase.DESCEND,
+        TaskPhase.GRASP,
+        TaskPhase.LIFT,
+        TaskPhase.TRANSPORT,
+        TaskPhase.DELIVER,
+        TaskPhase.RELEASE,
+        TaskPhase.RETREAT,
+    ]
+    cfg = load_zone_config()
+
+    for action, extra_cmd in (
+        ("HANDOVER", {"release_mode": "immediate"}),
+        ("PLACE_AT", {}),
+        ("PLACE_ON_OBJECT", {"secondary_target": _sample_tray()}),
+        ("TIDY", {}),
+    ):
+        arm = _FakeArmBackend()
+        grip = _FakeGripperBackend(virtual_object_mm=55.0)
+        events: List[ExecutionEvent] = []
+        ex = TaskExecutor(arm, grip, zone_config=cfg, event_callback=events.append)
+
+        res = ex.run(
+            TaskCommand(task_id=f"seq-{action}", action=action, target=_sample_cup(), **extra_cmd)
+        )
+        assert res.status == TaskStatus.SUCCEEDED, (action, res)
+        assert _dedup_phases(events) == expected_full_flow, (action, _dedup_phases(events))
+
+        # 단계별 holding_object 불변식 검증:
+        # GRASP 이전/진입은 False, LIFT/TRANSPORT/DELIVER는 True, RETREAT는 False
+        by_phase = {}
+        for ev in events:
+            by_phase.setdefault(ev.phase, []).append(ev.holding_object)
+        assert all(h is False for h in by_phase[TaskPhase.PRECHECK])
+        assert all(h is False for h in by_phase[TaskPhase.APPROACH])
+        assert all(h is False for h in by_phase[TaskPhase.DESCEND])
+        assert all(h is True for h in by_phase[TaskPhase.LIFT])
+        assert all(h is True for h in by_phase[TaskPhase.TRANSPORT])
+        assert all(h is True for h in by_phase[TaskPhase.DELIVER])
+        assert all(h is False for h in by_phase[TaskPhase.RETREAT])
+
+    # RETURN_LOOKOUT 전이 검증
+    arm = _FakeArmBackend()
+    grip = _FakeGripperBackend()
+    events_lo: List[ExecutionEvent] = []
+    ex_lo = TaskExecutor(arm, grip, zone_config=cfg, event_callback=events_lo.append)
+    r_lo = ex_lo.run(TaskCommand(task_id="seq-lo", action="RETURN_LOOKOUT"))
+    assert r_lo.status == TaskStatus.SUCCEEDED
+    assert _dedup_phases(events_lo) == [TaskPhase.PRECHECK, TaskPhase.RETREAT]
+
+
+def test_abort_matrix_across_all_phases():
+    cfg = load_zone_config()
+
+    # 1) APPROACH 중 취소 -> holding=False
+    arm, grip = _FakeArmBackend(), _FakeGripperBackend(virtual_object_mm=55.0)
+    cancel = threading.Event()
+    ex = TaskExecutor(
+        arm,
+        grip,
+        zone_config=cfg,
+        event_callback=lambda ev: cancel.set() if ev.event == "move_to_approach" else None,
+    )
+    r = ex.run(TaskCommand(task_id="ab-app", action="PLACE_AT", target=_sample_cup()), cancel_event=cancel)
+    assert r.status == TaskStatus.CANCELED and r.phase == TaskPhase.APPROACH
+    assert r.holding_object is False and "CANCELED" in r.stop_flags
+
+    # 2) DESCEND 중 취소 -> holding=False
+    arm, grip = _FakeArmBackend(), _FakeGripperBackend(virtual_object_mm=55.0)
+    cancel = threading.Event()
+    ex = TaskExecutor(
+        arm,
+        grip,
+        zone_config=cfg,
+        event_callback=lambda ev: cancel.set() if ev.phase == TaskPhase.DESCEND else None,
+    )
+    r = ex.run(TaskCommand(task_id="ab-desc", action="PLACE_AT", target=_sample_cup()), cancel_event=cancel)
+    assert r.status == TaskStatus.CANCELED and r.phase == TaskPhase.DESCEND
+    assert r.holding_object is False
+
+    # 3) GRASP 도중 그리퍼 닫기 중 취소 -> gripper cancel + holding=False
+    arm, grip = _FakeArmBackend(), _FakeGripperBackend(virtual_object_mm=55.0)
+    cancel = threading.Event()
+    grip.on_move = lambda w: cancel.set() if w == 0.0 else None
+    ex = TaskExecutor(arm, grip, zone_config=cfg)
+    r = ex.run(TaskCommand(task_id="ab-grasp", action="PLACE_AT", target=_sample_cup()), cancel_event=cancel)
+    assert r.status == TaskStatus.CANCELED and r.phase == TaskPhase.GRASP
+    assert r.holding_object is False and grip.cancel_calls >= 1
+
+    # 4) LIFT 중 비상 충돌 외력(25 N > 20 N) -> FORCE_EXCEEDED + Fail-Hold (holding=True)
+    arm, grip = _FakeArmBackend(), _FakeGripperBackend(virtual_object_mm=55.0)
+    in_lift = [False]
+    lift_ticks = [0]
+
+    def _lift_ev(ev: ExecutionEvent):
+        if ev.phase == TaskPhase.LIFT:
+            in_lift[0] = True
+
+    def _lift_tick():
+        if in_lift[0]:
+            lift_ticks[0] += 1
+            if lift_ticks[0] == 2:
+                arm.force = np.array([0.0, 0.0, 25.0])
+
+    arm.on_tick = _lift_tick
+    ex = TaskExecutor(arm, grip, zone_config=cfg, event_callback=_lift_ev)
+    r = ex.run(TaskCommand(task_id="ab-lift-f", action="PLACE_AT", target=_sample_cup()))
+    assert r.status == TaskStatus.FAILED and r.error_code == "FORCE_EXCEEDED"
+    assert r.phase == TaskPhase.LIFT and r.holding_object is True
+    assert grip.is_holding() is True and "SAFETY_FORCE" in r.stop_flags
+
+    # 5) TRANSPORT 중 제어기 이상(state=5 SAFE_STOP) -> ARM_ERROR + Fail-Hold (holding=True)
+    arm, grip = _FakeArmBackend(), _FakeGripperBackend(virtual_object_mm=55.0)
+    in_tr = [False]
+
+    def _tr_ev(ev: ExecutionEvent):
+        if ev.phase == TaskPhase.TRANSPORT:
+            in_tr[0] = True
+
+    def _tr_tick():
+        if in_tr[0]:
+            arm.robot_state = 5  # SAFE_STOP
+
+    arm.on_tick = _tr_tick
+    ex = TaskExecutor(arm, grip, zone_config=cfg, event_callback=_tr_ev)
+    r = ex.run(TaskCommand(task_id="ab-tr-fault", action="HANDOVER", target=_sample_cup()))
+    assert r.status == TaskStatus.FAILED and r.error_code == "ARM_ERROR"
+    assert r.phase == TaskPhase.TRANSPORT and r.holding_object is True
+    assert grip.is_holding() is True and "ROBOT_FAULT" in r.stop_flags
+
+    # 6) DELIVER(하강 소프트 터치) 중 비상 외력(25 N) -> FORCE_TRIGGER + SAFETY_FORCE 동시 기록 + Fail-Hold
+    arm, grip = _FakeArmBackend(), _FakeGripperBackend(virtual_object_mm=55.0)
+    in_del = [False]
+    del_ticks = [0]
+
+    def _del_ev(ev: ExecutionEvent):
+        if ev.phase == TaskPhase.DELIVER:
+            in_del[0] = True
+
+    def _del_tick():
+        if in_del[0]:
+            del_ticks[0] += 1
+            if del_ticks[0] == 2:
+                arm.force = np.array([0.0, 0.0, 25.0])
+
+    arm.on_tick = _del_tick
+    ex = TaskExecutor(arm, grip, zone_config=cfg, event_callback=_del_ev)
+    r = ex.run(TaskCommand(task_id="ab-del-crash", action="PLACE_AT", target=_sample_cup()))
+    assert r.status == TaskStatus.FAILED and r.error_code == "FORCE_EXCEEDED"
+    assert r.phase == TaskPhase.DELIVER and r.holding_object is True
+    assert "FORCE_TRIGGER" in r.stop_flags and "SAFETY_FORCE" in r.stop_flags
+
+
+def test_arm_step_edge_cases_and_legacy_rg2_adapter():
+    cfg = load_zone_config()
+    arm = _FakeArmBackend()
+    grip = _FakeGripperBackend()
+    ex = TaskExecutor(arm, grip, zone_config=cfg)
+
+    # 1) ControllerType.COMPLIANCE / SERVO_STREAM -> NOT_IMPLEMENTED
+    for ctrl in (ControllerType.COMPLIANCE, ControllerType.SERVO_STREAM):
+        with pytest.raises(TaskExecutionError) as e_ctrl:
+            ex.execute_arm_step(
+                ArmStep(generator=HoldCurrent(), termination=Timeout(0.1), controller=ctrl, label="ctrl_ni")
+            )
+        assert e_ctrl.value.error_code == "NOT_IMPLEMENTED"
+
+    # 2) relative=True TargetPose & TargetJoints
+    arm.pose = [400.0, 0.0, 300.0, 0.0, 180.0, 0.0]
+    out_rp = ex.execute_arm_step(
+        ArmStep(
+            generator=TargetPose([20.0, -10.0, 15.0, 0.0, 0.0, 0.0], relative=True, vel_mm_s=120.0),
+            termination=ReachPose(settle_s=0.05, min_wait_s=0.05),
+            constraints=Constraints(workspace_bounds=cfg.bounds),
+            label="rel_pose",
+        )
+    )
+    assert math.isclose(out_rp.final_pose[0], 420.0, abs_tol=1.0)
+    assert math.isclose(out_rp.final_pose[1], -10.0, abs_tol=1.0)
+    assert math.isclose(out_rp.final_pose[2], 315.0, abs_tol=1.0)
+    assert out_rp.stop_flags == StopFlags.REACHED
+
+    arm.joints = [0.0, 0.0, 90.0, 0.0, 90.0, 0.0]
+    out_rj = ex.execute_arm_step(
+        ArmStep(
+            generator=TargetJoints([10.0, -5.0, 0.0, 0.0, 0.0, 0.0], relative=True, vel_deg_s=120.0),
+            termination=ReachPose(settle_s=0.05, min_wait_s=0.05),
+            constraints=Constraints(workspace_bounds=cfg.bounds),
+            label="rel_joints",
+        )
+    )
+    assert math.isclose(out_rj.final_joints[0], 10.0, abs_tol=1.0)
+    assert math.isclose(out_rj.final_joints[1], -5.0, abs_tol=1.0)
+
+    # 3) SHORT_STOP: 목표까지 크게 남긴 채 강제 정지 -> ArmError + SHORT_STOP 비트
+    ticks = [0]
+
+    def _stall_early():
+        ticks[0] += 1
+        if ticks[0] == 2:
+            arm._target_pose = None
+            arm.robot_state = 1
+
+    arm.on_tick = _stall_early
+    with pytest.raises(ArmError) as e_ss:
+        ex.execute_arm_step(
+            ArmStep(
+                generator=TargetPose([550.0, 0.0, 315.0, 0.0, 180.0, 0.0], vel_mm_s=20.0),
+                termination=ReachPose(settle_s=0.25, min_wait_s=0.15),
+                constraints=Constraints(workspace_bounds=cfg.bounds),
+                label="short_stop_case",
+                poll_dt_s=0.02,
+            )
+        )
+    assert StopFlags.SHORT_STOP in getattr(e_ss.value, "stop_flags", StopFlags.NONE)
+
+    # 4) STEP_TIMEOUT: timeout_s 내에 도달 불가 -> ArmError + STEP_TIMEOUT 비트
+    arm.on_tick = None
+    with pytest.raises(ArmError) as e_to:
+        ex.execute_arm_step(
+            ArmStep(
+                generator=TargetPose([600.0, 0.0, 315.0, 0.0, 180.0, 0.0], vel_mm_s=5.0),
+                termination=ReachPose(),
+                constraints=Constraints(workspace_bounds=cfg.bounds),
+                label="step_timeout_case",
+                timeout_s=0.05,
+                poll_dt_s=0.01,
+            )
+        )
+    assert StopFlags.STEP_TIMEOUT in getattr(e_to.value, "stop_flags", StopFlags.NONE)
+
+    # 5) RG2LegacyAdapter (무수정 rg2_gripper.RG2Gripper 호환 경로) 단위 검증
+    class _DummyLegacyRG2:
+        def __init__(self, obj_w):
+            self.obj_w = obj_w
+            self.w = 110.0
+
+        def move_to_width(self, width_mm, wait=True, timeout=8.0):
+            if self.obj_w is not None and width_mm < self.obj_w:
+                self.w = self.obj_w
+            else:
+                self.w = width_mm
+            return self.w
+
+        def get_width_mm(self):
+            return self.w
+
+        def is_holding(self):
+            return 3.0 < self.w < 107.0
+
+    legacy_ok = RG2LegacyAdapter(_DummyLegacyRG2(obj_w=42.0))
+    fb = legacy_ok.move_to_width(0.0, force_n=12.0)
+    assert fb.grip_detected is True and fb.stalled is True and fb.source == "rg2_legacy_service"
+
+    legacy_empty = RG2LegacyAdapter(_DummyLegacyRG2(obj_w=None))
+    fb_empty = legacy_empty.move_to_width(0.0, force_n=12.0)
+    assert fb_empty.grip_detected is False and fb_empty.reached_goal is True
+
+    ev_c = threading.Event()
+    ev_c.set()
+    with pytest.raises(ArmCanceled):
+        legacy_ok.move_to_width(0.0, cancel_event=ev_c)
+
+
+# ---------------------------------------------------------------------------
+# 6. ROS 2 합동 Mock E2E + Raw MCAP 녹화/검사/CSV/재발행 통합 테스트
 # ---------------------------------------------------------------------------
 
 def test_ros2_combined_mock_e2e_and_mcap_roundtrip(tmp_path):

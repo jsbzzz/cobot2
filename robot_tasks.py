@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntFlag
 import math
 import os
 from pathlib import Path
@@ -79,6 +79,172 @@ class ControllerType(str, Enum):
     POSITION = "POSITION"           # 1차: amovel / amovej (sync_type=1)
     COMPLIANCE = "COMPLIANCE"       # 2차 예약: TaskComplianceCtrl / SetDesiredForce
     SERVO_STREAM = "SERVO_STREAM"   # 2·3차 예약: servol_stream / speedl_stream
+
+
+class StopFlags(IntFlag):
+    """단일 제어 틱에서 동시 발생할 수 있는 모든 종료·이상 원인을 누적하는 비트마스크."""
+
+    NONE = 0
+    # 정상 종료 비트 (Normal termination bits: 0..7)
+    REACHED = 1 << 0           # ReachPose / ReachJoints 목표 도달
+    FORCE_TRIGGER = 1 << 1     # ForceExceed 정상 접촉·당김 감지
+    EXTERNAL_SIGNAL = 1 << 2   # ExternalSignal 외부 확인 시그널
+    TERM_TIMEOUT = 1 << 3      # Termination.Timeout 대기 시간 만료
+
+    # 이상 / 중단 비트 (Fault / abort bits: 8..15)
+    CANCELED = 1 << 8          # 사용자 cancel_event 중단
+    SAFETY_FORCE = 1 << 9      # Constraints.safety_max_force_n 초과 (비상 정지)
+    ROBOT_FAULT = 1 << 10      # 제어기 비정상 상태 (state not in (1, 2))
+    SHORT_STOP = 1 << 11       # 목표 미도달 조기 정지
+    STEP_TIMEOUT = 1 << 12     # ArmStep 안전 시간 초과
+
+
+NORMAL_STOP_MASK = (
+    StopFlags.REACHED
+    | StopFlags.FORCE_TRIGGER
+    | StopFlags.EXTERNAL_SIGNAL
+    | StopFlags.TERM_TIMEOUT
+)
+FAULT_STOP_MASK = (
+    StopFlags.CANCELED
+    | StopFlags.SAFETY_FORCE
+    | StopFlags.ROBOT_FAULT
+    | StopFlags.SHORT_STOP
+    | StopFlags.STEP_TIMEOUT
+)
+
+_STOP_FLAG_ORDER: Tuple[StopFlags, ...] = (
+    StopFlags.REACHED,
+    StopFlags.FORCE_TRIGGER,
+    StopFlags.EXTERNAL_SIGNAL,
+    StopFlags.TERM_TIMEOUT,
+    StopFlags.CANCELED,
+    StopFlags.SAFETY_FORCE,
+    StopFlags.ROBOT_FAULT,
+    StopFlags.SHORT_STOP,
+    StopFlags.STEP_TIMEOUT,
+)
+
+
+def stop_flags_to_names(flags: StopFlags) -> List[str]:
+    """켜진 개별 `StopFlags` 비트 이름 목록을 결정적 순서로 반환합니다."""
+    return [bit.name for bit in _STOP_FLAG_ORDER if (flags & bit) and bit.name]
+
+
+@dataclass(frozen=True)
+class StopDecision:
+    """수집된 `StopFlags` 비트마스크에 대한 단일 판정·행동 결정 결과."""
+
+    flags: StopFlags
+    flag_names: List[str]
+    is_fault: bool
+    should_stop_arm: bool
+    exception_kind: str        # "" | "ArmError" | "ArmForceExceeded" | "ArmCanceled"
+    error_code: str            # "" | "ARM_ERROR" | "FORCE_EXCEEDED" | "CANCELED"
+    message: str
+    terminated_by: str
+
+
+def resolve_stop_decision(
+    flags: StopFlags,
+    reasons: Sequence[str],
+    *,
+    is_hold: bool,
+    step_label: str,
+    robot_state: int = 1,
+    delta_norm: float = 0.0,
+    safety_limit: float = 0.0,
+    short_stop_detail: str = "",
+    limit_s: float = 0.0,
+) -> StopDecision:
+    """누적된 `StopFlags` 전체를 받아 정상 완료 vs 비상/중단 행동을 단일 지점에서 결정합니다.
+
+    불변식:
+      - `FAULT_STOP_MASK` 비트가 하나라도 켜져 있으면 정상 종료 비트와 동시 발생했더라도
+        무조건 `is_fault=True` 및 `should_stop_arm=True`로 안전 분기합니다.
+      - 이상 비트 간 주 예외 대표 선택은 하드웨어 안전 심각도 순
+        (`ROBOT_FAULT > SAFETY_FORCE > CANCELED > SHORT_STOP > STEP_TIMEOUT`)을 따르되,
+        동시에 켜진 모든 비트는 `flag_names`로 빠짐없이 보존합니다.
+    """
+    names = stop_flags_to_names(flags)
+    tag = f" [flags={'|'.join(names)}]" if len(names) > 1 else ""
+
+    if flags & FAULT_STOP_MASK:
+        if flags & StopFlags.ROBOT_FAULT:
+            sname = ROBOT_STATE_NAMES.get(robot_state, str(robot_state))
+            return StopDecision(
+                flags=flags,
+                flag_names=names,
+                is_fault=True,
+                should_stop_arm=True,
+                exception_kind="ArmError",
+                error_code="ARM_ERROR",
+                message=f"로봇이 비정상 상태입니다 (state={robot_state}/{sname}).{tag}",
+                terminated_by="",
+            )
+        if flags & StopFlags.SAFETY_FORCE:
+            return StopDecision(
+                flags=flags,
+                flag_names=names,
+                is_fault=True,
+                should_stop_arm=True,
+                exception_kind="ArmForceExceeded",
+                error_code="FORCE_EXCEEDED",
+                message=(
+                    f"안전 외력 상한 초과로 비상 정지했습니다 "
+                    f"({delta_norm:.1f} N > {safety_limit:.1f} N).{tag}"
+                ),
+                terminated_by="",
+            )
+        if flags & StopFlags.CANCELED:
+            return StopDecision(
+                flags=flags,
+                flag_names=names,
+                is_fault=True,
+                should_stop_arm=True,
+                exception_kind="ArmCanceled",
+                error_code="CANCELED",
+                message=f"ArmStep({step_label}) 실행 중 사용자 취소 요청이 접수되었습니다.{tag}",
+                terminated_by="",
+            )
+        if flags & StopFlags.SHORT_STOP:
+            return StopDecision(
+                flags=flags,
+                flag_names=names,
+                is_fault=True,
+                should_stop_arm=True,
+                exception_kind="ArmError",
+                error_code="ARM_ERROR",
+                message=(
+                    short_stop_detail
+                    or f"ArmStep({step_label})이 목표에 도달하지 못한 채 멈췄습니다."
+                ) + tag,
+                terminated_by="",
+            )
+        return StopDecision(
+            flags=flags,
+            flag_names=names,
+            is_fault=True,
+            should_stop_arm=True,
+            exception_kind="ArmError",
+            error_code="ARM_ERROR",
+            message=f"ArmStep({step_label}) 실행 시간이 초과되었습니다 ({limit_s:.1f} s).{tag}",
+            terminated_by="",
+        )
+
+    # 정상 종료 비트만 켜진 경우 (`NORMAL_STOP_MASK`)
+    should_stop = (not is_hold) and (flags != StopFlags.REACHED)
+    term_str = " | ".join(reasons) if reasons else "|".join(names)
+    return StopDecision(
+        flags=flags,
+        flag_names=names,
+        is_fault=False,
+        should_stop_arm=should_stop,
+        exception_kind="",
+        error_code="",
+        message="",
+        terminated_by=term_str,
+    )
 
 
 class TaskExecutionError(RuntimeError):
@@ -566,6 +732,8 @@ class StepOutcome:
     final_width_mm: Optional[float] = None
     grip_detected: Optional[bool] = None
     max_force_delta_n: float = 0.0
+    stop_flags: StopFlags = StopFlags.NONE
+    stop_flag_names: List[str] = field(default_factory=list)
     command_summary: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -579,6 +747,8 @@ class StepOutcome:
             "final_width_mm": self.final_width_mm,
             "grip_detected": self.grip_detected,
             "max_force_delta_n": round(self.max_force_delta_n, 3),
+            "stop_flags": int(self.stop_flags),
+            "stop_flag_names": list(self.stop_flag_names),
             "command_summary": dict(self.command_summary),
         }
 
@@ -596,6 +766,7 @@ class TaskResult:
     message: str = ""
     recovery_hint: str = ""
     duration_s: float = 0.0
+    stop_flags: List[str] = field(default_factory=list)
     step_history: List[StepOutcome] = field(default_factory=list)
     bag_path: Optional[str] = None
 
@@ -610,6 +781,7 @@ class TaskResult:
             "message": self.message,
             "recovery_hint": self.recovery_hint,
             "duration_s": round(self.duration_s, 4),
+            "stop_flags": list(self.stop_flags),
             "step_history": [s.to_dict() for s in self.step_history],
             "bag_path": self.bag_path,
         }
@@ -723,6 +895,8 @@ class StepObservation:
 class Termination(ABC):
     """`ArmStep` 정상 완료 조건 인터페이스."""
 
+    flag: StopFlags = StopFlags.NONE
+
     def reset(self) -> None:
         pass
 
@@ -730,6 +904,13 @@ class Termination(ABC):
     def check(self, obs: StepObservation) -> Optional[str]:
         """조건 충족 시 사유 문자열 반환, 미충족 시 `None`."""
         ...
+
+    def evaluate(self, obs: StepObservation) -> Tuple[StopFlags, List[str]]:
+        """충족된 `StopFlags` 비트와 사유 목록을 반환합니다 (동시 다중 조건 수집용)."""
+        reason = self.check(obs)
+        if reason is None:
+            return StopFlags.NONE, []
+        return self.flag, [reason]
 
     @abstractmethod
     def describe(self) -> dict:
@@ -745,6 +926,7 @@ class ReachPose(Termination):
     joint_tol_deg: float = 1.5
     settle_s: float = 0.25
     min_wait_s: float = 0.15
+    flag: StopFlags = field(default=StopFlags.REACHED, init=False, repr=False)
 
     def check(self, obs: StepObservation) -> Optional[str]:
         if obs.busy or obs.quiet_s < self.settle_s or obs.elapsed_s < self.min_wait_s:
@@ -794,6 +976,8 @@ class ForceExceed(Termination):
       - `"x" | "y" | "z"`: 해당 축 절대값 `|ΔF_axis| >= threshold_n` (반력 부호 무관 축 접촉 감지)
       - `(vx, vy, vz)` 3D 벡터: 정규화 단위벡터 `û` 방향 투영 `dot(ΔF, û) >= threshold_n`
     """
+
+    flag: StopFlags = StopFlags.FORCE_TRIGGER
 
     def __init__(
         self,
@@ -867,6 +1051,8 @@ class ForceExceed(Termination):
 class ExternalSignal(Termination):
     """음성 확인·UI 버튼 등 상위 HRI 이벤트를 추상화한 외부 정상 종료 조건."""
 
+    flag: StopFlags = StopFlags.EXTERNAL_SIGNAL
+
     def __init__(
         self,
         signal: Union[threading.Event, Callable[[], bool]],
@@ -886,6 +1072,8 @@ class ExternalSignal(Termination):
 class Timeout(Termination):
     """지정 시간 경과 시 종료 조건 (예: `HoldCurrent` 대기 상한)."""
 
+    flag: StopFlags = StopFlags.TERM_TIMEOUT
+
     def __init__(self, seconds: float):
         self.seconds = max(0.0, float(seconds))
 
@@ -899,7 +1087,7 @@ class Timeout(Termination):
 
 
 class AnyOf(Termination):
-    """복수 종료 조건 중 하나라도 충족되면 즉시 정상 종료."""
+    """복수 종료 조건 중 하나라도 충족되면 정상 종료 (같은 틱에 동시 충족된 모든 비트 누적)."""
 
     def __init__(self, *conditions: Termination):
         if not conditions:
@@ -910,19 +1098,26 @@ class AnyOf(Termination):
         for cond in self.conditions:
             cond.reset()
 
-    def check(self, obs: StepObservation) -> Optional[str]:
+    def evaluate(self, obs: StepObservation) -> Tuple[StopFlags, List[str]]:
+        flags = StopFlags.NONE
+        reasons: List[str] = []
         for cond in self.conditions:
-            reason = cond.check(obs)
-            if reason is not None:
-                return reason
-        return None
+            f, rs = cond.evaluate(obs)
+            if f != StopFlags.NONE or rs:
+                flags |= f
+                reasons.extend(rs)
+        return flags, reasons
+
+    def check(self, obs: StepObservation) -> Optional[str]:
+        _, reasons = self.evaluate(obs)
+        return " | ".join(reasons) if reasons else None
 
     def describe(self) -> dict:
         return {"type": "AnyOf", "conditions": [c.describe() for c in self.conditions]}
 
 
 class AllOf(Termination):
-    """복수 종료 조건이 모두 충족되면 정상 종료."""
+    """복수 종료 조건이 모두 충족되면 정상 종료 (모든 하위 비트 합집합 반환)."""
 
     def __init__(self, *conditions: Termination):
         if not conditions:
@@ -933,14 +1128,20 @@ class AllOf(Termination):
         for cond in self.conditions:
             cond.reset()
 
-    def check(self, obs: StepObservation) -> Optional[str]:
-        reasons = []
+    def evaluate(self, obs: StepObservation) -> Tuple[StopFlags, List[str]]:
+        flags = StopFlags.NONE
+        reasons: List[str] = []
         for cond in self.conditions:
-            r = cond.check(obs)
-            if r is None:
-                return None
-            reasons.append(r)
-        return "AllOf(" + " & ".join(reasons) + ")"
+            f, rs = cond.evaluate(obs)
+            if f == StopFlags.NONE and not rs:
+                return StopFlags.NONE, []
+            flags |= f
+            reasons.extend(rs)
+        return flags, ["AllOf(" + " & ".join(reasons) + ")"]
+
+    def check(self, obs: StepObservation) -> Optional[str]:
+        _, reasons = self.evaluate(obs)
+        return reasons[0] if reasons else None
 
     def describe(self) -> dict:
         return {"type": "AllOf", "conditions": [c.describe() for c in self.conditions]}
@@ -1765,19 +1966,17 @@ class TaskExecutor:
                 self.arm.spin_once(step.poll_dt_s)
                 now = time.monotonic()
 
-                # 1) 사용자 취소 최우선 확인
-                if cancel_event is not None and cancel_event.is_set():
-                    self._safe_stop_arm()
-                    raise ArmCanceled(f"ArmStep({step.label}) 실행 중 사용자 취소 요청이 접수되었습니다.")
+                # --- 1단계: 단일 틱 내 모든 종료·이상 조건을 단락 없이 StopFlags 비트마스크로 수집 ---
+                flags = StopFlags.NONE
+                reasons: List[str] = []
 
-                # 2) 로봇 제어기 상태 이상 확인
+                if cancel_event is not None and cancel_event.is_set():
+                    flags |= StopFlags.CANCELED
+
                 state = self.arm.get_robot_state()
                 if state not in (1, 2):
-                    self._safe_stop_arm()
-                    sname = ROBOT_STATE_NAMES.get(state, str(state))
-                    raise ArmError(f"로봇이 비정상 상태입니다 (state={state}/{sname}).")
+                    flags |= StopFlags.ROBOT_FAULT
 
-                # 3) 하드 안전 외력 상한 (비상 정지) — 정상 종료 ForceExceed보다 항상 먼저 평가!
                 cur_force = np.asarray(self.arm.get_tool_force(ref=ref), dtype=np.float64)
                 delta_norm = force_delta_norm(cur_force, base_force)
                 if delta_norm > max_delta_seen:
@@ -1785,14 +1984,8 @@ class TaskExecutor:
                 if hasattr(self.arm, "update_force_delta"):
                     self.arm.update_force_delta(delta_norm)
                 if safety_limit > 0.0 and delta_norm > safety_limit:
-                    self._safe_stop_arm()
-                    raise ArmForceExceeded(
-                        delta_norm,
-                        safety_limit,
-                        f"안전 외력 상한 초과로 비상 정지했습니다 ({delta_norm:.1f} N > {safety_limit:.1f} N).",
-                    )
+                    flags |= StopFlags.SAFETY_FORCE
 
-                # 4) 현재 위치 / 정지 안정화 시간 갱신
                 here_pose: Optional[List[float]] = None
                 here_joints: Optional[List[float]] = None
                 busy = False
@@ -1826,43 +2019,75 @@ class TaskExecutor:
                     robot_state=state,
                 )
 
-                # 5) 정상 종료 조건 평가 (`ReachPose`, `ForceExceed`, `ExternalSignal`, `Timeout`, `AnyOf`)
-                reason = step.termination.check(obs)
-                if reason is not None:
-                    # ForceExceed나 ExternalSignal 등 이동 중 조기 정상 완료 시 깔끔히 감속 정지
-                    if not is_hold and not reason.startswith("Reach"):
+                term_flags, term_reasons = step.termination.evaluate(obs)
+                flags |= term_flags
+                reasons.extend(term_reasons)
+
+                short_stop_detail = ""
+                if (
+                    not is_hold
+                    and not (flags & StopFlags.REACHED)
+                    and not busy
+                    and (now - quiet_since >= 0.45)
+                    and (now - begin >= 0.35)
+                ):
+                    flags |= StopFlags.SHORT_STOP
+                    if goal_pose is not None and here_pose is not None:
+                        left_mm, left_deg = pose_gap(here_pose, goal_pose)
+                        short_stop_detail = (
+                            f"ArmStep({step.label})이 목표까지 {left_mm:.1f} mm, {left_deg:.1f}도 남기고 멈췄습니다."
+                        )
+                    elif goal_joints is not None and here_joints is not None:
+                        left_deg = joint_gap(here_joints, goal_joints)
+                        short_stop_detail = (
+                            f"ArmStep({step.label})이 목표 관절각까지 {left_deg:.1f}도 남기고 멈췄습니다."
+                        )
+
+                if now > deadline:
+                    flags |= StopFlags.STEP_TIMEOUT
+
+                # --- 2단계: 수집된 비트마스크 전체를 단일 정책 함수로 판정·분기 ---
+                if flags != StopFlags.NONE:
+                    decision = resolve_stop_decision(
+                        flags,
+                        reasons,
+                        is_hold=is_hold,
+                        step_label=step.label,
+                        robot_state=state,
+                        delta_norm=delta_norm,
+                        safety_limit=safety_limit,
+                        short_stop_detail=short_stop_detail,
+                        limit_s=limit_s,
+                    )
+                    if decision.should_stop_arm:
                         self._safe_stop_arm()
                     self.arm.moving = False
+
+                    if decision.is_fault:
+                        if decision.exception_kind == "ArmForceExceeded":
+                            exc: Exception = ArmForceExceeded(
+                                delta_norm, safety_limit, decision.message
+                            )
+                        elif decision.exception_kind == "ArmCanceled":
+                            exc = ArmCanceled(decision.message)
+                        else:
+                            exc = ArmError(decision.message)
+                        setattr(exc, "stop_flags", decision.flags)
+                        setattr(exc, "stop_flag_names", list(decision.flag_names))
+                        raise exc
+
                     return StepOutcome(
                         step_type="ArmStep",
                         label=step.label,
-                        terminated_by=reason,
+                        terminated_by=decision.terminated_by,
                         duration_s=now - begin,
                         final_pose=here_pose,
                         final_joints=here_joints,
                         max_force_delta_n=max_delta_seen,
+                        stop_flags=decision.flags,
+                        stop_flag_names=list(decision.flag_names),
                         command_summary=cmd_summary,
                     )
-
-                # 6) 목표 미도달 조기 정지(Short-stop) 감지 (`HoldCurrent` 제외)
-                if not is_hold and not busy and (now - quiet_since >= 0.45) and (now - begin >= 0.35):
-                    if goal_pose is not None and here_pose is not None:
-                        left_mm, left_deg = pose_gap(here_pose, goal_pose)
-                        self._safe_stop_arm()
-                        raise ArmError(
-                            f"ArmStep({step.label})이 목표까지 {left_mm:.1f} mm, {left_deg:.1f}도 남기고 멈췄습니다."
-                        )
-                    if goal_joints is not None and here_joints is not None:
-                        left_deg = joint_gap(here_joints, goal_joints)
-                        self._safe_stop_arm()
-                        raise ArmError(
-                            f"ArmStep({step.label})이 목표 관절각까지 {left_deg:.1f}도 남기고 멈췄습니다."
-                        )
-
-                # 7) 안전 시간 초과
-                if now > deadline:
-                    self._safe_stop_arm()
-                    raise ArmError(f"ArmStep({step.label}) 실행 시간이 초과되었습니다 ({limit_s:.1f} s).")
         finally:
             self.arm.moving = False
 
@@ -2254,12 +2479,18 @@ class TaskExecutor:
 
         except ArmCanceled as exc:
             # Fail-Hold 불변식: 중단 시 팔은 이미 정지, 그리퍼는 열지 않고 파지 상태 유지!
+            flag_names = list(getattr(exc, "stop_flag_names", ["CANCELED"]))
             hint = self._build_recovery_hint(ctx.phase, ctx.holding_object, "CANCELED")
             self._emit_event(
                 ctx,
                 ctx.phase,
                 "task_canceled",
-                {"error_code": "CANCELED", "fail_hold": ctx.holding_object, "message": str(exc)},
+                {
+                    "error_code": "CANCELED",
+                    "fail_hold": ctx.holding_object,
+                    "stop_flags": flag_names,
+                    "message": str(exc),
+                },
             )
             return TaskResult(
                 task_id=command.task_id,
@@ -2271,17 +2502,24 @@ class TaskExecutor:
                 message=str(exc),
                 recovery_hint=hint,
                 duration_s=time.monotonic() - started,
+                stop_flags=flag_names,
                 step_history=ctx.step_history,
                 bag_path=bag_path,
             )
 
         except ArmForceExceeded as exc:
+            flag_names = list(getattr(exc, "stop_flag_names", ["SAFETY_FORCE"]))
             hint = self._build_recovery_hint(ctx.phase, ctx.holding_object, "FORCE_EXCEEDED")
             self._emit_event(
                 ctx,
                 ctx.phase,
                 "task_failed",
-                {"error_code": "FORCE_EXCEEDED", "delta_n": exc.delta_n, "limit_n": exc.limit_n},
+                {
+                    "error_code": "FORCE_EXCEEDED",
+                    "delta_n": exc.delta_n,
+                    "limit_n": exc.limit_n,
+                    "stop_flags": flag_names,
+                },
             )
             return TaskResult(
                 task_id=command.task_id,
@@ -2293,11 +2531,13 @@ class TaskExecutor:
                 message=str(exc),
                 recovery_hint=hint,
                 duration_s=time.monotonic() - started,
+                stop_flags=flag_names,
                 step_history=ctx.step_history,
                 bag_path=bag_path,
             )
 
         except TaskExecutionError as exc:
+            flag_names = list(getattr(exc, "stop_flag_names", []))
             hint = exc.recovery_hint or self._build_recovery_hint(
                 ctx.phase, ctx.holding_object, exc.error_code
             )
@@ -2305,7 +2545,7 @@ class TaskExecutor:
                 ctx,
                 ctx.phase,
                 "task_failed",
-                {"error_code": exc.error_code, "message": str(exc)},
+                {"error_code": exc.error_code, "stop_flags": flag_names, "message": str(exc)},
             )
             return TaskResult(
                 task_id=command.task_id,
@@ -2317,6 +2557,7 @@ class TaskExecutor:
                 message=str(exc),
                 recovery_hint=hint,
                 duration_s=time.monotonic() - started,
+                stop_flags=flag_names,
                 step_history=ctx.step_history,
                 bag_path=bag_path,
             )
@@ -2341,9 +2582,13 @@ class TaskExecutor:
             )
 
         except ArmError as exc:
+            flag_names = list(getattr(exc, "stop_flag_names", []))
             hint = self._build_recovery_hint(ctx.phase, ctx.holding_object, "ARM_ERROR")
             self._emit_event(
-                ctx, ctx.phase, "task_failed", {"error_code": "ARM_ERROR", "message": str(exc)}
+                ctx,
+                ctx.phase,
+                "task_failed",
+                {"error_code": "ARM_ERROR", "stop_flags": flag_names, "message": str(exc)},
             )
             return TaskResult(
                 task_id=command.task_id,
@@ -2355,6 +2600,7 @@ class TaskExecutor:
                 message=str(exc),
                 recovery_hint=hint,
                 duration_s=time.monotonic() - started,
+                stop_flags=flag_names,
                 step_history=ctx.step_history,
                 bag_path=bag_path,
             )
@@ -2540,9 +2786,12 @@ def _skill_handover(executor: TaskExecutor, command: TaskCommand, ctx: _RunConte
         ctx.step_history.append(hold_outcome)
         release_reason = hold_outcome.terminated_by
 
-        # 불변식: 대기 타임아웃만 발생했다면 절대 물체를 놓지 않고 Fail-Hold로 안전 종료!
-        if release_reason.startswith("Timeout("):
-            raise TaskExecutionError(
+        # 불변식: 수령 트리거(당김/확인) 없이 타임아웃만 켜졌다면 절대 물체를 놓지 않고 Fail-Hold!
+        got_release_trigger = bool(
+            hold_outcome.stop_flags & (StopFlags.FORCE_TRIGGER | StopFlags.EXTERNAL_SIGNAL)
+        )
+        if (hold_outcome.stop_flags & StopFlags.TERM_TIMEOUT) and not got_release_trigger:
+            err = TaskExecutionError(
                 "HANDOVER_TIMEOUT",
                 f"핸드오버 수령 대기 시간이 초과되었습니다 ({ctx.constraints.handover_timeout_s:.1f} s).",
                 recovery_hint=(
@@ -2550,6 +2799,9 @@ def _skill_handover(executor: TaskExecutor, command: TaskCommand, ctx: _RunConte
                     "다시 전달을 시도하거나 안전 구역에 내려놓으세요."
                 ),
             )
+            setattr(err, "stop_flags", hold_outcome.stop_flags)
+            setattr(err, "stop_flag_names", list(hold_outcome.stop_flag_names))
+            raise err
 
     # 그리퍼 해제
     executor._emit_event(ctx, TaskPhase.RELEASE, "handover_release", {"trigger": release_reason})
@@ -2796,9 +3048,14 @@ class _FakeGripperBackend:
         self.holding: bool = False
         self.virtual_object_mm = virtual_object_mm
         self.last_force_n: float = 15.0
+        self.cancel_calls: int = 0
+        self.on_move: Optional[Callable[[float], None]] = None
 
     def move_to_width(self, width_mm, force_n=15.0, *, wait=True, cancel_event=None, timeout=8.0) -> GripFeedback:
+        if self.on_move is not None:
+            self.on_move(float(width_mm))
         if cancel_event is not None and cancel_event.is_set():
+            self.cancel_calls += 1
             raise ArmCanceled("그리퍼 취소")
         self.last_force_n = float(force_n)
         target_w = float(width_mm)
@@ -2811,7 +3068,7 @@ class _FakeGripperBackend:
         return GripFeedback(self.width_mm, False, True, False, effort_n=self.last_force_n, source="fake")
 
     def cancel(self) -> None:
-        pass
+        self.cancel_calls += 1
 
     def get_width_mm(self) -> Optional[float]:
         return self.width_mm
