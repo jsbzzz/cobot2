@@ -2,6 +2,22 @@
 1
 로봇 카메라 화면에서 물체를 찾고, 두산 M0609 로봇과 OnRobot RG2 그리퍼로 집어 올리는 코드입니다.
 
+## 문서 및 추가 구성
+
+| 경로 | 설명 |
+|---|---|
+| [`docs/system_architecture.md`](docs/system_architecture.md) | 보조공학 로봇팔 전체 시스템 아키텍처, 모듈 배치, 리스크, 단계별 로드맵 |
+| [`docs/onrobot_fork_plan.md`](docs/onrobot_fork_plan.md) | `onrobot-ros2` 드라이버 fork 설계안, 실기 테스트 계획, 팀 공유 절차 *(실기 검증 후 GitHub 공유 예정)* |
+| `src/universal_seg_tools/` | 내재화한 범용 2D/3D 세그멘테이션 패키지 (`YOLOE`/`FastSAM` + `mask_to_3d_node`) |
+| `config/cyclonedds/` | IP 단편화 방지용 팀 공용 CycloneDDS 설정 및 대화형 스크립트 (`setup_cyclonedds.sh`) |
+| `rg2_gripper.py` | 브링업 `/onrobot/*` ROS 2 서비스 기반 과도기용 RG2 래퍼 (`onrobot-ros2` fork 적용 후 단순화 예정) |
+
+> **하드웨어-소프트웨어 경계 안내**: 로봇·그리퍼 제어와 상태 조회는 기본적으로 브링업 ROS 인터페이스(`/dsr01/dsr_controller2/*`, `/onrobot/*`)를 통해 진행합니다. 만약 이 경계를 넘어 하위 통신(Modbus 등)을 직접 다뤄야 한다면, 충돌이나 시뮬·실기 호환성 영향을 고려해 **왜 필요한지 이유를 정리한 뒤 팀원과 먼저 상의해 주세요.**
+
+---
+
+## 기존 단일 스크립트 실행 구성
+
 | 파일 | 하는 일 | 로봇이 움직이나 |
 |---|---|---|
 | `live_click.py` | 카메라 화면에서 클릭한 물체의 이름을 찾고 계속 따라감 | 아니요 |
