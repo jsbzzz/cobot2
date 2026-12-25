@@ -47,6 +47,7 @@ from robot_tasks import (
     create_rg2_adapter,
     load_zone_config,
 )
+from virtual_scene_pub import VirtualScenePublisher
 
 
 def _configure_local_dds() -> None:
@@ -334,6 +335,12 @@ def run_gui(
         log(f"[{ev.phase.value:9s} | {hold_str}] {ev.event} {ev.detail if ev.detail else ''}")
 
     executor = TaskExecutor(arm, gripper, zone_config=cfg, event_callback=_on_exec_event)
+    scene_pub = VirtualScenePublisher(client_node, cfg, topic="/cobot2/virtual_scene")
+    default_secondary = GraspTarget(
+        name="tray", base_mm=[460.0, 140.0, 149.0], height_mm=50.0, width_mm=80.0
+    )
+    default_preset = presets[next(iter(presets.keys()))]
+    scene_pub.set_target(default_preset["target"], secondary=default_secondary)
 
     # 1) 실시간 상태 패널
     top = ttk.LabelFrame(root, text=f"실시간 로봇/그리퍼 상태 — {mode_tag}", padding=10)
@@ -356,6 +363,7 @@ def run_gui(
     record_var = tk.BooleanVar(value=True)
     profile_var = tk.StringVar(value=PROFILE_DEBUG)
     dart_var = tk.BooleanVar(value=False)
+    viz_var = tk.BooleanVar(value=True)
 
     r1 = ttk.Frame(cfg_frame)
     r1.pack(fill="x", pady=2)
@@ -383,6 +391,18 @@ def run_gui(
         r2, textvariable=profile_var, values=(PROFILE_DEBUG, PROFILE_TRAIN), state="readonly", width=8
     ).pack(side="left", padx=(4, 12))
     ttk.Checkbutton(r2, text="DART 오프셋 경유(±15mm)", variable=dart_var).pack(side="left", padx=4)
+    ttk.Checkbutton(r2, text="RViz 가상 씬 발행", variable=viz_var).pack(side="left", padx=(10, 4))
+    ttk.Button(
+        r2,
+        text="물체 씬 리셋",
+        command=lambda: (
+            scene_pub.set_target(
+                None if presets[preset_var.get()]["mock_obj_mm"] is None else presets[preset_var.get()]["target"],
+                secondary=default_secondary if action_var.get().startswith("PLACE_ON") else None,
+            ),
+            log("RViz 가상 씬 물체 위치 리셋"),
+        ),
+    ).pack(side="left", padx=4)
 
     def _run_task() -> None:
         with worker_lock:
@@ -418,11 +438,11 @@ def run_gui(
                     last_bag_dir[0] = bag_dir
                     log(f"MCAP 녹화 시작 ({prof}): {bag_dir}")
 
-                secondary = None
-                if raw_act == "PLACE_ON_OBJECT":
-                    secondary = GraspTarget(
-                        name="tray", base_mm=[460.0, 140.0, 149.0], height_mm=50.0, width_mm=80.0
-                    )
+                secondary = default_secondary if raw_act == "PLACE_ON_OBJECT" else None
+                scene_pub.set_target(
+                    None if p_info["mock_obj_mm"] is None else p_info["target"],
+                    secondary=secondary,
+                )
 
                 # Mock에서는 체감 테스트하기 편한 속도 사용
                 c_ov = {"travel_speed_mm_s": 80.0, "descend_speed_mm_s": 35.0} if dsr_mock is not None else None
@@ -575,6 +595,12 @@ def run_gui(
             f"TaskExecutor: {'RUNNING' if worker_busy[0] else 'IDLE'} | "
             f"holding={executor.holding_object} | tidy 빈 슬롯={avail}"
         )
+        if viz_var.get():
+            scene_pub.publish(
+                tcp_pose_mm=p,
+                holding=executor.holding_object,
+                tidy_slots_snapshot=executor.tidy_slots.snapshot(),
+            )
 
         while True:
             try:

@@ -12,12 +12,16 @@
 | [`docs/package_structure.md`](docs/package_structure.md) | 팀 4파트 분담, 브랜치·폴더 경계, 고정 데이터 계약(`GraspTarget`/`TaskCommand`/`TaskResult`) 및 패키지화 전략 |
 | [`docs/robot_task_design.md`](docs/robot_task_design.md) | `ArmStep`+`GripStep` 통일 프리미티브, 태스크 카탈로그, Fail-Hold 복구, `rosbag2_py` Raw MCAP 녹화/학습 확장 설계 |
 | [`docs/advanced_manipulation_roadmap.md`](docs/advanced_manipulation_roadmap.md) | Neo4j·온톨로지·3D 씬 그래프, MoveIt 2(통합 URDF/OctoMap), 6DoF 파지, Closed-loop 전환 조사 및 로드맵 |
+| [`docs/simulation_test_guide.md`](docs/simulation_test_guide.md) | 실기 전 3단계 가상 테스트 가이드 (RViz 가상 씬 · Gazebo Harmonic · Isaac Sim 5.1.0) |
 | `src/universal_seg_tools/` | 내재화한 범용 2D/3D 세그멘테이션 패키지 (`YOLOE`/`FastSAM` + `mask_to_3d_node`) |
 | `config/cyclonedds/` | IP 단편화 방지용 팀 공용 CycloneDDS 설정 및 대화형 스크립트 (`setup_cyclonedds.sh`) |
 | `config/zones.yaml` | 작업 공간 안전 경계(`AREA_X/Y`, `FLOOR_Z`), 관찰 자세 및 구역/정리 트레이 슬롯 설정 |
+| `config/rviz/virtual_scene.rviz` | `/cobot2/virtual_scene` 마커가 기본 활성화된 RViz 리허설 설정 |
+| `sim/gazebo/cobot2_tabletop.sdf` | Gazebo Harmonic(`gz sim` 8)용 `zones.yaml` 정합 테이블탑 월드 초안 |
 | `m0609_arm.py`, `test_m0609_arm.py` | M0609 비동기 어댑터(RT 우선 + 서비스 폴백, CSV 기록) 및 GUI/Mock/CLI 테스터 |
 | `rg2_gripper.py`, `test_rg2_fork.py` | RG2 브링업 ROS 2 래퍼 및 fork 검증용 GUI/Mock/CLI 테스터 |
 | `robot_tasks.py`, `test_robot_tasks.py` | Wave 1 통일 프리미티브(`ArmStep`+`GripStep`)·`StopFlags`·`SkillRegistry`·Fail-Hold 복구 실행기 및 합동 Mock GUI/CLI 테스터 |
+| `virtual_scene_pub.py` | `mode:=virtual` RViz용 작업대·구역·물체 `MarkerArray` 퍼블리셔 |
 | `task_executor_node.py` | Part 2(`/selected_object`)·Part 4(`/cobot2/task_command`·취소·복구 서비스) ↔ `TaskExecutor` ROS 2 통합 실행 노드 |
 | `bag_recorder.py` | `rosbag2_py` Raw MCAP 녹화(`debug`/`train` 프로필)·검사·선택 토픽 재발행·CSV 변환 도구 |
 | `tests/test_wave1_tasks.py` | Wave 1 단위 테스트 + ROS 2 합동 Mock & MCAP 왕복 E2E pytest 스위트 |
