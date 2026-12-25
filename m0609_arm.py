@@ -297,11 +297,20 @@ class M0609Arm:
 
     # ----- 내부 헬퍼 -----
 
-    def _spin_once(self, timeout_sec: float = 0.02) -> None:
+    def spin_once(self, timeout_sec: float = 0.02) -> None:
+        """단일 스핀 틱을 진행합니다 (`spin_fn` 주입 시 해당 함수 호출)."""
         if self._spin_fn is not None:
             self._spin_fn(timeout_sec)
         else:
             self._rclpy.spin_once(self.node, timeout_sec=timeout_sec)
+
+    def _spin_once(self, timeout_sec: float = 0.02) -> None:
+        self.spin_once(timeout_sec)
+
+    def update_force_delta(self, delta_n: Optional[float]) -> None:
+        """외부 실행기(ArmStep 등)가 계산한 외력 변화량(N)을 진단 스냅샷에 반영합니다."""
+        with self._lock:
+            self._last_force_delta = None if delta_n is None else float(delta_n)
 
     def _on_rt_msg(self, key: str, msg) -> None:
         now = time.monotonic()
@@ -510,6 +519,23 @@ class M0609Arm:
         self._note_fallback("check_motion")
         return int(self._call_service("check_motion", timeout=timeout).status)
 
+    def is_motion_busy(self) -> bool:
+        """현재 로봇이 이동 중인지 확인합니다 (`/rt_topic/actual_tcp_velocity` 우선, 미수신 시 폴백)."""
+        rt_vel = self._get_fresh_rt("actual_tcp_velocity", min_len=6)
+        if rt_vel is not None:
+            return (
+                math.hypot(rt_vel[0], rt_vel[1], rt_vel[2]) > 1.0
+                or max(abs(v) for v in rt_vel[3:6]) > 0.5
+            )
+        return self.check_motion() != 0
+
+    def is_joint_motion_busy(self) -> bool:
+        """관절 이동 중 여부 확인 (RT 관절 위치 스트림 수신 시 위치 변화량으로 판별, 아니면 폴백)."""
+        rt_pos = self._get_fresh_rt("actual_joint_position", min_len=6)
+        if rt_pos is not None:
+            return False
+        return self.check_motion() != 0
+
     def check_ready(
         self,
         *,
@@ -549,6 +575,70 @@ class M0609Arm:
         except ArmError:
             self.moving = False
 
+    def send_move_line(
+        self,
+        target: Sequence[float],
+        vel: float,
+        acc: Optional[float] = None,
+        *,
+        rot_vel: float = 20.0,
+        rot_acc: float = 20.0,
+        ref: int = 0,
+        mode: int = 0,
+    ) -> None:
+        """비동기 직선 이동(`sync_type=1`, `amovel`) 명령만 전송하고 즉시 반환합니다."""
+        target_list = [float(v) for v in target]
+        if len(target_list) != 6:
+            raise ValueError(f"Expected 6D target pose, got length {len(target_list)}")
+        vel_f = float(vel)
+        acc_f = float(vel_f if acc is None else acc)
+        if vel_f <= 0.0:
+            raise ValueError(f"vel must be positive, got {vel_f}")
+        self.moving = True
+        self._record_event("move_line_start")
+        self._call_service(
+            "move_line",
+            pos=target_list,
+            vel=[vel_f, float(rot_vel)],
+            acc=[acc_f, float(rot_acc)],
+            time=0.0,
+            radius=0.0,
+            ref=int(ref),
+            mode=int(mode),
+            blend_type=0,
+            sync_type=1,  # 비동기(amovel) — 서버 콜백 그룹/rt_timer 블로킹 방지
+        )
+
+    def send_move_joint(
+        self,
+        target_j6: Sequence[float],
+        vel: float = 30.0,
+        acc: Optional[float] = None,
+        *,
+        mode: int = 0,
+    ) -> None:
+        """비동기 관절 이동(`sync_type=1`, `amovej`) 명령만 전송하고 즉시 반환합니다."""
+        target_list = [float(v) for v in target_j6]
+        if len(target_list) != 6:
+            raise ValueError(f"Expected 6 joint values, got length {len(target_list)}")
+        vel_f = float(vel)
+        acc_f = float(vel_f if acc is None else acc)
+        if vel_f <= 0.0:
+            raise ValueError(f"vel must be positive, got {vel_f}")
+        self.moving = True
+        self._record_event("move_joint_start")
+        self._call_service(
+            "move_joint",
+            pos=target_list,
+            vel=vel_f,
+            acc=acc_f,
+            time=0.0,
+            radius=0.0,
+            mode=int(mode),
+            blend_type=0,
+            sync_type=1,
+        )
+
     def move_line(
         self,
         target: Sequence[float],
@@ -584,25 +674,19 @@ class M0609Arm:
             else target_list
         )
         base_force = self.get_tool_force(ref=ref) if max_force_delta_n is not None else None
-        with self._lock:
-            self._last_force_delta = 0.0 if base_force is not None else None
+        self.update_force_delta(0.0 if base_force is not None else None)
 
         far_mm = math.dist(start[:3], goal_abs[:3])
         limit_s = float(timeout) if timeout is not None else (far_mm / vel_f * 2.5 + 15.0)
 
-        self.moving = True
-        self._record_event("move_line_start")
-        self._call_service(
-            "move_line",
-            pos=target_list,
-            vel=[vel_f, float(rot_vel)],
-            acc=[acc_f, float(rot_acc)],
-            time=0.0,
-            radius=0.0,
-            ref=int(ref),
-            mode=int(mode),
-            blend_type=0,
-            sync_type=1,  # 비동기(amovel) — 서버 콜백 그룹/rt_timer 블로킹 방지
+        self.send_move_line(
+            target_list,
+            vel_f,
+            acc_f,
+            rot_vel=rot_vel,
+            rot_acc=rot_acc,
+            ref=ref,
+            mode=mode,
         )
 
         begin = quiet_since = time.monotonic()
@@ -630,22 +714,14 @@ class M0609Arm:
                 if max_force_delta_n is not None and base_force is not None:
                     cur_f = self.get_tool_force(ref=ref)
                     delta = force_delta_norm(cur_f, base_force)
-                    with self._lock:
-                        self._last_force_delta = delta
+                    self.update_force_delta(delta)
                     if delta > float(max_force_delta_n):
                         self._safe_stop()
                         self._record_event("move_line_force_exceeded")
                         raise ArmForceExceeded(delta, float(max_force_delta_n))
 
                 here = self.get_pose(ref=ref)
-                rt_vel = self._get_fresh_rt("actual_tcp_velocity", min_len=6)
-                if rt_vel is not None:
-                    busy = (
-                        math.hypot(rt_vel[0], rt_vel[1], rt_vel[2]) > 1.0
-                        or max(abs(v) for v in rt_vel[3:6]) > 0.5
-                    )
-                else:
-                    busy = self.check_motion() != 0
+                busy = self.is_motion_busy()
 
                 if self._recorder is not None and (now - last_log_t) >= 0.1:
                     self._record_event("move_line_sample")
@@ -705,25 +781,12 @@ class M0609Arm:
             else target_list
         )
         base_force = self.get_tool_force(ref=0) if max_force_delta_n is not None else None
-        with self._lock:
-            self._last_force_delta = 0.0 if base_force is not None else None
+        self.update_force_delta(0.0 if base_force is not None else None)
 
         max_deg = joint_gap(start_j, goal_abs)
         limit_s = float(timeout) if timeout is not None else (max_deg / vel_f * 2.5 + 15.0)
 
-        self.moving = True
-        self._record_event("move_joint_start")
-        self._call_service(
-            "move_joint",
-            pos=target_list,
-            vel=vel_f,
-            acc=acc_f,
-            time=0.0,
-            radius=0.0,
-            mode=int(mode),
-            blend_type=0,
-            sync_type=1,
-        )
+        self.send_move_joint(target_list, vel_f, acc_f, mode=mode)
 
         begin = quiet_since = time.monotonic()
         deadline = begin + limit_s
@@ -749,16 +812,14 @@ class M0609Arm:
                 if max_force_delta_n is not None and base_force is not None:
                     cur_f = self.get_tool_force(ref=0)
                     delta = force_delta_norm(cur_f, base_force)
-                    with self._lock:
-                        self._last_force_delta = delta
+                    self.update_force_delta(delta)
                     if delta > float(max_force_delta_n):
                         self._safe_stop()
                         self._record_event("move_joint_force_exceeded")
                         raise ArmForceExceeded(delta, float(max_force_delta_n))
 
                 here_j = self.get_joints()
-                rt_pos = self._get_fresh_rt("actual_joint_position", min_len=6)
-                busy = False if rt_pos is not None else (self.check_motion() != 0)
+                busy = self.is_joint_motion_busy()
                 if busy or joint_gap(here_j, last_j) > 0.15:
                     quiet_since = now
                     last_j = here_j
