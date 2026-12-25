@@ -11,7 +11,7 @@
                                                        │
                                                 (GraspTarget)
                                                        ▼
-[Part 4: 음성 · UI · FSM] ──(TaskCommand)──▶ [Part 3: 로봇팔 실행 (우리 파트)]
+[Part 4: 음성 · UI · FSM] ──(TaskCommand)──▶ [Part 3: 로봇팔 태스크 실행]
             ▲                                          │
             └──────────(TaskResult / Event)────────────┘
 ```
@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | **Part 1. 시선 추적** | 웹캠 화각 보정, 3D 시선 벡터 추정(`UniGaze-B`), 응시 지점/방향 발행 | `eye_tracking/`<br>(`feat/eye-tracking`, `feat/camera-calibration`) | 세그멘테이션, 로봇/그리퍼 제어 |
 | **Part 2. 인식 · 파지점** | 2D/3D 세그멘테이션, 후보 파지점 생성(기존/`pca_2d`/Cornell), 안전 필터·100점 채점 | `src/universal_seg_tools/`, `pca_2d/`, `grasp_select.py`<br>(`feat/modular-grasp`) | 로봇/그리퍼 직접 구동 |
-| **Part 3. 로봇팔 태스크 실행 *(우리 파트)*** | M0609 비동기 어댑터, RG2 브링업 어댑터, 태스크 프리미티브(`pick`, `place`, `handover`, `tidy`), 외력 감시·Fail-Hold 취소 | `m0609_arm.py`, `rg2_gripper.py`, `test_*_py` → 추후 `src/cobot2_control/`<br>(`feat/robot-control-foundation`) | 시선/세그멘테이션 모델 직접 import, STT 파싱 |
+| **Part 3. 로봇팔 태스크 실행** | M0609 비동기 어댑터, RG2 브링업 어댑터, `ArmStep`+`GripStep` 프리미티브, 태스크 실행(`HANDOVER`/`PLACE_AT`/`PLACE_ON_OBJECT`/`TIDY`), 외력 감시·Fail-Hold 취소, `BagRecorder` | `m0609_arm.py`, `rg2_gripper.py`, `test_*.py` → 추후 `src/cobot2_control/`<br>(`feat/robot-control-foundation`) | 시선/세그멘테이션 모델 직접 import, STT 파싱 |
 | **Part 4. 음성 · UI · FSM** | STT + 의도/슬롯 파싱(`가져다 줘`/`올려 줘`/`정리해 줘`/`멈춰`), 확인 UI/TTS, 상위 상태머신 | 추후 `src/cobot2_hri/` | `dsr_controller2`/Modbus 직접 호출 |
 
 > **하드웨어-소프트웨어 경계 안내**: 로봇 팔·그리퍼 제어와 상태 조회는 기본적으로 브링업 ROS 인터페이스(`/dsr01/dsr_controller2/*`, `/rt_topic/*`, `/onrobot/*`)와 Part 3 어댑터를 통해 진행합니다. 하위 통신(Modbus 등)을 직접 다뤄야 하는 상황이 생기면, 포트 충돌이나 시뮬·실기 호환성 영향을 고려해 **이유를 정리하고 팀원과 먼저 상의해 주세요.**
@@ -115,7 +115,8 @@ cobot2/
 │   ├── system_architecture.md     # 전체 시스템 아키텍처
 │   ├── onrobot_fork_plan.md       # RG2 드라이버 fork 설계/공유 절차
 │   ├── real_hw_test_plan.md       # 실기 통합 테스트 런북
-│   └── package_structure.md       # 본 문서 (파트 경계 · 데이터 계약)
+│   ├── package_structure.md       # 본 문서 (파트 경계 · 데이터 계약)
+│   └── robot_task_design.md       # ArmStep/GripStep · 태스크 · Raw MCAP 녹화 상세 설계
 ├── src/
 │   └── universal_seg_tools/       # 내재화한 ROS 2 패키지 (ament_python, 완료)
 ├── pca_2d/                        # 2D PCA 순수 파이썬 모듈
@@ -123,7 +124,7 @@ cobot2/
 ├── rg2_gripper.py                 # [Part 3] RG2 브링업 래퍼
 ├── test_m0609_arm.py              # [Part 3] M0609 GUI/Mock/CLI 테스터
 ├── test_rg2_fork.py               # [Part 3] RG2 fork GUI/Mock/CLI 테스터
-└── (Step 4 예정) robot_tasks.py   # [Part 3] Skill Primitives & Task Executor
+└── (Wave 1 예정) robot_tasks.py   # [Part 3] ArmStep/GripStep & TaskExecutor + BagRecorder
 ```
 
 ### 2단계 (팀 브랜치 `main` 통합 후): `colcon build` 기반 ROS 2 패키지화
@@ -151,14 +152,14 @@ cobot2/
 | 브랜치 | 담당 | 머지 전 확인 사항 |
 | --- | --- | --- |
 | `feat/eye-tracking` → `feat/camera-calibration` | Part 1 (시선) | `eye_tracking/` 단독 경로라 타 파트와 충돌 거의 없음 |
-| `feat/modular-grasp` | Part 2 (파지점) | `docs/architecture.md`는 우리 `docs/system_architecture.md`와 경로가 달라 충돌 없음 (`README.md`, `.gitignore`만 정리) |
-| `feat/robot-control-foundation` | Part 3 (우리) | 실기 검증([`real_hw_test_plan.md`](real_hw_test_plan.md)) 후 `main` 반영 |
-| `feat/rg2-client-v2` *(예정)* | Part 3 (우리) | `onrobot-ros2` fork 실기 통과·팀 공유 후 별도 분기해 `rg2_gripper.py` 단순화 |
-| `feat/robot-tasks` *(Step 4 예정)* | Part 3 (우리) | `GraspTarget`/`TaskCommand` 계약 기반 `HANDOVER`/`PLACE_ON`/`TIDY` 구현 + 합동 Mock E2E 테스트 |
+| `feat/modular-grasp` | Part 2 (파지점) | `docs/architecture.md`는 `docs/system_architecture.md`와 경로가 달라 충돌 없음 (`README.md`, `.gitignore`만 정리) |
+| `feat/robot-control-foundation` | Part 3 (로봇팔 제어) | 실기 검증([`real_hw_test_plan.md`](real_hw_test_plan.md)) 후 `main` 반영 |
+| `feat/rg2-client-v2` *(예정)* | Part 3 (로봇팔 제어) | `onrobot-ros2` fork 실기 통과·팀 공유 후 별도 분기해 `rg2_gripper.py` 단순화 |
+| `feat/robot-tasks` *(Wave 1 예정)* | Part 3 (로봇팔 제어) | `ArmStep`/`GripStep` 기반 태스크 실행기 및 `BagRecorder` 구현 + 합동 Mock E2E 테스트 ([`robot_task_design.md`](robot_task_design.md)) |
 
 ---
 
-## 5. Part 3 (우리 파트) 독립 개발 · 검증 루프
+## 5. Part 3 (로봇팔 태스크 실행) 독립 개발 · 검증 루프
 
 타 파트(시선·음성·세그멘테이션)가 아직 통합되지 않은 상태에서도 Part 3는 아래 순서로 독립 개발할 수 있습니다.
 

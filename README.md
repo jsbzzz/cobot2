@@ -10,6 +10,7 @@
 | [`docs/onrobot_fork_plan.md`](docs/onrobot_fork_plan.md) | `onrobot-ros2` 드라이버 fork 설계안, 오프라인 검증 현황, 팀 공유 절차 *(실기 검증 후 GitHub 공유 예정)* |
 | [`docs/real_hw_test_plan.md`](docs/real_hw_test_plan.md) | 실기 통합 테스트 런북 (Pre-flight, RG2 5단계, M0609 4단계, D435i 2단계, 롤백 절차) |
 | [`docs/package_structure.md`](docs/package_structure.md) | 팀 4파트 분담, 브랜치·폴더 경계, 고정 데이터 계약(`GraspTarget`/`TaskCommand`/`TaskResult`) 및 패키지화 전략 |
+| [`docs/robot_task_design.md`](docs/robot_task_design.md) | `ArmStep`+`GripStep` 통일 프리미티브, 태스크 카탈로그, Fail-Hold 복구, `rosbag2_py` Raw MCAP 녹화/학습 확장 설계 |
 | `src/universal_seg_tools/` | 내재화한 범용 2D/3D 세그멘테이션 패키지 (`YOLOE`/`FastSAM` + `mask_to_3d_node`) |
 | `config/cyclonedds/` | IP 단편화 방지용 팀 공용 CycloneDDS 설정 및 대화형 스크립트 (`setup_cyclonedds.sh`) |
 | `m0609_arm.py`, `test_m0609_arm.py` | M0609 비동기 어댑터(RT 우선 + 서비스 폴백, CSV 기록) 및 GUI/Mock/CLI 테스터 |
