@@ -307,6 +307,7 @@ def run_gui(
     *,
     dsr_mock=None,
     rg2_mock=None,
+    virtual_mode: bool = False,
     callback_group=None,
 ) -> None:
     import tkinter as tk
@@ -315,7 +316,15 @@ def run_gui(
     cfg = load_zone_config()
     presets = _preset_targets()
     root = tk.Tk()
-    mode_tag = "MOCK (M0609 + RG2)" if dsr_mock is not None else "REAL/BRINGUP"
+    if dsr_mock is not None:
+        mode_tag = "MOCK (M0609 + RG2)"
+        env_name = "mock"
+    elif virtual_mode:
+        mode_tag = "VIRTUAL (DRCF + RViz)"
+        env_name = "virtual"
+    else:
+        mode_tag = "REAL/BRINGUP"
+        env_name = "real"
     root.title(f"cobot2 Wave 1 Task Tester [{mode_tag}]")
     root.geometry("820x740")
 
@@ -324,6 +333,7 @@ def run_gui(
     confirm_event = threading.Event()
     worker_lock = threading.Lock()
     worker_busy = [False]
+    fallback_in_flight = [False]
     last_bag_dir: List[Optional[Path]] = [None]
     task_seq = [0]
 
@@ -456,7 +466,7 @@ def run_gui(
                     release_mode=rel_mode,
                     raw_utterance=p_info["utterance"],
                     execution_jitter=ExecutionJitter(enabled=use_dart, dart_offset_xy_mm=15.0),
-                    environment="mock" if dsr_mock is not None else "real",
+                    environment=env_name,
                 )
                 log(f"=== RUN {task_id} ({raw_act}, release={rel_mode}) ===")
                 res = executor.run(
@@ -578,6 +588,25 @@ def run_gui(
 
     def _poll():
         diag = arm.get_diagnostics()
+        # virtual 모드(RT 미지원)에서도 대기 중 포즈/외력이 갱신되도록 1회씩만 안전 조회
+        if (
+            not worker_busy[0]
+            and not fallback_in_flight[0]
+            and not diag["rt_fresh"].get("actual_tcp_position", False)
+        ):
+            fallback_in_flight[0] = True
+
+            def _refresh_idle():
+                try:
+                    arm.get_pose(timeout=0.4)
+                    arm.get_tool_force(timeout=0.4)
+                except Exception:
+                    pass
+                finally:
+                    fallback_in_flight[0] = False
+
+            threading.Thread(target=_refresh_idle, daemon=True).start()
+
         p = diag.get("pose")
         f = diag.get("force")
         if p is not None:
@@ -699,6 +728,7 @@ def main() -> None:
             gripper,
             dsr_mock=dsr_mock,
             rg2_mock=rg2_mock,
+            virtual_mode=bool(args.virtual_assume_grasp),
             callback_group=cb,
         )
     finally:

@@ -903,3 +903,39 @@ def test_task_executor_node_ros2_topics_and_services(tmp_path):
     assert summary["cancel_via_topic_fail_hold"] == "CANCELED"
     assert summary["recover_service"] is True
     assert summary["bag_recorded"] is True
+
+
+def test_pick_auto_unfolds_from_upright_home_pose():
+    """DRCF mode:=virtual 기동 직후 upright home (0, 6.2, 1050)에서 시작해도 lookout 전개 후 정상 파지."""
+    cfg = load_zone_config()
+    arm = _FakeArmBackend()
+    # upright home 시뮬레이션: joints=[0..0], pose=(0, 6.2, 1050, 0, 0, 0)
+    arm.joints = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    arm.pose = [0.0, 6.2, 1050.0, 0.0, 0.0, 0.0]
+    grip = _FakeGripperBackend(virtual_object_mm=55.0)
+    events: List[ExecutionEvent] = []
+
+    orig_move_j = arm.send_move_joint
+
+    def _move_j_and_update_pose(target_j6, vel=30.0, acc=None, *, mode=0):
+        orig_move_j(target_j6, vel, acc, mode=mode)
+
+    orig_spin = arm.spin_once
+
+    def _spin_with_fk(dt=0.02):
+        orig_spin(dt)
+        # lookout 관절 목표 도달 시 작업 영역 안 관찰 포즈로 갱신 (간단 FK 대체)
+        if arm._target_joints is None and all(
+            math.isclose(a, b, abs_tol=2.0) for a, b in zip(arm.joints, cfg.lookout_joints_deg)
+        ):
+            if arm.pose[0] < 100.0:
+                arm.pose = [420.0, 0.0, 450.0, 0.0, 180.0, 0.0]
+
+    arm.send_move_joint = _move_j_and_update_pose
+    arm.spin_once = _spin_with_fk
+
+    ex = TaskExecutor(arm, grip, zone_config=cfg, event_callback=events.append)
+    res = ex.run(TaskCommand(task_id="home-start-1", action="PLACE_AT", target=_sample_cup()))
+    assert res.status == TaskStatus.SUCCEEDED, res
+    assert any(s.label == "pick_unfold_lookout" for s in res.step_history)
+    assert any(e.event == "unfold_to_lookout" for e in events)

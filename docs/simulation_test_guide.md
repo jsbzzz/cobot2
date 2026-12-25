@@ -37,7 +37,8 @@ ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
 ```
 
 > 기존 `bringup.launch.py mode:=virtual`(RViz 포함)을 그대로 띄웠다면 RViz 좌측 하단 **`Add → By topic → /cobot2/virtual_scene → MarkerArray`**만 추가해도 똑같이 보입니다.  
-> 실기 토픽이 같은 네트워크에 떠 있을 때 충돌을 막기 위해 `mode:=virtual` 테스트 시에는 항상 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`를 붙이세요.
+> 실기 PC와 같은 네트워크에 있을 때는 `~/.config/cyclonedds/cyclonedds.xml`의 `<Discovery><Peers>`가 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`를 우회해 실기·가상 토픽이 충돌(RViz 순간이동)할 수 있습니다. `mode:=virtual` 실행 시 아래처럼 `<Peers>`가 없는 프로젝트 공용 설정을 함께 지정하세요:
+> `CYCLONEDDS_URI="file://$HOME/workspace/cobot2/config/cyclonedds/cyclonedds.xml" ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`
 
 ---
 

@@ -2166,6 +2166,38 @@ class TaskExecutor:
 
         self._emit_event(ctx, TaskPhase.PRECHECK, "plan_pick", {"target": command.target.name})
         cur_pose = self.arm.get_pose(ref=0)
+        bounds = ctx.constraints.workspace_bounds or self.zone_config.bounds
+
+        # 기동 직후 upright home([0,0,0,0,0,0] → XY=(0, 6), Z≈1050 mm)처럼 작업 영역 밖에서
+        # 시작하면 수직 pick_up이 OUT_OF_WORKSPACE로 즉시 실패하고 특이점 위험도 있으므로,
+        # 먼저 관절 공간으로 관찰 자세(lookout_joints_deg)에 안전하게 진입한 뒤 계획을 세웁니다.
+        if (
+            not bounds.contains_xy(cur_pose[0], cur_pose[1])
+            or float(cur_pose[2]) > bounds.max_z_mm
+        ):
+            self._emit_event(
+                ctx,
+                TaskPhase.APPROACH,
+                "unfold_to_lookout",
+                {"from_pose": [round(float(v), 1) for v in cur_pose[:3]]},
+            )
+            ctx.step_history.append(
+                self.execute_arm_step(
+                    ArmStep(
+                        generator=TargetJoints(
+                            self.zone_config.lookout_joints_deg,
+                            vel_deg_s=ctx.constraints.joint_speed_deg_s,
+                        ),
+                        termination=ReachPose(),
+                        constraints=ctx.constraints,
+                        label="pick_unfold_lookout",
+                    ),
+                    cancel_event=ctx.cancel_event,
+                    recorder=ctx.recorder,
+                )
+            )
+            cur_pose = self.arm.get_pose(ref=0)
+
         plan = compute_pick_plan(
             command.target,
             cur_pose,
