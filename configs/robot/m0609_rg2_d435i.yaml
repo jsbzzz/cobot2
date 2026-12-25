@@ -1,0 +1,103 @@
+# Doosan M0609 + OnRobot RG2 + Wrist RealSense D435i (Isaac Sim 5.1.0 & ROS 2 Jazzy)
+# Reference: docs/interface_contract.md
+
+robot:
+  name: m0609_rg2_d435i
+  urdf_xacro_package: m0609_rg2_bringup
+  urdf_xacro_relpath: xacro/my_m0609_rg2_camera.urdf.xacro
+  generated_usd_relpath: assets/m0609_rg2_d435i.usd
+  base_frame: base_link
+  tool_frame: tool0
+  tcp_name: GripperDA_v2
+  tool_convention: doosan_z  # +Z_tcp = approach [0,0,-1], +Y_tcp = jaw closing axis
+  merge_fixed_joints: false  # Required to keep camera_color_optical_frame intact
+  fix_base: true
+  self_collision: false
+
+  arm_joints:
+    - joint_1
+    - joint_2
+    - joint_3
+    - joint_4
+    - joint_5
+    - joint_6
+
+  drive_defaults:
+    stiffness: 1000.0
+    damping: 100.0
+
+  # Preset joint angles [deg]
+  poses_deg:
+    zero:
+      joint_1: 0.0
+      joint_2: 0.0
+      joint_3: 0.0
+      joint_4: 0.0
+      joint_5: 0.0
+      joint_6: 0.0
+    # Close-up floor inspection (verified in common_ros_ws sim/m0609: z ~= 0.233 m)
+    look_down_close:
+      joint_1: 0.0
+      joint_2: 20.0
+      joint_3: 90.0
+      joint_4: 0.0
+      joint_5: 70.0
+      joint_6: 0.0
+    # Tabletop overview pose (higher wrist height ~0.45-0.55 m for full-scene grasp planning)
+    tabletop_ready:
+      joint_1: 0.0
+      joint_2: -10.0
+      joint_3: 100.0
+      joint_4: 0.0
+      joint_5: 90.0
+      joint_6: 0.0
+
+gripper:
+  model: onrobot_rg2
+  min_width_m: 0.005
+  max_grasp_width_m: 0.095  # Matches cobot2 pick_lift.py MAX_WIDTH = 95 mm
+  max_open_width_m: 0.110
+
+camera:
+  model: realsense_d435i
+  prim_name: D435iCam
+  parent_link_name: camera_color_optical_frame
+  frame_id: camera_color_optical_frame
+  width: 640
+  height: 480
+  # D435i ~69.4 deg HFOV at 640x480 (fx=fy ~= 462.4 px)
+  horizontal_aperture_mm: 20.955
+  vertical_aperture_mm: 15.71625
+  focal_length_mm: 15.14
+  clipping_range_m: [0.01, 20.0]
+  # Forward offset along optical +Z to clear d435.dae housing (z <= +0.004 m)
+  optical_z_offset_m: 0.015
+  min_valid_depth_m: 0.15
+  max_valid_depth_m: 2.50
+
+safety:
+  # Matches cobot2 config.py (converted to meters)
+  workspace_x_m: [0.20, 0.65]
+  workspace_y_m: [-0.35, 0.35]
+  min_object_height_m: 0.012
+  floor_clearance_m: 0.008
+  approach_clearance_m: 0.080
+  lift_height_m: 0.100
+
+topics:
+  rgb: /camera/color/image_raw
+  depth: /camera/aligned_depth_to_color/image_raw
+  camera_info: /camera/color/camera_info
+  overview_rgb: /overview/image_raw
+  tf: /tf
+  clock: /clock
+  joint_states: /dsr01/joint_states
+  selected_object: /selected_object
+  grasp_pose: /grasp/pose
+  grasp_meta: /grasp/meta
+  gaze_ray: /gaze/ray
+  sim_joint_cmd: /sim/robot/joint_cmd
+  sim_tcp_cmd: /sim/robot/tcp_cmd
+  sim_gripper_cmd: /sim/gripper/cmd
+  sim_gripper_width: /sim/gripper/width
+  scan_marker: /scan_log/marker

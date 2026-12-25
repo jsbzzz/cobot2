@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv
+.venv*/
+
+# Large ML weights & runtime outputs
+*.pt
+*.pth
+*.onnx
+*.ts
+results/
+scans/
+eval/output/
+data_gen/output/
+
+# Generated Isaac Sim USD / URDF build artifacts (reproducible via scripts/build_robot_usd.sh)
+assets/*.usd
+assets/*.usda
+assets/*.usdc
+assets/*.urdf
+assets/generated/
+
+# Logs & local env
+*.log
+.env
+.env.local
+.DS_Store
