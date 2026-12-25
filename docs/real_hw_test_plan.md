@@ -111,6 +111,45 @@ python3 test_m0609_arm.py --record results/m0609_hw_test.csv
 
 ---
 
+## Track D. Wave 1 통합 태스크 · 외력 캘리브레이션 · MCAP 부하 검증 (5단계)
+
+Track A~C(단품) 통과 후, [`../robot_tasks.py`](../robot_tasks.py)·[`../bag_recorder.py`](../bag_recorder.py)·[`../config/zones.yaml`](../config/zones.yaml)을 실기에서 검증하고 현장 파라미터를 확정하는 통합 트랙입니다.
+
+**도구**: [`../test_robot_tasks.py`](../test_robot_tasks.py) (실기 연결 GUI), [`../task_executor_node.py`](../task_executor_node.py)
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/cobot2_ws/install/setup.bash
+
+# 1) 실기 연결 Task GUI (버튼 클릭 전까지 움직이지 않음)
+python3 test_robot_tasks.py
+
+# 2) 또는 ROS 2 통합 실행 노드 기동 (Part 2/4 토픽·서비스 연동)
+python3 task_executor_node.py --ros-args -p record_bag:=true -p bag_profile:=debug
+```
+
+| 단계 | 수행 절차 | 측정할 값 & 합격 기준 (Pass) |
+| --- | --- | --- |
+| **D0. 외력 부호 & 노이즈 바닥 실측** | ① 스펀지/작업대에 `-Z` 저속(`10 mm/s`) 접촉 시 `/rt_topic/external_tcp_force`의 `ΔFz` 부호 확인<br>② 빈손 vs `300 g`/`500 g` 하중을 들고 이동·회전(`ry=180° ↔ 135°`)할 때 `||ΔF||` 최대 변동폭 기록 | `ΔFz` 부호(`+` vs `-`) 확정. 이동 중 노이즈 바닥 대비 `touch_force_n`, `pull_threshold_n`, `ForceExceed.sustained_s`, `safety_max_force_n` 안전 여유(최소 2× 이상) 확인 |
+| **D1. `zones.yaml` 현장 티칭 & 빈손 리허설** | C2의 `floor_z_mm` 반영 후 `user_handover`, `place_default`, `safe_drop`, `tidy_tray` 4슬롯 좌표를 현장에서 티칭하고 빈손 저속(`20 mm/s`) 순회 | 모든 구역에서 특이점·관절 한계·케이블 꼬임·충돌 없이 `RETURN_LOOKOUT` 및 구역 이동 완료 |
+| **D2. Wave 1 소프트 터치 & 파지 검증** | 스펀지·종이컵 등 연질 물체로 `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY` 실행. 빈 공간 지정으로 `GRASP_MISSED` 동작 확인 | 소프트 터치 `ForceExceed` 조기 정상 종료 확인, `GRASP_MISSED` 시 자동 재열기+안전 상승 확인, `cup` `keep_level=True`(`ry=180°`) 유지 |
+| **D3. `HANDOVER` 하이브리드 & Fail-Hold 검증** | ① 전달 위치에서 사람이 살짝 당길 때 해제 확인<br>② 수령 없이 타임아웃 시 그리퍼 유지 확인<br>③ `TRANSPORT` 중 `STOP` 클릭 후 `recover_place_down` / `recover_release` 실행 | 당김 시 정상 해제, 타임아웃 및 `STOP` 시 **`holding_object=True`(그리퍼 안 열림)** + `StopFlags` 기록, 복구 명령으로 안전 해제 완료 |
+| **D4. `train` MCAP 부하 & Closed-loop 스모크 체크** | ① `BagRecorder(profile="train")`(D435i RGB-D + RT 100 Hz + RG2 50 Hz) 동시 녹화 30초 수행 후 `bag_recorder.py inspect` 실행<br>② `dsr_controller2`의 `force/task_compliance_ctrl` 및 `servol_stream` 가용성 스모크 확인 | 녹화 중 제어 루프 지연·카메라 FPS 드롭 없음, MCAP 무결성(`episode_context`/`primitive_cmd`/`task_event` 전량) 확인, 2차 Closed-loop 인터페이스 응답 기록 |
+
+### Track D 실기 파라미터 확정 시트 (`config/zones.yaml` 갱신용)
+
+| 파라미터 | 초기 초안 | 실기 측정값 | 측정 조건 메모 |
+| --- | --- | --- | --- |
+| `floor_z_mm` | `99.0` | | `pick_lift.py --floor` |
+| `ΔFz` 접촉 부호 (`+z` / `-z`) | `"z"` (절대값) | | 스펀지 수직 접촉 시 |
+| 빈손 이동 중 최대 `||ΔF||` 노이즈 | — | | 속도 `40 mm/s` |
+| `300 g` 하중 이동/회전 최대 `||ΔF||` | — | | 물 든 컵 기준 |
+| `touch_force_n` / `sustained_s` | `8.0 N` / `0.0 s` | | 노이즈 바닥 기반 튜닝 |
+| `pull_threshold_n` | `4.0 N` | | 체감 당김 테스트 |
+| `safety_max_force_n` | `20.0 N` | | 충돌 정지 테스트 |
+
+---
+
 ## 문제 발생 시 즉시 롤백 절차
 
 - **`onrobot-ros2` 원본 복구**:
@@ -138,3 +177,8 @@ python3 test_m0609_arm.py --record results/m0609_hw_test.csv
 | | B4. M0609 브링업 재기동 RT 안정성 | | |
 | | C1. D435i `seg_rgbd` 정합 | | |
 | | C2. `FLOOR_Z` · Hand-Eye 오차 | | |
+| | D0. 외력 부호 & 노이즈 바닥 실측 | | |
+| | D1. `zones.yaml` 티칭 · 빈손 리허설 | | |
+| | D2. Wave 1 소프트 터치 · `GRASP_MISSED` | | |
+| | D3. `HANDOVER` · Fail-Hold · 복구 | | |
+| | D4. `train` MCAP 부하 · Closed-loop 스모크 | | |
