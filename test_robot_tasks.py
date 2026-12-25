@@ -603,6 +603,11 @@ def main() -> None:
     parser.add_argument("--self-test", action="store_true", help="헤드리스 합동 Mock + MCAP E2E 검증")
     parser.add_argument("--namespace", default="/dsr01", help="M0609 네임스페이스 (기본: /dsr01)")
     parser.add_argument("--action-name", default="/onrobot/gripper_cmd", help="RG2 액션 이름")
+    parser.add_argument(
+        "--virtual-assume-grasp",
+        action="store_true",
+        help="mode:=virtual(gripper_virtual_node) RViz 리허설 전용 — 닫기 완료 시 파지 성공 가정",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -649,6 +654,7 @@ def main() -> None:
             spin_fn=time.sleep,
             callback_group=cb,
             probe_timeout_s=1.5 if args.mock else 1.0,
+            virtual_assume_grasp=bool(args.virtual_assume_grasp),
         )
     except Exception as exc:
         print(

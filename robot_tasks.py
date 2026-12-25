@@ -1409,8 +1409,12 @@ class RG2ActionAdapter:
 class RG2LegacyAdapter:
     """무수정 `rg2_gripper.RG2Gripper`(`SetCommand` + `/onrobot_joint_states`) 호환 어댑터."""
 
-    def __init__(self, rg2_gripper):
+    def __init__(self, rg2_gripper, *, virtual_assume_grasp: bool = False):
         self.gripper = rg2_gripper
+        # virtual 전용(기본 False): gripper_virtual_node는 물리 물체가 없어 닫기 시 폭이 0 mm까지
+        # 내려가므로 RViz 3D 경로 리허설을 위해서만 명시적으로 파지 성공을 가정할 수 있습니다.
+        self._virtual_assume_grasp = bool(virtual_assume_grasp)
+        self._virtual_holding = False
 
     def move_to_width(
         self,
@@ -1424,6 +1428,26 @@ class RG2LegacyAdapter:
         if cancel_event is not None and cancel_event.is_set():
             raise ArmCanceled("그리퍼 동작 시작 전 사용자 취소 요청이 감지되었습니다.")
         w_mm = self.gripper.move_to_width(width_mm, wait=wait, timeout=timeout)
+        if self._virtual_assume_grasp:
+            if float(width_mm) <= 5.0:
+                self._virtual_holding = True
+                return GripFeedback(
+                    width_mm=w_mm,
+                    grip_detected=True,
+                    reached_goal=False,
+                    stalled=True,
+                    effort_n=float(force_n),
+                    source="rg2_legacy_virtual",
+                )
+            self._virtual_holding = False
+            return GripFeedback(
+                width_mm=w_mm,
+                grip_detected=False,
+                reached_goal=True,
+                stalled=False,
+                effort_n=float(force_n),
+                source="rg2_legacy_virtual",
+            )
         holding = self.gripper.is_holding()
         reached = w_mm is not None and abs(w_mm - float(width_mm)) <= 4.0
         return GripFeedback(
@@ -1442,6 +1466,8 @@ class RG2LegacyAdapter:
         return self.gripper.get_width_mm()
 
     def is_holding(self) -> bool:
+        if self._virtual_assume_grasp:
+            return self._virtual_holding
         return bool(self.gripper.is_holding())
 
 
@@ -1453,6 +1479,7 @@ def create_rg2_adapter(
     spin_fn: Optional[Callable[[float], None]] = None,
     callback_group=None,
     probe_timeout_s: float = 1.0,
+    virtual_assume_grasp: bool = False,
 ) -> GripperBackend:
     """`/onrobot/gripper_cmd` 액션 서버가 있으면 fork 어댑터, 없으면 레거시 래퍼 자동 선택."""
     action_adapter = RG2ActionAdapter(
@@ -1467,7 +1494,7 @@ def create_rg2_adapter(
     from rg2_gripper import RG2Gripper
 
     legacy = RG2Gripper(node, spin_fn=spin_fn)
-    return RG2LegacyAdapter(legacy)
+    return RG2LegacyAdapter(legacy, virtual_assume_grasp=virtual_assume_grasp)
 
 
 # ---------------------------------------------------------------------------

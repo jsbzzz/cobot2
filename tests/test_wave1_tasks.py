@@ -861,6 +861,14 @@ def test_arm_step_edge_cases_and_legacy_rg2_adapter():
     fb_empty = legacy_empty.move_to_width(0.0, force_n=12.0)
     assert fb_empty.grip_detected is False and fb_empty.reached_goal is True
 
+    # virtual_assume_grasp=True (mode:=virtual 리허설 전용)
+    legacy_virt = RG2LegacyAdapter(_DummyLegacyRG2(obj_w=None), virtual_assume_grasp=True)
+    fb_vc = legacy_virt.move_to_width(0.0, force_n=12.0)
+    assert fb_vc.grip_detected is True and fb_vc.source == "rg2_legacy_virtual"
+    assert legacy_virt.is_holding() is True
+    fb_vo = legacy_virt.move_to_width(110.0, force_n=12.0)
+    assert fb_vo.grip_detected is False and legacy_virt.is_holding() is False
+
     ev_c = threading.Event()
     ev_c.set()
     with pytest.raises(ArmCanceled):
@@ -884,3 +892,14 @@ def test_ros2_combined_mock_e2e_and_mcap_roundtrip(tmp_path):
     assert summary["mcap_total_messages"] >= 15
     assert summary["mcap_csv_rows"] >= 8
     assert summary["mcap_replay_received"] >= 1
+
+
+def test_task_executor_node_ros2_topics_and_services(tmp_path):
+    """task_executor_node.py의 /selected_object·/cobot2/task_command·취소·확인·복구 서비스 왕복."""
+    from task_executor_node import run_node_self_test
+
+    summary = run_node_self_test(bag_root=tmp_path)
+    assert summary["handover_via_topic"] == "SUCCEEDED"
+    assert summary["cancel_via_topic_fail_hold"] == "CANCELED"
+    assert summary["recover_service"] is True
+    assert summary["bag_recorded"] is True
