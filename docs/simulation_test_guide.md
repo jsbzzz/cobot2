@@ -24,8 +24,8 @@ source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   ros2 launch m0609_rg2_bringup bringup.launch.py mode:=virtual rviz:=false
 
-# 터미널 2: 가상 씬 마커가 미리 켜진 전용 RViz 실행
-source /opt/ros/jazzy/setup.bash
+# 터미널 2: 가상 씬 마커가 미리 켜진 전용 RViz 실행 (cobot2_ws 메시 경로 source 필수)
+source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   rviz2 -d ~/workspace/cobot2/config/rviz/virtual_scene.rviz
 
