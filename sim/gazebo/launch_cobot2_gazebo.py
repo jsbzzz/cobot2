@@ -84,6 +84,8 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("headless", default_value="false", description="true면 gz sim -s (GUI 없이 서버만)"),
         DeclareLaunchArgument("rviz", default_value="false", description="RViz2 동시 기동 여부"),
         DeclareLaunchArgument("start_executor", default_value="true", description="task_executor_node 동시 기동 여부"),
+        DeclareLaunchArgument("start_estimator", default_value="true", description="grasp_estimator_node 동시 기동 여부"),
+        DeclareLaunchArgument("perception_mode", default_value="auto", description="grasp_estimator_node 모드 (auto|remote_seg|local_rgbd_pca)"),
         DeclareLaunchArgument("record_bag", default_value="false", description="task_executor_node MCAP 녹화 여부"),
         DeclareLaunchArgument("bag_profile", default_value="debug", description="MCAP 녹화 프로필 (debug|train)"),
     ]
@@ -293,6 +295,22 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
     )
 
+    # --- Part 2 독립 파지점 추정 + 오버레이 노드 (옵션, 기본 ON — 4060 PC에서 별도 실행 시 start_estimator:=false) ---
+    grasp_estimator = TimerAction(
+        period=6.5,
+        actions=[
+            ExecuteProcess(
+                cmd=[
+                    "python3", str(repo_root / "grasp_estimator_node.py"),
+                    "--ros-args",
+                    "-p", ["perception_mode:=", LaunchConfiguration("perception_mode")],
+                ],
+                output="screen",
+                condition=IfCondition(LaunchConfiguration("start_estimator")),
+            )
+        ],
+    )
+
     # --- Part 3 task_executor_node (옵션, 기본 ON, 진짜 물리 RG2ActionAdapter 사용!) ---
     task_executor = TimerAction(
         period=7.0,
@@ -341,6 +359,7 @@ def generate_launch_description() -> LaunchDescription:
             ros_gz_bridge,
             gz_rg2_bridge,
             gz_ft_bridge,
+            grasp_estimator,
             task_executor,
             rviz_node,
         ]

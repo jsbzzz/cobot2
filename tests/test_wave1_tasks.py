@@ -903,6 +903,9 @@ def test_task_executor_node_ros2_topics_and_services(tmp_path):
     assert summary["cancel_via_topic_fail_hold"] == "CANCELED"
     assert summary["recover_service"] is True
     assert summary["bag_recorded"] is True
+    assert abs(summary["runtime_safety_n"] - 32.0) < 0.01
+    assert summary["manual_jog_ok"] is True
+    assert summary["telemetry_received"] is True
 
 
 def test_pick_auto_unfolds_from_upright_home_pose():
@@ -1007,3 +1010,18 @@ def test_wave2_press_push_slide_and_gazebo_perception_units():
         floor_z_m=0.099, label="cup",
     )
     assert gt.grasp_ok and abs(gt.base_mm[0] - 400.0) < 4.0 and abs(gt.height_mm - 90.0) < 4.0
+
+    # 5) 드래그 기반 수동 파지축 + 중심 고정 + 오버레이 렌더링 단위 검증
+    from grasp_estimator_node import compute_drag_yaw_base_deg, render_grasp_overlay
+
+    dm = depth_image_to_meters(depth_mm)
+    yaw_drag = compute_drag_yaw_base_deg(dm, 320, 240, 360, 200, (600.0, 600.0, 320.0, 240.0), T_base_cam)
+    assert yaw_drag is not None and abs(yaw_drag - 45.0) < 2.0, yaw_drag
+    gt_man = estimate_grasp_from_rgbd_click(
+        dm, 320, 240, (600.0, 600.0, 320.0, 240.0), T_base_cam,
+        floor_z_m=0.099, label="cup", override_yaw_deg=yaw_drag, pin_click_center=True,
+    )
+    assert gt_man.grasp_ok and abs(gt_man.angle_deg - 45.0) < 1.0 and "manual_axis" in gt_man.source
+    rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+    vis = render_grasp_overlay(rgb, gt_man, intrinsics=(600.0, 600.0, 320.0, 240.0), T_base_cam=T_base_cam)
+    assert vis.shape == rgb.shape and int(vis.sum()) > 0
