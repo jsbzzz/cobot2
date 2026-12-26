@@ -9,7 +9,7 @@
 | 단계 | 환경 | 검증 가능한 것 | 한계 | 실행 위치 / 준비 상태 |
 | --- | --- | --- | --- | --- |
 | **Tier 1 (가장 빠름)** | `mode:=virtual` (DRCF 3.0.1) + **RViz 가상 씬** (`virtual_scene_pub.py`) | 실제 두산 IK/경로/특이점, `keep_level`, `tidy_slots`, `HOLD/RELEASE` 동작, Fail-Hold 복구 시퀀스, MCAP 기록 | 물리 충돌·중력·미끄럼·외력·카메라 영상 없음 (`service_fallback`만 동작) | **즉시 실행 가능** (현재 노트북) |
-| **Tier 2 (중간)** | **Gazebo Harmonic** (`gz sim` 8.15.0, `ros_gz`) | 작업대/물체 충돌, 중력, RGB-D 센서(가상 D435i 플러그인 추가 시), MoveIt 2 장애물 회피 | 두산 `dsr_gazebo2`는 팔 단독 URDF 기준이라 RG2+D435i 통합 스폰·마찰 튜닝·`mimic` 조인트 추가 작업 필요 | **패키지 설치 완료** + [`sim/gazebo/cobot2_tabletop.sdf`](../sim/gazebo/cobot2_tabletop.sdf) 준비 |
+| **Tier 2 (중간·실물리 E2E)** | **Gazebo Harmonic** (`gz sim` 8.15.0, `ros_gz`) | DART 1 ms 중력·마찰·접촉·외력(125 Hz 손목 F/T), 가상 D435i RGB-D, 물리 스톨 기반 RG2 파지 판정(`virtual_assume_grasp=false`), 스프링 스위치 누르기(`PRESS`), GT 미사용 클릭→모델→태스크 E2E | 실사 조명·유체·변형체 시뮬레이션 및 대량 GPU 병렬 RL은 Isaac Sim이 유리 | **즉시 실행·검증 완료** (`sim/gazebo/launch_cobot2_gazebo.py` + `click_grasp_e2e.py`) |
 | **Tier 3 (고충실도·학습)** | **Isaac Sim 5.1.0** + ROS 2 Bridge | 고품질 물리 접촉/마찰/외력, 손목 RGB-D 실감 렌더링, `DART`/`MimicGen` 대량 데이터 증폭, Closed-loop·RL 검증 | Python 3.11(Isaac Sim) vs Python 3.12(ROS 2 Jazzy) ABI 분리를 위해 **반드시 ROS 2 Bridge로 통신**해야 함 | **GPU 데스크탑**(RTX 계열)에서 실행 권장 |
 
 ---
@@ -42,29 +42,73 @@ ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
 
 ---
 
-## 3. Tier 2: Gazebo Harmonic (`gz sim` 8.15.0) 준비 현황 및 절차
+## 3. Tier 2: Gazebo Harmonic (`gz sim` 8.15.0) 실물리 + GT-Free E2E 시뮬레이션
 
-현재 환경에 `ros-jazzy-ros-gz`, `ros-jazzy-gz-sim-vendor` (8.15.0), `ros-jazzy-gz-ros2-control`이 이미 설치되어 있습니다.
+실물 로봇과 **동일한 ROS 2 토픽·서비스·액션 계약**으로 물리 접촉·중력·외력·가상 D435i RGB-D 카메라를 검증하는 통합 환경입니다. 시뮬레이터 내부 정답(GT) 좌표를 실행기에 넘기지 않고, 실제 카메라 영상·깊이·`tf2`(또는 별도 `4060 컴퓨터`의 세그멘테이션 모델 출력)만으로 파지점을 계산해 태스크를 수행합니다.
 
-### 3.1 준비된 월드 미리보기
-[`sim/gazebo/cobot2_tabletop.sdf`](../sim/gazebo/cobot2_tabletop.sdf)는 `config/zones.yaml` 좌표(`floor_z_mm=99 mm`)와 정확히 일치하는 작업대, `tidy_tray`, `cup`, `snack`, `remote`, `place_tray`를 포함합니다.
+### 3.1 월드 및 로봇 구성
+- **일상 보조공학 월드** ([`sim/gazebo/cobot2_assistive_room.sdf`](../sim/gazebo/cobot2_assistive_room.sdf)):
+  - 작업대(`Z = 0.099 m`, `config/zones.yaml` 정합), 정리 트레이(`tidy_tray`), 코스터(`coaster_plate`, `PLACE_ON_OBJECT`), 스탠드(`desk_lamp` 장애물)
+  - 물리 강체 일상 물체 9종: `mug`(머그컵), `water_bottle`(생수병), `cup`(컵), `remote`(리모컨), `medicine_bottle`(약통), `snack_box`(과자 상자), `smartphone`(스마트폰), `spoon_tool`(긴 스푼), `flat_card`(6 mm 얇은 카드 — `PUSH_SLIDE`)
+  - 물리 스프링 스위치 패널(`switch_panel`): `call_button` / `lamp_switch` (14 mm 스트로크, `1100 N/m` 스프링, `>= 4 mm` 눌림 시 `/sim/button_events` 발행 — `PRESS`)
+- **통합 로봇 URDF** ([`sim/gazebo/urdf/m0609_rg2_camera_gz.urdf.xacro`](../sim/gazebo/urdf/m0609_rg2_camera_gz.urdf.xacro)):
+  - M0609 (`gz_ros2_control` 100 Hz) + DRCF 3.0.1 에뮬레이터 (`gazebo_connection` 동기화, 기동 시 `GripperDA_v2` Z=222 mm TCP 자동 등록)
+  - 손목 6축 Force/Torque 센서 (125 Hz + 5-샘플 중앙값 필터 → `/rt_topic/external_tcp_force`, 100 Hz 컨트롤러 앨리어싱 방지)
+  - 가상 D435i RGB-D (`640×480` 15 Hz → `/camera/color/image_raw`, `/camera/aligned_depth_to_color/image_raw`, `/camera/color/camera_info`, `/camera/depth/color/points`)
+  - OnRobot RG2 (Gazebo Harmonic 네이티브 6축 `JointPositionController` + [`gz_rg2_bridge_node.py`](../sim/gazebo/gz_rg2_bridge_node.py) → `/onrobot/gripper_cmd`, `/onrobot/status`, `virtual_assume_grasp:=false` 실물리 스톨 파지 판정)
+
+### 3.2 실행 방법 A — 노트북 단독 (Gazebo + GT-Free 클릭 E2E 대시보드)
 
 ```bash
-source /opt/ros/jazzy/setup.bash
-gz sim -r sim/gazebo/cobot2_tabletop.sdf
+# 터미널 1: Gazebo Harmonic 실물리 시뮬레이션 + DRCF + RG2/F/T 브리지 + task_executor_node
+cd ~/workspace/cobot2
+source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
+CYCLONEDDS_URI="file://$HOME/workspace/cobot2/config/cyclonedds/cyclonedds.xml" \
+ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+  ros2 launch sim/gazebo/launch_cobot2_gazebo.py
+
+# 터미널 2: 클릭 기반 GT-Free 파지점 추정 + Wave 1/2 태스크 대시보드
+cd ~/workspace/cobot2
+source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
+CYCLONEDDS_URI="file://$HOME/workspace/cobot2/config/cyclonedds/cyclonedds.xml" \
+ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+  python3 click_grasp_e2e.py
 ```
 
-### 3.2 `m0609 + RG2 + D435i` 통합 스폰 시 확인해야 할 3가지 갭
-1. **기존 `dsr_gazebo2`는 팔 단독 기준**:
-   - `doosan-robot2/dsr_gazebo2/launch/dsr_gazebo.launch.py`는 `dsr_description2/xacro/<model>` 단독 URDF만 스폰합니다.
-   - RG2 그리퍼와 D435i 브라켓을 함께 올리려면 `m0609_rg2_bringup/urdf/m0609_with_rg2_camera.urdf.xacro`에 **`gz_ros2_control` 하드웨어 플러그인**(현재는 `dsr_hardware2`만 연결됨)과 `gz_sim`용 `world` 고정을 추가한 별도 시뮬레이션 xacro가 필요합니다.
-2. **RG2 4절 링크 `mimic` 조인트 물리 안정성**:
-   - DART 물리 엔진(`gz-dartsim-vendor`)에서는 폐루프 4절 링크/다중 `mimic` 조인트가 떨리거나 파지 중 물체를 튕길 수 있으므로, 그리퍼 패드 `mu1/mu2 >= 1.0`과 `max_step_size=0.001`을 유지하고 필요 시 단순 병렬(prismatic) 그리퍼 콜리전 프록시를 씁니다.
-3. **가상 D435i 카메라 → ROS 2 토픽 브리지**:
-   - `realsense_bracket` 링크에 Gazebo `<sensor type="rgbd_camera">`를 추가하고, `ros_gz_bridge parameter_bridge`로 아래 토픽명을 실기 계약과 맞춥니다:
-     - `/camera/color/image_raw`
-     - `/camera/aligned_depth_to_color/image_raw`
-     - `/camera/color/camera_info`
+1. 대시보드에서 **`관찰자세 (LOOKOUT)`**를 눌러 가상 D435i가 작업대를 내려다보게 합니다.
+2. 영상에서 목표 물체(또는 스위치 버튼)를 **좌클릭**하면 GT 없이 깊이 역투영 + 8-연결 컴포넌트 분리 + `pca_2d`로 3D 파지점을 계산합니다(`PLACE_ON_OBJECT` 받침대는 **우클릭**).
+3. `HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `PRESS`, `PUSH_SLIDE` 버튼으로 실행하고, 필요 시 `Confirm` / `STOP (Fail-Hold)` / `recover_*`로 제어합니다.
+4. GUI 없이 자동 E2E 검증만 돌릴 때:
+   ```bash
+   # 터미널 1에서 headless:=true 로 기동 후
+   ros2 launch sim/gazebo/launch_cobot2_gazebo.py headless:=true rviz:=false
+   # 터미널 2에서 5단계 자동 E2E (토픽·RG2·LOOKOUT·GT-Free PCA·물리 PLACE_AT) 실행
+   python3 sim/gazebo/verify_gazebo_e2e.py --run-pick
+   ```
+
+### 3.3 실행 방법 B — 분산 실행 (`다른 노트북` Gazebo ↔ `4060 컴퓨터` 인식 모델)
+
+시뮬레이션/로봇 실행은 `다른 노트북`에서 돌리고, 무거운 딥러닝 세그멘테이션·파지 모델만 `4060 컴퓨터`에 띄워 ROS 2 네트워크로 결과를 받아 실행할 수 있습니다. (양쪽 PC의 `ROS_DOMAIN_ID`를 동일하게 맞추고, 유선/동일 서브넷용 CycloneDDS 설정을 사용하며 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`는 해제합니다.)
+
+```bash
+# [다른 노트북 - 터미널 1] Gazebo + 가상 D435i + task_executor_node 기동
+ros2 launch sim/gazebo/launch_cobot2_gazebo.py
+
+# [4060 컴퓨터] 가상 D435i 토픽을 구독해 세그멘테이션 모델 실행 (택 1)
+#   옵션 1) universal_seg_tools (클릭 픽셀 /seg/target_uv 수신 -> /seg/target_cloud, /seg/detections_3d 발행)
+ros2 launch universal_seg_tools seg_rgbd.launch.py target_select_mode:=point_uv
+#   옵션 2) live_object.py (클릭 후 /selected_object 직접 발행)
+python3 live_object.py
+
+# [다른 노트북 - 터미널 2] 대시보드 실행
+#   --perception auto (기본): 원격 /seg/target_cloud 또는 /selected_object가 활성이면 자동 사용,
+#                             모델 서버 미기동 시 로컬 RGB-D PCA로 자동 폴백
+#   --perception remote_seg : 4060 컴퓨터 universal_seg_tools 응답 전용
+#   --perception external_selected : 4060 컴퓨터 /selected_object 수신 전용
+python3 click_grasp_e2e.py --perception auto
+```
+
+> **참고**: 헤드리스 검증에서 `PLACE_AT` (머그컵 GT-free 클릭 → 물리 스톨 파지 `GRIP=1` → 15.7 cm 인양 → `place_default` 배치)와 `PRESS` (스프링 `call_button` 4.02 mm 물리 눌림 + `ForceExceed(z=6.33N>=6.00N)` 종료 후 원복)까지 실제 물리 왕복을 확인했습니다. (참고용 경량 초기 월드 [`sim/gazebo/cobot2_tabletop.sdf`](../sim/gazebo/cobot2_tabletop.sdf)도 유지되어 있습니다.)
 
 ---
 
@@ -89,6 +133,7 @@ gz sim -r sim/gazebo/cobot2_tabletop.sdf
 ---
 
 ## 5. 다음 확장 체크리스트
-- [ ] Tier 1: `virtual_scene.rviz` + `test_robot_tasks.py --virtual-assume-grasp`로 Wave 1 5종(`HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `RETURN_LOOKOUT`) 육안 확인
-- [ ] Tier 2: `m0609_rg2_gz.urdf.xacro` (`gz_ros2_control` + `rgbd_camera`) 및 MoveIt 2 통합 SRDF 작성
+- [x] Tier 1: `virtual_scene.rviz` + `test_robot_tasks.py --virtual-assume-grasp`로 Wave 1 5종(`HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `RETURN_LOOKOUT`) 구성 및 검증
+- [x] Tier 2: `sim/gazebo/urdf/m0609_rg2_camera_gz.urdf.xacro` (`gz_ros2_control` + `rgbd_camera` + F/T + RG2 6축), `launch_cobot2_gazebo.py`, `click_grasp_e2e.py`, `verify_gazebo_e2e.py` 구현 및 헤드리스 물리 `PLACE_AT`/`PRESS` 검증 완료
+- [ ] Tier 2 확장: `4060 컴퓨터` 원격 `universal_seg_tools` 실망 연동 테스트 및 MoveIt 2 통합 SRDF/OctoMap 연결
 - [ ] Tier 3: GPU 데스크탑에서 `cobot2_tabletop.usd` + ROS 2 Bridge Action Graph 구성 및 `BagRecorder(profile="train")` 1회 왕복 검증
