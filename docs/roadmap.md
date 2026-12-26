@@ -49,19 +49,17 @@
 **목표**: Isaac Sim 작업대 위의 물체를 `common_ros_ws`(`seg_rgbd`) + `cobot2` 파지 알고리즘(`pca_2d` / `modular-grasp`)으로 인식해 M0609 + RG2로 집어 올린다.
 
 ### 작업 항목
-- [ ] **씬 빌더 (`sim/world_builder.py`, `configs/scenes/*.yaml`)**
-  - YAML로 작업대 높이(`floor_z`), 조명, 다중 강체 물체(박스/원기둥/도구류 메쉬, 물리/마찰 속성) 스폰
-- [ ] **로봇·그리퍼 ROS 2 브리지 (`sim/robot_bridge.py`)**
-  - `/dsr01/joint_states` 발행 추가
-  - `/sim/robot/joint_cmd`, `/sim/robot/tcp_cmd` (IK / Lula / RMPflow), `/sim/gripper/cmd` · `/sim/gripper/width` 연동
-  - 물리 접촉·파지 안정성(RG2 손가락 마찰/강성) 튜닝
-- [ ] **드라이버 어댑터 (`adapters/isaac_robot_driver.py`)**
-  - `pick_lift.py`의 제어부(`dsr_msgs2` + RG2 Modbus)와 동일한 인터페이스로 Isaac Sim 제어
-  - 안전 검사(`AREA_X/Y`, `MAX_WIDTH=95mm`, `FLOOR_GAP`, 접근→하강→파지→상승) 동작 일치
-- [ ] **파지 파이프라인 연결 (`adapters/grasp_pipeline.py`)**
+- [x] **씬 빌더 (`sim/world_builder.py`, `configs/scenes/tabletop_default.yaml`)**
+  - YAML로 작업대 높이(`floor_z`), 조명, 다중 강체 물체(박스/원기둥/구, 물리/마찰 속성) 스폰
+- [x] **로봇·그리퍼 ROS 2 브리지 (`sim/kinematics.py`, `sim/run_tabletop_sim.py`)**
+  - `/dsr01/joint_states`, `/sim/gripper/width` 발행 및 `/sim/robot/joint_cmd`, `/sim/robot/tcp_cmd`(URDF DLS IK), `/sim/gripper/cmd`(RG2 6조인트 mimic) 연동
+  - RG2 손가락·물체 마찰 재질 적용
+- [x] **드라이버 어댑터 (`adapters/isaac_robot_driver.py`)**
+  - `pick_lift.py`와 동일한 안전 검사(`AREA_X/Y`, `MAX_WIDTH=95mm`, `FLOOR_GAP`, 접근→하강→파지→상승)로 Isaac Sim 제어
+- [x] **파지 파이프라인 연결 (`adapters/grasp_pipeline.py`) — 1차 MVP 통과 (2026-12-25)**
   - 절단점 B(`seg/target_cloud`) → `base_link` TF 변환 → `pca_2d/grasp_2d_pca.py` (`tool_convention="doosan_z"`) 연결
-  - `feat/modular-grasp`의 `measurer.py`(Depth `m→mm` 변환 어댑터 포함) · `GR-ConvNet` · `grasp_select.py` 비교 모드 연동
-  - 필요 시 전체 Depth 역투영 헬퍼(`depth_to_points_3d`) 로컬 프로토타이핑
+  - E2E 검증 결과 (`FastSAM` + `mask_to_3d_node` + `pca_2d` → `RedBlock` GT `[0.420, -0.100]`, `yaw=30°`): 추정 `[0.4186, -0.0995]`, `yaw=28.6°` (오차 `1.5 mm`, `1.4°`), IK 오차 `0.13~0.41 mm`, 리프트 **`dz=+94.8 mm`**, `final_width=44.8 mm`, 주변 물체 간섭 `0.0 mm`
+- [ ] `feat/modular-grasp`의 `measurer.py`(Depth `m→mm` 변환 어댑터 포함) · `GR-ConvNet` · `grasp_select.py` 비교 모드 연동 및 다물체 10회 반복 검증
 
 ### 완료 기준 (DoD)
 - 작업대 위 3종 이상 물체(박스, 실린더, 비대칭 도구 등)에 대해 `seg_rgbd` → 파지 포즈 계산 → M0609 + RG2 Pick & Lift 10회 중 8회 이상 성공.

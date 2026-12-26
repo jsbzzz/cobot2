@@ -43,14 +43,14 @@ robot:
       joint_4: 0.0
       joint_5: 70.0
       joint_6: 0.0
-    # Tabletop overview pose (higher wrist height ~0.45-0.55 m for full-scene grasp planning)
+    # Tabletop overview pose: TCP at (0.42, 0.0, 0.32) m, wrist cam at z ~= 0.52 m looking straight down
     tabletop_ready:
-      joint_1: 0.0
-      joint_2: -10.0
-      joint_3: 100.0
+      joint_1: -0.8
+      joint_2: 10.1
+      joint_3: 60.9
       joint_4: 0.0
-      joint_5: 90.0
-      joint_6: 0.0
+      joint_5: 109.1
+      joint_6: -90.8
 
 gripper:
   model: onrobot_rg2
