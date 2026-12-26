@@ -44,9 +44,52 @@ from .urdf_self_filter import (
 )
 
 
+def _find_korean_font_files() -> List[Path]:
+    """Locate system-installed Korean sans-serif fonts without hardcoding user-specific paths."""
+    found: List[Path] = []
+    search_candidates = [
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+        Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"),
+        Path("/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansKR-Bold.ttf"),
+    ]
+    for p in search_candidates:
+        if p.is_file() and p not in found:
+            found.append(p)
+    if not found:
+        import subprocess
+
+        try:
+            out = subprocess.check_output(
+                ["fc-match", ":lang=ko", "-f", "%{file}"], text=True, timeout=2.0
+            ).strip()
+            if out and Path(out).is_file():
+                found.append(Path(out))
+        except Exception:
+            pass
+    return found
+
+
 def _setup_matplotlib_style() -> None:
+    import matplotlib.font_manager as fm
+
+    ko_family = None
+    for fpath in _find_korean_font_files():
+        try:
+            fm.fontManager.addfont(str(fpath))
+            if ko_family is None:
+                ko_family = fm.FontProperties(fname=str(fpath)).get_name()
+        except Exception:
+            pass
+
+    font_list = ([ko_family] if ko_family else []) + ["Noto Sans CJK KR", "NanumGothic", "DejaVu Sans"]
     plt.rcParams.update(
         {
+            "font.family": "sans-serif",
+            "font.sans-serif": font_list,
+            "axes.unicode_minus": False,
             "figure.facecolor": "#0f141c",
             "axes.facecolor": "#161c26",
             "axes.edgecolor": "#364152",
@@ -188,10 +231,10 @@ def _build_scenarios(
         init_pos = tuple(float(v) for v in data["init_pos_m"])
         init_w = float(data["init_width_m"])
         init_h = float(data["init_height_m"])
-        source_tag = "REAL Gazebo Harmonic RGB-D + live /tf"
+        source_tag = "실물리 Gazebo RGB-D + 실시간 /tf"
         # Extract real foreground object points from URDF-clean frame for reference GT comparison
         init_est_a = GraspEstimate(
-            grasp_ok=True, name="mug", source="gazebo_lookout",
+            grasp_ok=True, name="머그컵", source="gazebo_lookout",
             position_m=init_pos, quat_xyzw=build_topdown_grasp_quat(0.0),
             width_m=init_w, height_m=init_h,
         )
@@ -207,7 +250,7 @@ def _build_scenarios(
         scenarios.append(
             {
                 "id": "A",
-                "title": "Scenario A: Vertical Pre-grasp (Real Gazebo Mug)",
+                "title": "시나리오 A: 수직 접근 (Gazebo 실물리 머그컵)",
                 "subtitle": source_tag,
                 "kind": "rgbd",
                 "rgb": rgb,
@@ -238,15 +281,15 @@ def _build_scenarios(
         gt_obj_a = np.column_stack([0.365 + rad * np.cos(th), 0.085 + rad * np.sin(th), zz])
         gt_rob_a = sample_points_on_rg2_links(sf, link_tfs_a, points_per_link=90, seed=101)
         init_est_a = GraspEstimate(
-            grasp_ok=True, name="mug", source="lookout_est",
+            grasp_ok=True, name="머그컵", source="lookout_est",
             position_m=(0.373, 0.091, floor_z + 0.088), quat_xyzw=build_topdown_grasp_quat(0.0),
             width_m=0.058, height_m=0.088,
         )
         scenarios.append(
             {
                 "id": "A",
-                "title": "Scenario A: Vertical Pre-grasp (Mug Baseline)",
-                "subtitle": "Standard top-down pre-grasp (RG2 narrow 20 mm)",
+                "title": "시나리오 A: 수직 접근 기준선 (머그컵)",
+                "subtitle": "표준 수직 예비 파지 (RG2 좁은 폭 20 mm)",
                 "kind": "points",
                 "pts_all": np.vstack([gt_obj_a, gt_rob_a]),
                 "link_tfs": link_tfs_a,
@@ -290,8 +333,8 @@ def _build_scenarios(
     scenarios.append(
         {
             "id": "B",
-            "title": "Scenario B: Tall Protrusion (+75 mm Underestimated)",
-            "subtitle": "Cup + straw/cap missed at far lookout (Z-slice cuts object top!)",
+            "title": "시나리오 B: 돌출부 높이 과소추정 (+75 mm 빨대/캡)",
+            "subtitle": "원거리 관찰에서 돌출부 누락 시 Z-slice가 물체 상단을 절단",
             "kind": "points",
             "pts_all": np.vstack([gt_obj_b, gt_rob_b]),
             "link_tfs": link_tfs_b,
@@ -341,8 +384,8 @@ def _build_scenarios(
     scenarios.append(
         {
             "id": "C",
-            "title": "Scenario C: 6-DoF Horizontal Side-Grasp Pre-grasp",
-            "subtitle": "RG2 approaches horizontally at object Z (Z-slice leaks 100% fingers!)",
+            "title": "시나리오 C: 6-DoF(6자유도) 수평 측면 접근",
+            "subtitle": "물체와 같은 높이로 손가락 진입 시 Z-slice에서 손가락 점군 누수",
             "kind": "points",
             "pts_all": np.vstack([gt_obj_c, gt_rob_c]),
             "link_tfs": link_tfs_c,
@@ -411,7 +454,7 @@ def _draw_xz_and_xy_row(
     gt_cx, gt_cy = sc["gt_center_xy_m"][0] * 1000.0, sc["gt_center_xy_m"][1] * 1000.0
     floor_mm = sc["floor_z_m"] * 1000.0
 
-    # Panel 1: Camera RGB overlay (if real Gazebo RGB) OR 3D perspective scatter
+    # Panel 1: Camera RGB overlay (if real Gazebo RGB) OR 3D perspective KPI card
     if sc.get("rgb") is not None:
         vis = render_grasp_overlay(
             sc["rgb"],
@@ -421,75 +464,74 @@ def _draw_xz_and_xy_row(
             open_width_m=out.recommended_open_width_m if out.success else None,
         )
         ax_left.imshow(vis)
-        ax_left.set_title(f"{sc['id']} | Camera View + Grasp Overlay ({method_label})")
+        ax_left.set_title(f"{sc['id']} | 손목 카메라 영상 + 파지 예측 ({method_label})")
         ax_left.set_xticks([])
         ax_left.set_yticks([])
     else:
-        # Plot classified 3D pointcloud projected in oblique (X-Y, Z) view
-        ax_left.set_title(f"{sc['id']} | Scene Context & KPI ({method_label})")
+        ax_left.set_title(f"{sc['id']} | 시나리오 맥락 및 핵심 지표(KPI)")
         ax_left.axis("off")
         ok_color = "#3fb950" if (m["obj_preserved_pct"] >= 95.0 and m["robot_leakage_pct"] <= 5.0 and m["success"]) else "#f85149"
-        verdict = "PASS (Clean Separation)" if ok_color == "#3fb950" else "LIMIT EXPOSED (Failure / Bias)"
+        verdict = "통과 — 물체·로봇 깔끔 분리 (PASS)" if ok_color == "#3fb950" else "한계 노출 — 절단 또는 누수 발생 (FAIL)"
         lines = [
             f"{sc['title']}",
-            f"Method: {method_label}",
-            f"Status: {verdict}",
+            f"적용 방식:  {method_label}",
+            f"판정 결과:  {verdict}",
             "",
-            f"Object Preserved:  {m['obj_preserved_pct']:5.1f}%  (clipped: {m['obj_clipped_points']} pts)",
-            f"Finger Leakage:    {m['robot_leakage_pct']:5.1f}%  (leaked:  {m['robot_leaked_into_target_points']} pts)",
-            f"Center XY Error:   {m['center_error_xy_mm']} mm",
-            f"Top-Z Error:       {m['top_z_error_mm']} mm  (est {m['est_top_z_mm']} mm)",
-            f"Width Error:       {m['width_error_mm']} mm  (est {m['est_width_mm']} mm)",
-            f"Pre-open Width:    {m['recommended_open_width_mm']} mm",
-            f"Self-Filter Time:  {m['timings_ms'].get('self_filter_ms', 0.0):.2f} ms",
+            f"물체 보존율:       {m['obj_preserved_pct']:5.1f}%  (잘린 점: {m['obj_clipped_points']}개)",
+            f"손가락 누수율:     {m['robot_leakage_pct']:5.1f}%  (누수 점: {m['robot_leaked_into_target_points']}개)",
+            f"중심 XY 오차:      {m['center_error_xy_mm']} mm",
+            f"상면 Z 오차:       {m['top_z_error_mm']} mm  (추정 높이 {m['est_top_z_mm']} mm)",
+            f"물체 폭 오차:      {m['width_error_mm']} mm  (추정 폭 {m['est_width_mm']} mm)",
+            f"권장 최소 개방 폭: {m['recommended_open_width_mm']} mm",
+            f"필터 소요 시간:    {m['timings_ms'].get('self_filter_ms', 0.0):.2f} ms",
         ]
         ax_left.text(
-            0.04, 0.94, "\n".join(lines),
-            va="top", ha="left", family="monospace", fontsize=8.8,
+            0.03, 0.94, "\n".join(lines),
+            va="top", ha="left", fontsize=8.8,
             bbox=dict(boxstyle="round,pad=0.6", facecolor="#111722", edgecolor=ok_color, linewidth=2.0),
         )
 
     # Panel 2: XZ Side Cross-Section with URDF STL mesh wireframe + Z-slice cut line
     segs_xz = _mesh_edges_2d(meshes, 0, 2, scale=1000.0)
     if segs_xz:
-        lc = LineCollection(segs_xz, colors="#39c5cf", linewidths=0.45, alpha=0.55, label="RG2 URDF STL")
+        lc = LineCollection(segs_xz, colors="#39c5cf", linewidths=0.45, alpha=0.55, zorder=2, label="RG2 URDF 메쉬(STL)")
         ax_xz.add_collection(lc)
     if diag.target_obj_base.size:
-        ax_xz.scatter(diag.target_obj_base[:, 0] * 1000, diag.target_obj_base[:, 2] * 1000, s=7, c="#3fb950", alpha=0.85, label="Kept Target")
+        ax_xz.scatter(diag.target_obj_base[:, 0] * 1000, diag.target_obj_base[:, 2] * 1000, s=8, c="#3fb950", alpha=0.88, zorder=4, label="보존된 물체")
     if diag.removed_self_base.size:
-        ax_xz.scatter(diag.removed_self_base[:, 0] * 1000, diag.removed_self_base[:, 2] * 1000, s=9, c="#ff5733", marker="x", alpha=0.9, label="Filtered Out")
-    ax_xz.axhline(floor_mm, color="#8b949e", linestyle="-", linewidth=1.2, label="Table Z=99mm")
+        ax_xz.scatter(diag.removed_self_base[:, 0] * 1000, diag.removed_self_base[:, 2] * 1000, s=10, c="#ff5733", marker="x", alpha=0.92, zorder=5, label="제거된 점군")
+    ax_xz.axhline(floor_mm, color="#8b949e", linestyle="-", linewidth=1.2, zorder=1, label="작업대 바닥(Z=99mm)")
     if diag.filter_method == "z_slice":
-        ax_xz.axhline(diag.z_upper_excl_m * 1000.0, color="#f0c040", linestyle="--", linewidth=1.6, label=f"Z-slice {diag.z_upper_excl_m*1000:.0f}mm")
+        ax_xz.axhline(diag.z_upper_excl_m * 1000.0, color="#f0c040", linestyle="--", linewidth=1.6, zorder=6, label=f"Z-slice 높이 컷({diag.z_upper_excl_m*1000:.0f}mm)")
     ax_xz.axvline(gt_cx, color="#ffffff", linestyle=":", linewidth=0.9, alpha=0.5)
     ax_xz.set_xlim(gt_cx - 170, gt_cx + 120)
     ax_xz.set_ylim(floor_mm - 15, floor_mm + 340)
-    ax_xz.set_xlabel("base_link X [mm]")
-    ax_xz.set_ylabel("base_link Z [mm]")
-    ax_xz.set_title(f"{sc['id']} | Side Cross-Section (X-Z) + URDF Mesh")
+    ax_xz.set_xlabel("로봇 기준 X 위치 (base_link) [mm]")
+    ax_xz.set_ylabel("로봇 기준 Z 높이 (base_link) [mm]")
+    ax_xz.set_title(f"{sc['id']} | 측면 단면도 (X-Z) + URDF 메쉬")
     ax_xz.grid(True)
-    ax_xz.legend(loc="upper right", fontsize=7.0, framealpha=0.85)
+    ax_xz.legend(loc="upper right", fontsize=7.2, framealpha=0.88)
 
     # Panel 3: XY Top-Down with Initial vs Refined grasp center & width
     segs_xy = _mesh_edges_2d(meshes, 0, 1, scale=1000.0)
     if segs_xy:
-        ax_xy.add_collection(LineCollection(segs_xy, colors="#39c5cf", linewidths=0.4, alpha=0.45))
+        ax_xy.add_collection(LineCollection(segs_xy, colors="#39c5cf", linewidths=0.4, alpha=0.45, zorder=2))
     if diag.target_obj_base.size:
-        ax_xy.scatter(diag.target_obj_base[:, 0] * 1000, diag.target_obj_base[:, 1] * 1000, s=7, c="#3fb950", alpha=0.8, label="Kept Target")
+        ax_xy.scatter(diag.target_obj_base[:, 0] * 1000, diag.target_obj_base[:, 1] * 1000, s=8, c="#3fb950", alpha=0.85, zorder=4, label="보존된 물체")
     if diag.removed_self_base.size:
-        ax_xy.scatter(diag.removed_self_base[:, 0] * 1000, diag.removed_self_base[:, 1] * 1000, s=9, c="#ff5733", marker="x", alpha=0.85, label="Filtered Out")
-    ax_xy.scatter([gt_cx], [gt_cy], s=90, c="#ffffff", marker="+", linewidths=2.0, label="GT Center")
+        ax_xy.scatter(diag.removed_self_base[:, 0] * 1000, diag.removed_self_base[:, 1] * 1000, s=10, c="#ff5733", marker="x", alpha=0.90, zorder=5, label="제거된 점군")
+    ax_xy.scatter([gt_cx], [gt_cy], s=90, c="#ffffff", marker="+", linewidths=2.0, zorder=7, label="정답 중심(GT)")
     if out.refined is not None and out.refined.grasp_ok:
         rx, ry = out.refined.position_m[0] * 1000.0, out.refined.position_m[1] * 1000.0
-        ax_xy.scatter([rx], [ry], s=65, c="#f0c040", marker="o", edgecolors="#000", label=f"Est (err={m['center_error_xy_mm']}mm)")
+        ax_xy.scatter([rx], [ry], s=65, c="#f0c040", marker="o", edgecolors="#000", zorder=8, label=f"추정 중심(오차 {m['center_error_xy_mm']}mm)")
     ax_xy.set_xlim(gt_cx - 130, gt_cx + 100)
     ax_xy.set_ylim(gt_cy - 115, gt_cy + 115)
     ax_xy.set_aspect("equal", adjustable="box")
-    ax_xy.set_xlabel("base_link X [mm]")
-    ax_xy.set_ylabel("base_link Y [mm]")
-    ax_xy.set_title(f"{sc['id']} | Top-Down (X-Y) | Pres={m['obj_preserved_pct']:.0f}% Leak={m['robot_leakage_pct']:.0f}%")
+    ax_xy.set_xlabel("로봇 기준 X 위치 [mm]")
+    ax_xy.set_ylabel("로봇 기준 Y 위치 [mm]")
+    ax_xy.set_title(f"{sc['id']} | 평면도 (X-Y) | 보존 {m['obj_preserved_pct']:.0f}% · 누수 {m['robot_leakage_pct']:.0f}%")
     ax_xy.grid(True)
-    ax_xy.legend(loc="upper right", fontsize=7.0, framealpha=0.85)
+    ax_xy.legend(loc="upper right", fontsize=7.2, framealpha=0.88)
 
 
 def render_before_after_comparison_slide(
@@ -499,12 +541,12 @@ def render_before_after_comparison_slide(
     sf: UrdfMeshSelfFilter,
     out_png: Path,
 ) -> None:
-    """Create a 2x3 presentation-ready Before vs After comparison slide across all 3 scenarios."""
+    """Create a 2x3 presentation-ready Korean Before vs After comparison slide across all 3 scenarios."""
     _setup_matplotlib_style()
-    fig, axes = plt.subplots(2, 3, figsize=(16.5, 9.2), dpi=150)
+    fig, axes = plt.subplots(2, 3, figsize=(16.5, 9.4), dpi=150)
     fig.suptitle(
-        "Exp 01: Pre-Grasp Self-Filter Comparison — BEFORE (Z-slice) vs AFTER (URDF STL Mesh + tf2)",
-        fontsize=14, fontweight="bold", y=0.98,
+        "Exp 01: 파지 전 자기 관측 제거(Self-Filter) 비교 — 개선 전(Z-slice 높이 컷) vs 개선 후(URDF STL 메쉬 + tf2)",
+        fontsize=13.5, fontweight="bold", y=0.98,
     )
     for col, (sc, (b_out, b_m), (a_out, a_m)) in enumerate(zip(scenarios, before_runs, after_runs)):
         meshes = sf.get_world_meshes(sc["link_tfs"], padding_m=0.0)
@@ -513,8 +555,8 @@ def render_before_after_comparison_slide(
 
         for row, (tag, out, m, border_ok) in enumerate(
             [
-                ("BEFORE: Z-slice", b_out, b_m, False),
-                ("AFTER: URDF STL Mesh + tf2", a_out, a_m, True),
+                ("개선 전(Before): Z-slice 높이 컷", b_out, b_m, False),
+                ("개선 후(After): URDF STL 메쉬+tf2", a_out, a_m, True),
             ]
         ):
             ax = axes[row, col]
@@ -524,41 +566,39 @@ def render_before_after_comparison_slide(
             if segs_xz:
                 ax.add_collection(LineCollection(segs_xz, colors="#39c5cf", linewidths=0.45, alpha=0.55, zorder=2))
             if diag.target_obj_base.size:
-                ax.scatter(diag.target_obj_base[:, 0] * 1000, diag.target_obj_base[:, 2] * 1000, s=9, c="#3fb950", alpha=0.90, zorder=4, label="Kept Target")
+                ax.scatter(diag.target_obj_base[:, 0] * 1000, diag.target_obj_base[:, 2] * 1000, s=9, c="#3fb950", alpha=0.90, zorder=4, label="보존된 물체(Target)")
             if diag.removed_self_base.size:
-                ax.scatter(diag.removed_self_base[:, 0] * 1000, diag.removed_self_base[:, 2] * 1000, s=12, c="#ff5733", marker="x", alpha=0.95, zorder=5, label="Filtered Out")
+                ax.scatter(diag.removed_self_base[:, 0] * 1000, diag.removed_self_base[:, 2] * 1000, s=12, c="#ff5733", marker="x", alpha=0.95, zorder=5, label="제거된 점군(Filtered)")
             ax.axhline(floor_mm, color="#8b949e", linewidth=1.1, zorder=1)
             if row == 0:
-                ax.axhline(diag.z_upper_excl_m * 1000.0, color="#f0c040", linestyle="--", linewidth=1.8, zorder=6, label=f"Z-slice {diag.z_upper_excl_m*1000:.0f}mm")
-            # Mark GT center X vs Estimated Grasp Top-Center (shows 29.3mm bias in Scenario C!)
+                ax.axhline(diag.z_upper_excl_m * 1000.0, color="#f0c040", linestyle="--", linewidth=1.8, zorder=6, label=f"Z-slice 높이 컷({diag.z_upper_excl_m*1000:.0f}mm)")
             gt_top_mm = sc["gt_top_z_m"] * 1000.0
-            ax.scatter([gt_cx], [gt_top_mm], s=75, c="#ffffff", marker="+", linewidths=2.0, zorder=7, label="GT Top-Center")
+            ax.scatter([gt_cx], [gt_top_mm], s=75, c="#ffffff", marker="+", linewidths=2.0, zorder=7, label="정답 상단(GT)")
             if out.refined is not None and out.refined.grasp_ok:
                 ax.scatter(
                     [out.refined.position_m[0] * 1000.0],
                     [out.refined.position_m[2] * 1000.0],
-                    s=55, c="#f0c040", marker="o", edgecolors="#000000", linewidths=1.0, zorder=8, label="Est Grasp",
+                    s=55, c="#f0c040", marker="o", edgecolors="#000000", linewidths=1.0, zorder=8, label="추정 파지점(Est)",
                 )
 
             good = (m["obj_preserved_pct"] >= 95.0) and (m["robot_leakage_pct"] <= 5.0) and m["success"]
             badge_col = "#238636" if good else "#da3633"
             kpi_txt = (
-                f"Obj Preserved: {m['obj_preserved_pct']:.1f}%\n"
-                f"Finger Leak:   {m['robot_leakage_pct']:.1f}%\n"
-                f"XY Err: {m['center_error_xy_mm']} mm | Z Err: {m['top_z_error_mm']} mm\n"
-                f"Time: {m['timings_ms'].get('self_filter_ms', 0.0):.2f} ms"
+                f"물체 보존율: {m['obj_preserved_pct']:.1f}% | 손가락 누수: {m['robot_leakage_pct']:.1f}%\n"
+                f"XY 오차: {m['center_error_xy_mm']} mm | 상면 Z 오차: {m['top_z_error_mm']} mm\n"
+                f"필터 시간: {m['timings_ms'].get('self_filter_ms', 0.0):.2f} ms"
             )
             ax.text(
                 0.03, 0.96, kpi_txt, transform=ax.transAxes,
-                va="top", ha="left", fontsize=8.0, family="monospace",
+                va="top", ha="left", fontsize=7.9,
                 bbox=dict(boxstyle="round,pad=0.4", facecolor="#0d1117", edgecolor=badge_col, linewidth=2.0, alpha=0.92),
             )
             ax.set_xlim(gt_cx - 175, gt_cx + 120)
             ax.set_ylim(floor_mm - 12, floor_mm + 325)
-            ax.set_xlabel("base_link X [mm]")
+            ax.set_xlabel("로봇 기준 X 위치 (base_link) [mm]")
             if col == 0:
-                ax.set_ylabel(f"{tag}\nbase_link Z [mm]", fontweight="bold", color="#3fb950" if border_ok else "#f85149")
-            ax.set_title(sc["title"] if row == 0 else f"Scenario {sc['id']} — After URDF STL Self-Filter")
+                ax.set_ylabel(f"{tag}\n로봇 기준 Z 높이 [mm]", fontweight="bold", color="#3fb950" if border_ok else "#f85149")
+            ax.set_title(sc["title"] if row == 0 else f"시나리오 {sc['id']} — URDF STL 메쉬 필터 적용 후")
             ax.grid(True)
             if col == 2:
                 ax.legend(loc="lower right", fontsize=7.2, framealpha=0.88)
@@ -634,8 +674,11 @@ def render_mcap_episode_dashboard(bag_dir: Path, out_png: Path) -> Dict[str, Any
             except Exception:
                 pass
 
-    fig, axes = plt.subplots(3, 1, figsize=(14.0, 9.2), dpi=150, sharex=True)
-    fig.suptitle(f"MCAP Episode Contextual Dashboard — {bag_dir.name} ({total_msgs} msgs)", fontsize=13.5, fontweight="bold")
+    fig, axes = plt.subplots(3, 1, figsize=(14.2, 9.4), dpi=150, sharex=True)
+    fig.suptitle(
+        f"MCAP(시계열 로그) 에피소드 동기화 대시보드 — {bag_dir.name} (총 {total_msgs:,}개 메시지)",
+        fontsize=13.2, fontweight="bold",
+    )
 
     # 1) TCP Height Z + Phase/Refine annotations (clip initial pre-task >600mm outlier from y-scale)
     if tel_t:
@@ -643,47 +686,53 @@ def render_mcap_episode_dashboard(bag_dir: Path, out_png: Path) -> Dict[str, Any
         t_arr = np.asarray(tel_t, dtype=np.float64)
         valid_z = (z_arr > 20.0) & (z_arr < 600.0)
         if np.any(valid_z):
-            axes[0].plot(t_arr[valid_z], z_arr[valid_z], color="#58a6ff", linewidth=2.0, label="TCP Z [mm]")
-            z_top_plot = float(np.max(z_arr[valid_z])) + 65.0
+            axes[0].plot(t_arr[valid_z], z_arr[valid_z], color="#58a6ff", linewidth=2.0, label="끝단 높이 TCP Z [mm]")
+            z_top_plot = float(np.max(z_arr[valid_z])) + 72.0
         else:
-            axes[0].plot(t_arr, z_arr, color="#58a6ff", linewidth=2.0, label="TCP Z [mm]")
+            axes[0].plot(t_arr, z_arr, color="#58a6ff", linewidth=2.0, label="끝단 높이 TCP Z [mm]")
             z_top_plot = max(360.0, float(np.max(z_arr)) + 30.0)
     else:
         z_top_plot = 380.0
-    axes[0].axhline(99.0, color="#8b949e", linestyle="--", linewidth=1.1, label="Table Z = 99 mm")
-    axes[0].set_ylim(65.0, max(360.0, z_top_plot))
-    axes[0].set_ylabel("TCP Z [mm]")
-    axes[0].set_title("1. End-Effector Height & Key Phase Transitions (2-Step Closed-Loop Pick & Place)")
+    axes[0].axhline(99.0, color="#8b949e", linestyle="--", linewidth=1.1, label="작업대 바닥 (Z = 99 mm)")
+    axes[0].set_ylim(65.0, max(370.0, z_top_plot))
+    axes[0].set_ylabel("끝단 높이 Z (TCP) [mm]")
+    axes[0].set_title("1. 끝단(TCP) 높이 및 주요 단계 전환 (2스텝 폐루프(Closed-Loop) 파지·배치)")
     axes[0].grid(True)
     axes[0].legend(loc="upper right", fontsize=8.2)
 
-    key_evs = [
-        e for e in events
-        if e[2] in ("narrow_gripper_transit", "move_to_pre_grasp", "pre_grasp_refined", "pre_open_gripper", "close_gripper", "lift_object", "place_at_release")
-    ]
-    tier_fracs = [0.91, 0.78, 0.65, 0.52]
+    ev_labels_ko = {
+        "narrow_gripper_transit": "좁은 폭 이동 (20mm)",
+        "move_to_pre_grasp": "예비 파지 위치 이동",
+        "pre_grasp_refined": "근접 재관측 완료 (Refine)",
+        "pre_open_gripper": "최소 폭 지연 개방",
+        "close_gripper": "그리퍼 닫기 (파지)",
+        "lift_object": "물체 인양 (Lift)",
+        "place_at_release": "목표 지점 놓기 (Release)",
+    }
+    key_evs = [e for e in events if e[2] in ev_labels_ko]
+    tier_fracs = [0.91, 0.77, 0.63, 0.49]
     y_lo, y_hi = axes[0].get_ylim()
     for idx, (et, _ph, ename) in enumerate(key_evs):
         for ax in axes:
             ax.axvline(et, color="#f0c040", linestyle=":", linewidth=1.0, alpha=0.65)
         y_pos = y_lo + (y_hi - y_lo) * tier_fracs[idx % len(tier_fracs)]
         axes[0].text(
-            et + 0.25, y_pos, ename, fontsize=7.6, color="#f0c040", weight="bold",
-            bbox=dict(boxstyle="round,pad=0.2", facecolor="#0f141c", edgecolor="#364152", alpha=0.82),
+            et + 0.25, y_pos, ev_labels_ko[ename], fontsize=7.8, color="#f0c040", weight="bold",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="#0f141c", edgecolor="#364152", alpha=0.86),
         )
 
     # 2) Wrist 3-Axis F/T Force & Exact ||F||2 Norm
     if ft_t:
-        axes[1].plot(ft_t, fx_l, color="#f85149", linewidth=0.9, alpha=0.75, label="Fx [N]")
-        axes[1].plot(ft_t, fy_l, color="#3fb950", linewidth=0.9, alpha=0.75, label="Fy [N]")
-        axes[1].plot(ft_t, fz_l, color="#58a6ff", linewidth=1.4, alpha=0.95, label="Fz [N] (held mug ~ -2.3 N)")
-        axes[1].plot(ft_t, ft_norm_raw, color="#f0c040", linewidth=1.7, label="||F||2 Norm [N]")
+        axes[1].plot(ft_t, fx_l, color="#f85149", linewidth=0.9, alpha=0.75, label="X축 외력 (Fx) [N]")
+        axes[1].plot(ft_t, fy_l, color="#3fb950", linewidth=0.9, alpha=0.75, label="Y축 외력 (Fy) [N]")
+        axes[1].plot(ft_t, fz_l, color="#58a6ff", linewidth=1.4, alpha=0.95, label="Z축 외력 (Fz · 파지 중 자중 약 -2.3 N)")
+        axes[1].plot(ft_t, ft_norm_raw, color="#f0c040", linewidth=1.7, label="외력 크기 합 (||F||2) [N]")
     elif tel_t:
-        axes[1].plot(tel_t, ft_norm_tel, color="#f0c040", linewidth=1.7, label="||F||2 Norm [N]")
-    axes[1].axhline(20.0, color="#ff5733", linestyle="--", linewidth=1.3, label="Safety Limit (20 N)")
+        axes[1].plot(tel_t, ft_norm_tel, color="#f0c040", linewidth=1.7, label="외력 크기 합 (||F||2) [N]")
+    axes[1].axhline(20.0, color="#ff5733", linestyle="--", linewidth=1.3, label="안전 외력 상한 (20 N)")
     axes[1].axhline(0.0, color="#484f58", linestyle="-", linewidth=0.8)
-    axes[1].set_ylabel("Force [N]")
-    axes[1].set_title("2. Wrist Force/Torque Stream (/rt_topic/external_tcp_force — Contact Peak & Held Object Weight)")
+    axes[1].set_ylabel("외력 (Force) [N]")
+    axes[1].set_title("2. 손목 6축 힘/토크 센서 (F/T, /rt_topic/external_tcp_force) — 접촉 피크 및 인양 자중 관측")
     axes[1].grid(True)
     axes[1].legend(loc="upper right", fontsize=8.0, ncol=3)
 
@@ -692,14 +741,14 @@ def render_mcap_episode_dashboard(bag_dir: Path, out_png: Path) -> Dict[str, Any
     w_vals = rg2_w_l if rg2_t else grip_w
     g_vals = rg2_grip_l if rg2_t else grip_det_tel
     if w_t:
-        axes[2].plot(w_t, w_vals, color="#39c5cf", linewidth=2.0, label="RG2 Width [mm]")
+        axes[2].plot(w_t, w_vals, color="#39c5cf", linewidth=2.0, label="RG2 개방 폭 [mm]")
         axes[2].fill_between(
             w_t, 0, [108.0 if g > 0.5 else 0.0 for g in g_vals],
-            color="#3fb950", alpha=0.22, label="Physical GRIP=1 (Stalled on Object)",
+            color="#3fb950", alpha=0.22, label="물리 파지 감지 구간 (GRIP=1 · 물체 끼임 유지)",
         )
-    axes[2].set_ylabel("Width [mm]")
-    axes[2].set_xlabel("Episode Time [s]")
-    axes[2].set_title("3. RG2 Gripper Width (20 mm Narrow Transit -> Pre-Grasp Minimal Open -> Physical Stall Hold)")
+    axes[2].set_ylabel("개방 폭 [mm]")
+    axes[2].set_xlabel("에피소드 경과 시간 [초]")
+    axes[2].set_title("3. RG2 그리퍼 개방 폭 (20 mm 좁은 이동 → 예비 파지 최소 개방 → 물리 끼임 파지 유지)")
     axes[2].set_ylim(-5, 114)
     axes[2].grid(True)
     axes[2].legend(loc="upper right", fontsize=8.2)
@@ -751,12 +800,12 @@ def run_exp01_self_filter(
 
     # Render detailed 3x3 Before & After scenario dashboards
     for fname, runs, label in (
-        ("before_scenarios.png", before_runs, "BEFORE: Z-slice"),
-        ("after_scenarios.png", after_runs, "AFTER: URDF STL Mesh + tf2"),
+        ("before_scenarios.png", before_runs, "개선 전(Before: Z-slice 높이 컷)"),
+        ("after_scenarios.png", after_runs, "개선 후(After: URDF STL 메쉬+tf2)"),
     ):
         _setup_matplotlib_style()
         fig, axes = plt.subplots(3, 3, figsize=(16.5, 13.5), dpi=140)
-        fig.suptitle(f"Exp 01 Detailed Evidence — {label}", fontsize=14, fontweight="bold", y=0.985)
+        fig.suptitle(f"Exp 01 상세 분석 대시보드 — {label}", fontsize=14, fontweight="bold", y=0.985)
         for row, (sc, (out, m)) in enumerate(zip(scenarios, runs)):
             _draw_xz_and_xy_row(axes[row, 0], axes[row, 1], axes[row, 2], sc, out, m, sf, method_label=label)
         plt.tight_layout(rect=[0, 0, 1, 0.965])

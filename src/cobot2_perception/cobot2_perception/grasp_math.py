@@ -933,14 +933,45 @@ def render_grasp_overlay(
 
         if c_px is not None:
             cv2.drawMarker(vis, c_px, (255, 60, 60), cv2.MARKER_CROSS, 18, 2)
-            label_txt = (
-                f"{primary.name} | W={primary.width_m * 1000:.0f}mm  "
-                f"open={eff_open * 1000:.0f}mm  yaw={primary.yaw_deg:+.0f}deg"
+            label_ko = (
+                f"{primary.name} | 폭={primary.width_m * 1000:.0f}mm  "
+                f"최소 개방={eff_open * 1000:.0f}mm  회전(Yaw)={primary.yaw_deg:+.0f}°"
             )
-            (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
-            cv2.rectangle(vis, (8, 8), (18 + tw, 18 + th + 6), (12, 18, 26), -1)
-            cv2.rectangle(vis, (8, 8), (18 + tw, 18 + th + 6), (40, 235, 130), 1)
-            cv2.putText(vis, label_txt, (13, 14 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (60, 255, 150), 1, cv2.LINE_AA)
+            drew_ko = False
+            try:
+                from pathlib import Path
+                from PIL import Image as PilImage, ImageDraw, ImageFont
+
+                font = None
+                for fp, idx in (
+                    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 1),
+                    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
+                    ("/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf", 0),
+                    ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf", 0),
+                ):
+                    if Path(fp).is_file():
+                        font = ImageFont.truetype(fp, 17, index=idx)
+                        break
+                if font is not None:
+                    pil_img = PilImage.fromarray(vis)
+                    draw = ImageDraw.Draw(pil_img)
+                    bbox = draw.textbbox((0, 0), label_ko, font=font)
+                    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                    draw.rectangle([8, 8, 22 + tw, 20 + th], fill=(12, 18, 26), outline=(40, 235, 130), width=1)
+                    draw.text((15, 11), label_ko, fill=(70, 255, 155), font=font)
+                    vis = np.asarray(pil_img)
+                    drew_ko = True
+            except Exception:
+                drew_ko = False
+            if not drew_ko:
+                label_ascii = (
+                    f"{primary.name} | W={primary.width_m * 1000:.0f}mm  "
+                    f"open={eff_open * 1000:.0f}mm  yaw={primary.yaw_deg:+.0f}deg"
+                )
+                (tw, th), _ = cv2.getTextSize(label_ascii, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+                cv2.rectangle(vis, (8, 8), (18 + tw, 18 + th + 6), (12, 18, 26), -1)
+                cv2.rectangle(vis, (8, 8), (18 + tw, 18 + th + 6), (40, 235, 130), 1)
+                cv2.putText(vis, label_ascii, (13, 14 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (60, 255, 150), 1, cv2.LINE_AA)
 
     if secondary is not None and secondary.grasp_ok and intrinsics is not None and T_cam_base is not None:
         s_m = np.asarray(secondary.position_m, dtype=np.float64)

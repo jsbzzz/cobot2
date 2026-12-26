@@ -3,7 +3,7 @@
   "variant": "before_z_slice",
   "scenarios": [
     {
-      "scenario": "Scenario A: Vertical Pre-grasp (Real Gazebo Mug)",
+      "scenario": "시나리오 A: 수직 접근 (Gazebo 실물리 머그컵)",
       "filter_method": "z_slice",
       "success": true,
       "error_code": "",
@@ -22,15 +22,15 @@
       "recommended_open_width_mm": 92.0,
       "per_link_removed": {},
       "timings_ms": {
-        "backproject_ms": 2.498,
-        "self_filter_ms": 0.087,
-        "cluster_ms": 5.938,
-        "pca_ms": 2.046,
-        "total_ms": 11.684
+        "backproject_ms": 4.162,
+        "self_filter_ms": 0.123,
+        "cluster_ms": 8.16,
+        "pca_ms": 2.262,
+        "total_ms": 16.193
       }
     },
     {
-      "scenario": "Scenario B: Tall Protrusion (+75 mm Underestimated)",
+      "scenario": "시나리오 B: 돌출부 높이 과소추정 (+75 mm 빨대/캡)",
       "filter_method": "z_slice",
       "success": true,
       "error_code": "",
@@ -49,13 +49,13 @@
       "recommended_open_width_mm": 75.1,
       "per_link_removed": {},
       "timings_ms": {
-        "self_filter_ms": 0.005,
-        "pca_ms": 1.078,
-        "total_ms": 1.233
+        "self_filter_ms": 0.01,
+        "pca_ms": 2.003,
+        "total_ms": 2.292
       }
     },
     {
-      "scenario": "Scenario C: 6-DoF Horizontal Side-Grasp Pre-grasp",
+      "scenario": "시나리오 C: 6-DoF(6자유도) 수평 측면 접근",
       "filter_method": "z_slice",
       "success": true,
       "error_code": "",
@@ -75,8 +75,8 @@
       "per_link_removed": {},
       "timings_ms": {
         "self_filter_ms": 0.004,
-        "pca_ms": 1.285,
-        "total_ms": 1.426
+        "pca_ms": 2.537,
+        "total_ms": 2.72
       }
     }
   ]
