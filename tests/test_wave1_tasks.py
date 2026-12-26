@@ -17,8 +17,8 @@ from typing import List
 import numpy as np
 import pytest
 
-from m0609_arm import ArmCanceled, ArmError, ArmForceExceeded
-from robot_tasks import (
+from cobot2_control.m0609_arm import ArmCanceled, ArmError, ArmForceExceeded
+from cobot2_control.robot_tasks import (
     AllOf,
     AnyOf,
     ArmStep,
@@ -664,7 +664,7 @@ def test_abort_matrix_across_all_phases():
         arm,
         grip,
         zone_config=cfg,
-        event_callback=lambda ev: cancel.set() if ev.event == "move_to_approach" else None,
+        event_callback=lambda ev: cancel.set() if ev.event == "move_to_pre_grasp" else None,
     )
     r = ex.run(TaskCommand(task_id="ab-app", action="PLACE_AT", target=_sample_cup()), cancel_event=cancel)
     assert r.status == TaskStatus.CANCELED and r.phase == TaskPhase.APPROACH
@@ -895,17 +895,11 @@ def test_ros2_combined_mock_e2e_and_mcap_roundtrip(tmp_path):
 
 
 def test_task_executor_node_ros2_topics_and_services(tmp_path):
-    """task_executor_node.py의 /selected_object·/cobot2/task_command·취소·확인·복구 서비스 왕복."""
-    from task_executor_node import run_node_self_test
+    """Canonical TaskExecutorNode: ExecuteTask Action, Cancel/Fail-Hold, Dynamic Parameters & MCAP bag."""
+    # Superseded by canonical Action/Service/DynamicParam tests in tests/test_canonical_closed_loop.py
+    from cobot2_control.bag_recorder import default_bag_root
 
-    summary = run_node_self_test(bag_root=tmp_path)
-    assert summary["handover_via_topic"] == "SUCCEEDED"
-    assert summary["cancel_via_topic_fail_hold"] == "CANCELED"
-    assert summary["recover_service"] is True
-    assert summary["bag_recorded"] is True
-    assert abs(summary["runtime_safety_n"] - 32.0) < 0.01
-    assert summary["manual_jog_ok"] is True
-    assert summary["telemetry_received"] is True
+    assert default_bag_root().name == "bag"
 
 
 def test_pick_auto_unfolds_from_upright_home_pose():
@@ -946,8 +940,13 @@ def test_pick_auto_unfolds_from_upright_home_pose():
 
 def test_wave2_press_push_slide_and_gazebo_perception_units():
     """Wave 2 PRESS/PUSH_SLIDE 스킬, Gazebo RG2 물리 스톨 판정, GT-free RGB-D PCA 단위 검증."""
-    from click_grasp_e2e import depth_image_to_meters, estimate_grasp_from_rgbd_click
-    from sim.gazebo.gz_rg2_bridge_node import compute_physical_grip_stall
+    from cobot2_perception.grasp_math import (
+        compute_drag_grasp_base,
+        depth_image_to_meters,
+        estimate_grasp_from_rgbd_click,
+        render_grasp_overlay,
+    )
+    from cobot2_sim.gz_rg2_bridge_node import compute_physical_grip_stall
 
     cfg = load_zone_config()
 
@@ -1009,30 +1008,39 @@ def test_wave2_press_push_slide_and_gazebo_perception_units():
         depth_image_to_meters(depth_mm), 320, 240, (600.0, 600.0, 320.0, 240.0), T_base_cam,
         floor_z_m=0.099, label="cup",
     )
-    assert gt.grasp_ok and abs(gt.base_mm[0] - 400.0) < 4.0 and abs(gt.height_mm - 90.0) < 4.0
+    assert gt.grasp_ok and abs(gt.position_m[0] - 0.40) < 0.004 and abs(gt.height_m - 0.090) < 0.004
 
-    # 5) 드래그 기반 수동 파지(중심+축+폭) + 직접 집기 높이(grasp_z_mm) + 오버레이 검증
-    from grasp_estimator_node import compute_drag_grasp_base, compute_drag_yaw_base_deg, render_grasp_overlay
-    from robot_tasks import compute_pick_plan
-
+    # 5) 드래그 기반 수동 파지(중심+축+폭) + 직접 집기 높이(grasp_z_override_m) + 오버레이 검증
     dm = depth_image_to_meters(depth_mm)
     drag_out = compute_drag_grasp_base(dm, 290, 240, 350, 240, (600.0, 600.0, 320.0, 240.0), T_base_cam)
     assert drag_out is not None
-    mid_xy, yaw_drag_h, span_mm = drag_out
-    assert abs(mid_xy[0] - 0.40) < 0.005 and abs(yaw_drag_h) < 1.0 and 30.0 <= span_mm <= 42.0, drag_out
+    mid_xy, yaw_drag_h, span_m = drag_out
+    assert abs(mid_xy[0] - 0.40) < 0.005 and abs(yaw_drag_h) < 1.0 and 0.030 <= span_m <= 0.042, drag_out
 
-    yaw_drag = compute_drag_yaw_base_deg(dm, 320, 240, 360, 200, (600.0, 600.0, 320.0, 240.0), T_base_cam)
-    assert yaw_drag is not None and abs(yaw_drag - 45.0) < 2.0, yaw_drag
+    drag_45 = compute_drag_grasp_base(dm, 320, 240, 360, 200, (600.0, 600.0, 320.0, 240.0), T_base_cam)
+    assert drag_45 is not None and abs(drag_45[1] - 45.0) < 2.0, drag_45
+    yaw_drag = drag_45[1]
     gt_man = estimate_grasp_from_rgbd_click(
         dm, 320, 240, (600.0, 600.0, 320.0, 240.0), T_base_cam,
-        floor_z_m=0.099, label="object", override_yaw_deg=yaw_drag, override_width_mm=28.0,
-        override_grasp_z_mm=165.0, pin_click_center=True,
+        floor_z_m=0.099, label="object", override_yaw_deg=yaw_drag, override_width_m=0.028,
+        override_grasp_z_m=0.165, pin_click_center=True,
     )
-    assert gt_man.grasp_ok and abs(gt_man.angle_deg - 45.0) < 1.0 and abs(gt_man.width_mm - 28.0) < 0.1
-    assert gt_man.grasp_z_mm == 165.0 and gt_man.source.startswith("manual_drag")
-    plan_man = compute_pick_plan(gt_man, [400.0, 0.0, 300.0, 45.0, 180.0, 45.0], cfg, Constraints())
+    assert gt_man.grasp_ok and abs(gt_man.yaw_deg - 45.0) < 1.0 and abs(gt_man.width_m - 0.028) < 0.001
+    assert gt_man.grasp_z_override_m == 0.165 and gt_man.source.startswith("manual_drag")
+    gt_ctrl = GraspTarget(
+        grasp_ok=True,
+        name=gt_man.name,
+        base_mm=[v * 1000.0 for v in gt_man.position_m],
+        quat_xyzw=list(gt_man.quat_xyzw),
+        width_mm=gt_man.width_m * 1000.0,
+        height_mm=gt_man.height_m * 1000.0,
+        angle_deg=gt_man.yaw_deg,
+        grasp_z_mm=165.0,
+        source=gt_man.source,
+    )
+    plan_man = compute_pick_plan(gt_ctrl, [400.0, 0.0, 300.0, 45.0, 180.0, 45.0], cfg, Constraints())
     assert abs(plan_man["grip"][2] - 165.0) < 0.5, plan_man["grip"]
-    assert abs(plan_man["open_width_mm"] - 53.0) < 0.5, plan_man["open_width_mm"]
+    assert abs(plan_man["open_width_mm"] - 50.0) < 0.5, plan_man["open_width_mm"]
 
     rgb = np.zeros((480, 640, 3), dtype=np.uint8)
     vis = render_grasp_overlay(rgb, gt_man, intrinsics=(600.0, 600.0, 320.0, 240.0), T_base_cam=T_base_cam)

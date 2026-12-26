@@ -30,7 +30,7 @@ import threading
 import time
 from typing import List, Optional
 
-from m0609_arm import (
+from cobot2_control.m0609_arm import (
     ArmCanceled,
     ArmError,
     ArmForceExceeded,

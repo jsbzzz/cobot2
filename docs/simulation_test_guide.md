@@ -47,65 +47,64 @@ ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
 실물 로봇과 **동일한 ROS 2 토픽·서비스·액션 계약**으로 물리 접촉·중력·외력·가상 D435i RGB-D 카메라를 검증하는 통합 환경입니다. 시뮬레이터 내부 정답(GT) 좌표를 실행기에 넘기지 않고, 실제 카메라 영상·깊이·`tf2`(또는 별도 `4060 컴퓨터`의 세그멘테이션 모델 출력)만으로 파지점을 계산해 태스크를 수행합니다.
 
 ### 3.1 월드 및 로봇 구성
-- **일상 보조공학 월드** ([`sim/gazebo/cobot2_assistive_room.sdf`](../sim/gazebo/cobot2_assistive_room.sdf)):
-  - 작업대(`Z = 0.099 m`, `config/zones.yaml` 정합), 정리 트레이(`tidy_tray`), 코스터(`coaster_plate`, `PLACE_ON_OBJECT`), 스탠드(`desk_lamp` 장애물)
+- **일상 보조공학 월드** ([`src/cobot2_sim/worlds/cobot2_assistive_room.sdf`](../src/cobot2_sim/worlds/cobot2_assistive_room.sdf)):
+  - 작업대(`Z = 0.099 m`, `src/cobot2_control/config/zones.yaml` 정합), 정리 트레이(`tidy_tray`), 코스터(`coaster_plate`, `PLACE_ON_OBJECT`), 스탠드(`desk_lamp` 장애물)
   - 물리 강체 일상 물체 9종: `mug`(머그컵), `water_bottle`(생수병), `cup`(컵), `remote`(리모컨), `medicine_bottle`(약통), `snack_box`(과자 상자), `smartphone`(스마트폰), `spoon_tool`(긴 스푼), `flat_card`(6 mm 얇은 카드 — `PUSH_SLIDE`)
   - 물리 스프링 스위치 패널(`switch_panel`): `call_button` / `lamp_switch` (14 mm 스트로크, `1100 N/m` 스프링, `>= 4 mm` 눌림 시 `/sim/button_events` 발행 — `PRESS`)
-- **통합 로봇 URDF** ([`sim/gazebo/urdf/m0609_rg2_camera_gz.urdf.xacro`](../sim/gazebo/urdf/m0609_rg2_camera_gz.urdf.xacro)):
+- **통합 로봇 URDF** ([`src/cobot2_sim/urdf/m0609_rg2_camera_gz.urdf.xacro`](../src/cobot2_sim/urdf/m0609_rg2_camera_gz.urdf.xacro)):
   - M0609 (`gz_ros2_control` 100 Hz) + DRCF 3.0.1 에뮬레이터 (`gazebo_connection` 동기화, 기동 시 `GripperDA_v2` Z=222 mm TCP 자동 등록)
   - 손목 6축 Force/Torque 센서 (125 Hz + 5-샘플 중앙값 필터 → `/rt_topic/external_tcp_force`, 100 Hz 컨트롤러 앨리어싱 방지)
   - 가상 D435i RGB-D (`640×480` 15 Hz → `/camera/color/image_raw`, `/camera/aligned_depth_to_color/image_raw`, `/camera/color/camera_info`, `/camera/depth/color/points`)
-  - OnRobot RG2 (Gazebo Harmonic 네이티브 6축 `JointPositionController` + [`gz_rg2_bridge_node.py`](../sim/gazebo/gz_rg2_bridge_node.py) → `/onrobot/gripper_cmd`, `/onrobot/status`, `virtual_assume_grasp:=false` 실물리 스톨 파지 판정)
+  - OnRobot RG2 (Gazebo Harmonic 네이티브 6축 `JointPositionController` + [`gz_rg2_bridge_node.py`](../src/cobot2_sim/cobot2_sim/gz_rg2_bridge_node.py) → `/onrobot/gripper_cmd`, `/onrobot/status`, `virtual_assume_grasp:=false` 실물리 스톨 파지 판정)
 
-### 3.2 실행 방법 A — 노트북 단독 (3-계층 노드 + 모듈형 HMI 콘솔)
+### 3.2 실행 방법 A — 노트북 단독 (표준 ROS 2 패키지 + 모듈형 HMI 콘솔)
 
-`launch_cobot2_gazebo.py`는 기본으로 `grasp_estimator_node.py`(파지점·오버레이)와 `task_executor_node.py`(태스크·수동 조그·런타임 제약·텔레메트리)를 함께 기동합니다.
+`cobot2_gazebo.launch.py`는 이벤트 기반(`OnProcessExit`)으로 Gazebo, DRCF, RG2/F/T 브리지, `cobot2_perception` (`grasp_estimator_node`), `cobot2_control` (`task_executor_node`)을 순서대로 기동합니다.
 
 ```bash
-# 터미널 1: Gazebo Harmonic 실물리 + DRCF + RG2/F/T 브리지 + grasp_estimator + task_executor
-cd ~/workspace/cobot2
-source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
-CYCLONEDDS_URI="file://$HOME/workspace/cobot2/config/cyclonedds/cyclonedds.xml" \
-ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
-  ros2 launch sim/gazebo/launch_cobot2_gazebo.py
+# 터미널 1: 로컬 격리 환경 전환 + Gazebo Harmonic 실물리 + 인식/제어 노드 기동
+source scripts/ros_env.sh local
+ros2 launch cobot2_sim cobot2_gazebo.launch.py
 
-# 터미널 2: 모듈형 운영·디버그 HMI 콘솔 (기존 click_grasp_e2e.py로 실행해도 동일)
-cd ~/workspace/cobot2
-source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
-CYCLONEDDS_URI="file://$HOME/workspace/cobot2/config/cyclonedds/cyclonedds.xml" \
-ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
-  python3 cobot2_hmi.py
+# 터미널 2: 모듈형 운영·디버그 HMI 콘솔 실행 (Action/Service/Dynamic Parameters 클라이언트)
+source scripts/ros_env.sh local
+ros2 run cobot2_hmi cobot2_hmi
 ```
 
 1. **`관찰자세 (LOOKOUT)`**를 눌러 가상 D435i가 작업대를 내려다보게 합니다.
-2. **파지점·축 지정**: 영상에서 **좌클릭**(RGB-D PCA 자동 추정), **좌클릭 드래그**(파지 닫힘축 `Yaw` 직접 지정 + 중심 고정), 또는 하단 **수동 직접 지정 바**(`[X,Y,Z,W,H,Yaw]` 입력) 중 원하는 방식을 선택합니다. 오버레이에 파지 중심·닫힘축·손가락 패드가 실시간 표시됩니다.
-3. **목적지·태스크 실행**: 등록 구역 / **우클릭 3D 지점** / **직접 XYZ 입력** 중 목적지를 고른 뒤 `HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `PRESS`, `PUSH_SLIDE`를 실행합니다.
-4. **런타임 외력 상한 & 수동 제어**: 브링업 재기동 없이 `외력 상한(5~60 N)`·속도를 슬라이더로 즉시 바꿀 수 있으며, 우측 **`수동 조그 · 임의 좌표 · RG2`** 탭과 좌측 **실시간 외력 그래프 + 색상 로그 콘솔**로 문제 원인을 바로 확인할 수 있습니다.
+2. **파지점·축 지정**: 영상에서 **좌클릭**(RGB-D PCA 자동 추정), **좌클릭 드래그**(두 손가락 중심·닫힘축 `Yaw`·폭 직접 지정), **RViz2 Publish Point(`/clicked_point`)**, 또는 하단 **수동 직접 지정 바** 중 원하는 방식을 선택합니다. 오버레이에 물체 폭(초록)과 최소 사전 개방 폭(청록)이 실시간 표시됩니다.
+3. **2스텝 Closed-Loop 파지 실행**: `2-Step 근접 재관측 ON` 상태에서 태스크(`HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `PRESS`, `PUSH_SLIDE`)를 실행하면 **좁은 그리퍼 폭(20 mm)으로 이동 → Pre-grasp 도착 → 근접 `RefineGrasp.srv` 재관측 & 장애물 회랑 클램핑 → 최소 폭 사전 개방 → 단거리 하강 파지** 순으로 동작합니다.
+4. **런타임 Dynamic Parameters & 수동 제어**: 브링업 재기동 없이 ROS 2 `SetParameters`로 `외력 상한(5~60 N)`·속도·2스텝 재관측을 즉시 바꿀 수 있으며, 우측 **`수동 조그 · 임의 좌표 · RG2`** 탭과 좌측 **실시간 외력 그래프 + 색상 로그 콘솔**로 상태를 확인합니다.
 5. GUI 없이 자동 E2E 검증만 돌릴 때:
    ```bash
    # 터미널 1에서 headless:=true 로 기동 후
-   ros2 launch sim/gazebo/launch_cobot2_gazebo.py headless:=true rviz:=false
-   # 터미널 2에서 5단계 자동 E2E (토픽·RG2·LOOKOUT·GT-Free PCA·물리 PLACE_AT) 실행
-   python3 sim/gazebo/verify_gazebo_e2e.py --run-pick
+   source scripts/ros_env.sh local
+   ros2 launch cobot2_sim cobot2_gazebo.launch.py headless:=true rviz:=false
+   # 터미널 2에서 자동 E2E (센서·TF·GT-Free EstimateGrasp·2스텝 Closed-Loop PLACE_AT + PRESS) 실행
+   source scripts/ros_env.sh local
+   ros2 run cobot2_sim verify_gazebo_e2e --run-pick --run-press
    ```
 
 ### 3.3 실행 방법 B — 분산 실행 (`다른 노트북` Gazebo ↔ `4060 컴퓨터` 인식/HMI)
 
-3-계층 노드(`grasp_estimator_node`, `task_executor_node`, `cobot2_hmi`)가 모두 표준 ROS 2 토픽·서비스로만 통신하므로 원하는 노드를 `4060 컴퓨터`와 `다른 노트북`에 자유롭게 나눠 배치할 수 있습니다. (양쪽 PC의 `ROS_DOMAIN_ID`를 맞추고 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`는 해제합니다.)
+표준 ROS 2 패키지(`cobot2_perception`, `cobot2_control`, `cobot2_sim`, `cobot2_hmi`)가 타입 인터페이스(`cobot2_msgs`)로만 통신하므로 `source scripts/ros_env.sh lan <DOMAIN_ID>`로 전환해 `4060 컴퓨터`와 `다른 노트북`에 자유롭게 분산 배치할 수 있습니다.
 
 ```bash
 # [다른 노트북] Gazebo + task_executor_node 기동 (인식 노드는 4060 컴퓨터로 분리)
-ros2 launch sim/gazebo/launch_cobot2_gazebo.py start_estimator:=false
+source scripts/ros_env.sh lan 4
+ros2 launch cobot2_sim cobot2_gazebo.launch.py start_estimator:=false
 
-# [4060 컴퓨터 - 터미널 1] 세그멘테이션 모델 실행 (택 1)
+# [4060 컴퓨터 - 터미널 1] 세그멘테이션 모델 실행
+source scripts/ros_env.sh lan 4
 ros2 launch universal_seg_tools seg_rgbd.launch.py target_select_mode:=point_uv
-# 또는: python3 live_object.py
 
-# [4060 컴퓨터 - 터미널 2] 파지 추정 + 오버레이 노드 실행
-python3 grasp_estimator_node.py --ros-args -p perception_mode:=auto
+# [4060 컴퓨터 - 터미널 2] 파지 추정 + 2스텝 RefineGrasp 노드 실행
+source scripts/ros_env.sh lan 4
+ros2 run cobot2_perception grasp_estimator_node --ros-args -p perception_mode:=auto
 
-# [다른 노트북 또는 4060 컴퓨터] 모듈형 HMI 콘솔 실행 (어느 PC에서나 동일)
-python3 cobot2_hmi.py
+# [다른 노트북 또는 4060 컴퓨터] 모듈형 HMI 콘솔 실행
+source scripts/ros_env.sh lan 4
+ros2 run cobot2_hmi cobot2_hmi
 ```
 
 > **참고**: 헤드리스 검증에서 `PLACE_AT` (머그컵 GT-free 클릭 → 물리 스톨 파지 `GRIP=1` → 15.7 cm 인양 → `place_default` 배치)와 `PRESS` (스프링 `call_button` 4.02 mm 물리 눌림 + `ForceExceed(z=6.33N>=6.00N)` 종료 후 원복)까지 실제 물리 왕복을 확인했습니다. (참고용 경량 초기 월드 [`sim/gazebo/cobot2_tabletop.sdf`](../sim/gazebo/cobot2_tabletop.sdf)도 유지되어 있습니다.)

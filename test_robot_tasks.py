@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from bag_recorder import (
+from cobot2_control.bag_recorder import (
     BagRecorder,
     BagReplayer,
     PROFILE_DEBUG,
@@ -33,8 +33,8 @@ from bag_recorder import (
     export_mcap_to_csv,
     make_episode_dir,
 )
-from m0609_arm import M0609Arm
-from robot_tasks import (
+from cobot2_control.m0609_arm import M0609Arm
+from cobot2_control.robot_tasks import (
     DestinationSpec,
     ExecutionEvent,
     ExecutionJitter,
@@ -47,7 +47,7 @@ from robot_tasks import (
     create_rg2_adapter,
     load_zone_config,
 )
-from virtual_scene_pub import VirtualScenePublisher
+from cobot2_control.virtual_scene_pub import VirtualScenePublisher
 
 
 def _configure_local_dds() -> None:

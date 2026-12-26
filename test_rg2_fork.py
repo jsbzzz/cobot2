@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Optional
 
-from rg2_gripper import MAX_WIDTH_MM, joint_rad_to_width_mm, width_mm_to_joint_rad
+from cobot2_control.rg2_gripper import MAX_WIDTH_MM, joint_rad_to_width_mm, width_mm_to_joint_rad
 
 GSTA_BITS = (
     (0, "BUSY"),

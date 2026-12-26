@@ -127,22 +127,26 @@ cobot2/
 └── (Wave 1 예정) robot_tasks.py   # [Part 3] ArmStep/GripStep & TaskExecutor + BagRecorder
 ```
 
-### 2단계 (팀 브랜치 `main` 통합 후): `colcon build` 기반 ROS 2 패키지화
+### 2단계 (완료): `colcon build` 기반 표준 ROS 2 패키지화 (`src/cobot2_*`)
 
-브랜치가 한 번 합쳐져 충돌 위험이 사라진 시점에 역할별 `ament_python` 패키지로 승격합니다.
+팀원 브랜치(`feat/modular-grasp`, `feat/eye-tracking`, `feat/camera-calibration`, `feat/robot-scan`)와 파일 경로 충돌이 없는 `src/cobot2_*` 하위 구조로 정석 패키지 승격을 완료했습니다.
 
 ```text
 cobot2/
+├── bag/                           # MCAP 에피소드 저장 루트 (.gitignore 제외)
 ├── config/
-│   ├── cyclonedds/
-│   └── zones.yaml                 # 작업 영역(AREA_X/Y), FLOOR_Z, handover/tidy 구역 좌표
-├── docs/
+│   ├── cyclonedds/                # 팀 공용 CycloneDDS 템플릿
+│   └── rviz/                      # RViz 리허설 설정
+├── docs/                          # 설계서 · 런북 · engineering_casebook.html
+├── scripts/
+│   └── ros_env.sh                 # 터미널 local/lan DDS 전환 헬퍼
 └── src/
-    ├── universal_seg_tools/       # [공통] 2D 세그멘테이션 + mask_to_3d_node
-    ├── cobot2_control/            # [Part 3] m0609_arm, rg2_gripper, robot_tasks, task_executor_node
-    ├── cobot2_perception/         # [Part 2] grasp_select, pca_2d, grconvnet, target 퍼블리셔
-    ├── cobot2_gaze/               # [Part 1] eye_tracking + ROS 래퍼 노드
-    └── cobot2_hri/                # [Part 4] voice_intent, user_ui, task_orchestrator, 통합 launch
+    ├── cobot2_msgs/               # [계약] 타입화된 .msg / .srv / .action IDL 패키지
+    ├── cobot2_perception/         # [Part 2] GT-Free RGB-D 6-DoF 파지 + 2스텝 RefineGrasp.srv + 선택적 /selected_object 브리지
+    ├── cobot2_control/            # [Part 3] ArmStep/GripStep + 좁은 폭 이동 + ExecuteTask/ManualMove Action + Dynamic Params + BagRecorder
+    ├── cobot2_sim/                # [시뮬] Gazebo Harmonic 월드 · URDF · 이벤트 기반 Launch · RG2/F/T 브리지 · E2E 검증기
+    ├── cobot2_hmi/                # [HMI] Action/Service/Dynamic Parameter 클라이언트 기반 모듈형 콘솔
+    └── universal_seg_tools/       # [공통] 2D 세그멘테이션 + mask_to_3d_node
 ```
 
 ---

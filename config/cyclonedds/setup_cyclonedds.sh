@@ -3,7 +3,7 @@
 #
 # Usage:
 #   ./setup_cyclonedds.sh                               # Interactive prompts
-#   ./setup_cyclonedds.sh --nic enp1s0 --peer 192.168.1.201
+#   ./setup_cyclonedds.sh --nic <NIC_NAME> --peer <PEER_IP>
 #   ./setup_cyclonedds.sh --non-interactive             # Defaults (autodetermine + multicast)
 
 set -euo pipefail

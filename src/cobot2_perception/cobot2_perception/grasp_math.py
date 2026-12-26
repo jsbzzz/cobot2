@@ -1,0 +1,838 @@
+"""Pure-Python 6-DoF RGB-D grasp geometry, corridor clearance, and 2-step pre-grasp refinement.
+
+All internal quantities follow REP-103 SI units: meters [m], radians [rad] (degrees explicitly suffixed `_deg`),
+and quaternions `[qx, qy, qz, qw]`. Zero ROS runtime dependency in core math functions.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from .pca_2d import Pca2DConfig, build_topdown_rotation, estimate_grasp_2d_pca, normalize_pi_yaw
+
+DEFAULT_APPROACH_DIST_M = 0.12
+DEFAULT_MAX_OPEN_M = 0.095
+DEFAULT_MIN_OPEN_M = 0.025
+
+
+@dataclass
+class GraspEstimate:
+    """Canonical 6-DoF grasp representation (SI meters + quaternion in `base_link`).
+
+    Orientation convention (`quat_xyzw` -> `R_base_grasp`):
+      +Z = approach direction (pointing along finger tips toward the object)
+      +Y = closing axis (line connecting left and right finger pads)
+      +X = Y x Z
+    """
+
+    grasp_ok: bool = False
+    reason: str = ""
+    name: str = "object"
+    source: str = "rgbd_pca2d"
+    frame_id: str = "base_link"
+    stamp_s: float = field(default_factory=time.time)
+    position_m: Tuple[float, float, float] = (0.0, 0.0, 0.0)  # object top/reference XYZ in base_link [m]
+    quat_xyzw: Tuple[float, float, float, float] = (0.0, 1.0, 0.0, 0.0)  # top-down yaw=0 default
+    approach_distance_m: float = DEFAULT_APPROACH_DIST_M
+    width_m: float = 0.0
+    height_m: float = 0.0
+    clearance_width_m: float = 0.0  # <= 0 means unconstrained within max gripper opening
+    side_obstacle_m: float = 0.0
+    grasp_z_override_m: Optional[float] = None
+    score: float = 0.0
+    recommended_force_n: float = 0.0
+
+    @property
+    def rotation_matrix(self) -> np.ndarray:
+        return Rotation.from_quat(list(self.quat_xyzw)).as_matrix()
+
+    @property
+    def approach_axis(self) -> np.ndarray:
+        return self.rotation_matrix[:, 2]
+
+    @property
+    def closing_axis(self) -> np.ndarray:
+        return self.rotation_matrix[:, 1]
+
+    @property
+    def yaw_deg(self) -> float:
+        return yaw_deg_from_quat(self.quat_xyzw)
+
+
+@dataclass
+class RefineOutcome:
+    success: bool
+    error_code: str = ""
+    message: str = ""
+    refined: Optional[GraspEstimate] = None
+    center_shift_m: float = 0.0
+    yaw_shift_deg: float = 0.0
+    width_delta_m: float = 0.0
+    recommended_open_width_m: float = 0.0
+
+
+def build_topdown_grasp_quat(yaw_deg: float) -> Tuple[float, float, float, float]:
+    """Return quaternion `[qx, qy, qz, qw]` for a top-down grasp with closing axis at `yaw_deg` in `base_link` XY."""
+    R = build_topdown_rotation(math.radians(float(yaw_deg)), convention="doosan_z")
+    q = Rotation.from_matrix(R).as_quat()
+    return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+
+
+def yaw_deg_from_quat(quat_xyzw: Sequence[float]) -> float:
+    """Extract normalized parallel-jaw closing-axis yaw in [-90, 90] deg from grasp quaternion."""
+    R = Rotation.from_quat([float(x) for x in quat_xyzw]).as_matrix()
+    close_xy = R[:2, 1]
+    if float(np.linalg.norm(close_xy)) < 1e-6:
+        return 0.0
+    return round(math.degrees(normalize_pi_yaw(math.atan2(float(close_xy[1]), float(close_xy[0])))), 2)
+
+
+def depth_image_to_meters(depth_img: np.ndarray) -> np.ndarray:
+    """Convert `16UC1` (mm, RealSense) or `32FC1` (m, Gazebo) depth image to float64 meters."""
+    arr = np.asarray(depth_img)
+    if arr.dtype == np.uint16:
+        out = arr.astype(np.float64) * 0.001
+        out[arr == 0] = np.nan
+        return out
+    out = arr.astype(np.float64)
+    out[~np.isfinite(out) | (out <= 0.0)] = np.nan
+    return out
+
+
+def pointcloud2_xyz_to_numpy(msg) -> np.ndarray:
+    """Vectorized `(N, 3)` float64 XYZ extraction from `sensor_msgs/msg/PointCloud2` (no Python per-point loop)."""
+    n_pts = int(msg.width) * int(msg.height)
+    if n_pts == 0 or not msg.data:
+        return np.empty((0, 3), dtype=np.float64)
+    offsets = {f.name: int(f.offset) for f in msg.fields}
+    if not {"x", "y", "z"}.issubset(offsets):
+        return np.empty((0, 3), dtype=np.float64)
+    endian = ">" if msg.is_bigendian else "<"
+    dtype = np.dtype(
+        {
+            "names": ["x", "y", "z"],
+            "formats": [endian + "f4", endian + "f4", endian + "f4"],
+            "offsets": [offsets["x"], offsets["y"], offsets["z"]],
+            "itemsize": int(msg.point_step),
+        }
+    )
+    structured = np.frombuffer(msg.data, dtype=dtype, count=n_pts)
+    pts = np.column_stack([structured["x"], structured["y"], structured["z"]]).astype(np.float64, copy=False)
+    valid = np.all(np.isfinite(pts), axis=1)
+    return pts[valid]
+
+
+def backproject_pixel_to_base(
+    depth_m: np.ndarray,
+    u: int,
+    v: int,
+    intrinsics: Tuple[float, float, float, float],
+    T_base_cam: np.ndarray,
+    *,
+    patch_radius: int = 2,
+    min_depth_m: float = 0.12,
+    max_depth_m: float = 2.5,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Backproject a pixel `(u, v)` using a 5x5 median depth patch into `(p_cam_m, p_base_m)`."""
+    h, w = depth_m.shape[:2]
+    if not (0 <= u < w and 0 <= v < h):
+        return None
+    fx, fy, cx, cy = intrinsics
+    if fx <= 0.0 or fy <= 0.0:
+        return None
+    patch = depth_m[
+        max(0, v - patch_radius):min(h, v + patch_radius + 1),
+        max(0, u - patch_radius):min(w, u + patch_radius + 1),
+    ]
+    valid = patch[np.isfinite(patch) & (patch >= min_depth_m) & (patch <= max_depth_m)]
+    if valid.size == 0:
+        return None
+    z_m = float(np.median(valid))
+    p_cam = np.array([(u - cx) * z_m / fx, (v - cy) * z_m / fy, z_m], dtype=np.float64)
+    p_base = (np.asarray(T_base_cam, dtype=np.float64) @ np.append(p_cam, 1.0))[:3]
+    return p_cam, p_base
+
+
+def compute_drag_grasp_base(
+    depth_m: np.ndarray,
+    u1: int,
+    v1: int,
+    u2: int,
+    v2: int,
+    intrinsics: Tuple[float, float, float, float],
+    T_base_cam: np.ndarray,
+) -> Optional[Tuple[Tuple[float, float], float, float]]:
+    """Convert two-finger image drag `(u1,v1)->(u2,v2)` into `(center_xy_m, yaw_deg, span_m)` in `base_link`."""
+    if math.hypot(u2 - u1, v2 - v1) < 6.0:
+        return None
+    p1 = backproject_pixel_to_base(depth_m, u1, v1, intrinsics, T_base_cam)
+    p2 = backproject_pixel_to_base(depth_m, u2, v2, intrinsics, T_base_cam)
+    if p1 is None and p2 is None:
+        return None
+    fx, fy, cx, cy = intrinsics
+    T = np.asarray(T_base_cam, dtype=np.float64)
+    if p1 is not None:
+        p1_cam, p1_base = p1
+        z_ref = float(p1_cam[2])
+    else:
+        assert p2 is not None
+        z_ref = float(p2[0][2])
+        p1_cam = np.array([(u1 - cx) * z_ref / fx, (v1 - cy) * z_ref / fy, z_ref], dtype=np.float64)
+        p1_base = (T @ np.append(p1_cam, 1.0))[:3]
+
+    if p2 is not None and abs(float(p2[0][2]) - z_ref) <= 0.12:
+        p2_base = p2[1]
+    else:
+        p2_cam = np.array([(u2 - cx) * z_ref / fx, (v2 - cy) * z_ref / fy, z_ref], dtype=np.float64)
+        p2_base = (T @ np.append(p2_cam, 1.0))[:3]
+
+    dxy = p2_base[:2] - p1_base[:2]
+    dist_m = float(np.linalg.norm(dxy))
+    if dist_m < 1e-4:
+        return None
+    mid_xy = (0.5 * float(p1_base[0] + p2_base[0]), 0.5 * float(p1_base[1] + p2_base[1]))
+    yaw_deg = round(math.degrees(normalize_pi_yaw(math.atan2(float(dxy[1]), float(dxy[0])))), 1)
+    span_m = round(max(0.008, min(0.094, dist_m)), 4)
+    return mid_xy, yaw_deg, span_m
+
+
+def compute_corridor_clearance_m(
+    all_roi_base: Optional[np.ndarray],
+    pts_obj_base: np.ndarray,
+    center_xy_m: np.ndarray,
+    width_m: float,
+    yaw_deg: float,
+    floor_z_m: float,
+    *,
+    z_top_m: Optional[float] = None,
+    pad_orth_half_m: float = 0.018,
+    search_half_m: float = 0.075,
+) -> Tuple[float, float]:
+    """Measure symmetric obstacle-free opening corridor along `±u_close` and side obstacle height.
+
+    Returns:
+      (clearance_width_m, side_obstacle_m)
+      - `clearance_width_m == 0.0` indicates no obstacles detected inside `±search_half_m` (unconstrained).
+      - `clearance_width_m > 0.0` is `2 * min(d_pos, d_neg)` between center and nearest corridor obstacle.
+      - `side_obstacle_m` is obstacle height above `floor_z_m` inside the immediate finger entry pocket.
+    """
+    if all_roi_base is None or all_roi_base.shape[0] == 0:
+        return 0.0, 0.0
+
+    yaw = math.radians(float(yaw_deg))
+    u_close = np.array([math.cos(yaw), math.sin(yaw)], dtype=np.float64)
+    u_orth = np.array([-math.sin(yaw), math.cos(yaw)], dtype=np.float64)
+
+    rel_obj = pts_obj_base[:, :2] - center_xy_m[None, :]
+    obj_half_close = (
+        float(np.percentile(np.abs(rel_obj @ u_close), 98.0))
+        if rel_obj.shape[0] >= 5
+        else width_m * 0.5
+    )
+    half_clear = max(width_m * 0.5, obj_half_close)
+
+    z_cap = (z_top_m + 0.045) if z_top_m is not None else (floor_z_m + 0.25)
+    z_mask = (all_roi_base[:, 2] > floor_z_m + 0.008) & (all_roi_base[:, 2] <= z_cap)
+    cand = all_roi_base[z_mask]
+    if cand.shape[0] == 0:
+        return 0.0, 0.0
+
+    rel_all = cand[:, :2] - center_xy_m[None, :]
+    p_close = rel_all @ u_close
+    p_orth = np.abs(rel_all @ u_orth)
+    in_strip = (p_orth <= pad_orth_half_m) & (np.abs(p_close) > half_clear + 0.006) & (np.abs(p_close) <= search_half_m)
+    strip_pts = cand[in_strip]
+    strip_pc = p_close[in_strip]
+
+    pos_pc = strip_pc[strip_pc > 0.0]
+    neg_pc = -strip_pc[strip_pc < 0.0]
+
+    # Require >= 8 obstacle points per side to avoid single-pixel depth noise collapsing the corridor
+    d_pos = float(np.percentile(pos_pc, 5.0)) if pos_pc.size >= 8 else float("inf")
+    d_neg = float(np.percentile(neg_pc, 5.0)) if neg_pc.size >= 8 else float("inf")
+    d_min = min(d_pos, d_neg)
+    clearance_width_m = round(2.0 * d_min, 4) if math.isfinite(d_min) else 0.0
+
+    # Immediate finger-entry pocket obstacle height (legacy diagnostic + safety check)
+    pocket_mask = (np.abs(strip_pc) >= half_clear + 0.010) & (np.abs(strip_pc) <= half_clear + 0.032)
+    pocket_pts = strip_pts[pocket_mask]
+    if pocket_pts.shape[0] >= 12:
+        side_h = max(0.0, float(np.percentile(pocket_pts[:, 2], 85.0)) - floor_z_m)
+    else:
+        side_h = 0.0
+    return clearance_width_m, round(side_h, 4)
+
+
+def compute_minimal_open_width_m(
+    width_m: float,
+    clearance_width_m: float = 0.0,
+    *,
+    margin_per_side_m: float = 0.011,
+    min_margin_per_side_m: float = 0.004,
+    pad_thickness_per_side_m: float = 0.009,
+    min_open_m: float = DEFAULT_MIN_OPEN_M,
+    max_open_m: float = DEFAULT_MAX_OPEN_M,
+) -> Tuple[float, bool]:
+    """Compute minimal safe pre-grasp opening width clamped by neighbor corridor clearance.
+
+    Formula:
+      W_desired = W_obj + 2 * margin_per_side_m
+      W_cap     = min(max_open_m, clearance_width_m - 2 * pad_thickness_per_side_m)  if clearance_width_m > 0
+                  else max_open_m
+      blocked   = W_cap < (W_obj + 2 * min_margin_per_side_m)
+      W_open    = clamp(W_desired, max(min_open_m, W_obj + 2 * min_margin_per_side_m), W_cap)
+    """
+    w = max(0.005, float(width_m))
+    required_min = w + 2.0 * float(min_margin_per_side_m)
+    desired = max(float(min_open_m), w + 2.0 * float(margin_per_side_m))
+
+    if clearance_width_m > 0.0:
+        w_cap = min(float(max_open_m), float(clearance_width_m) - 2.0 * float(pad_thickness_per_side_m))
+    else:
+        w_cap = float(max_open_m)
+
+    if w_cap < required_min:
+        return round(max(0.0, w_cap), 4), True
+    w_open = min(max(desired, required_min), w_cap)
+    return round(w_open, 4), False
+
+
+def estimate_grasp_from_cloud_base(
+    pts_base: np.ndarray,
+    *,
+    floor_z_m: float = 0.099,
+    label: str = "object",
+    source: str = "universal_seg_tools+pca2d",
+    score: float = 80.0,
+    all_roi_base: Optional[np.ndarray] = None,
+    override_yaw_deg: Optional[float] = None,
+    override_width_m: Optional[float] = None,
+    override_center_xy_m: Optional[Tuple[float, float]] = None,
+    override_grasp_z_m: Optional[float] = None,
+    approach_distance_m: float = DEFAULT_APPROACH_DIST_M,
+) -> GraspEstimate:
+    """Estimate a canonical 6-DoF `GraspEstimate` from a `base_link` object point cloud `(N, 3)` [m]."""
+    pts = np.asarray(pts_base, dtype=np.float64).reshape(-1, 3)
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    if pts.shape[0] < 8:
+        return GraspEstimate(
+            grasp_ok=False,
+            reason="유효한 3D 물체 점군이 부족합니다 (< 8 pts).",
+            name=label,
+            source=source,
+        )
+
+    above_floor = pts[pts[:, 2] >= floor_z_m + 0.002]
+    if above_floor.shape[0] >= 8:
+        pts = above_floor
+
+    z_top_m = float(np.percentile(pts[:, 2], 92.0))
+    height_m = max(0.002, z_top_m - floor_z_m)
+    center_xy_m = np.median(pts[:, :2], axis=0)
+    yaw_deg = 0.0
+    width_m = float(np.ptp(pts[:, 0]))
+
+    if pts.shape[0] >= 25:
+        pca_cfg = Pca2DConfig(
+            floor_z_m=floor_z_m,
+            floor_point_margin_m=0.003,
+            min_valid_points=20,
+            max_gripper_open_m=DEFAULT_MAX_OPEN_M,
+            width_occlusion_scale=1.12,
+            tool_convention="doosan_z",
+        )
+        res = estimate_grasp_2d_pca(pts, cfg=pca_cfg)
+        if res is not None:
+            center_xy_m = res.pos_m[:2]
+            yaw_deg = float(res.yaw_deg)
+            yaw_r = math.radians(yaw_deg)
+            u_close = np.array([math.cos(yaw_r), math.sin(yaw_r)], dtype=np.float64)
+            proj_c = (pts[:, :2] - center_xy_m[None, :]) @ u_close
+            span_96_m = float(np.percentile(proj_c, 98.0) - np.percentile(proj_c, 2.0))
+            width_m = max(0.006, float(res.width_minor_m), min(DEFAULT_MAX_OPEN_M, span_96_m))
+            z_top_m = max(z_top_m, float(res.z_surface_m))
+            height_m = max(0.002, z_top_m - floor_z_m)
+    else:
+        width_m = max(0.006, min(float(np.ptp(pts[:, 0])), float(np.ptp(pts[:, 1]))))
+
+    manual_used = False
+    if override_center_xy_m is not None:
+        center_xy_m = np.array([float(override_center_xy_m[0]), float(override_center_xy_m[1])], dtype=np.float64)
+        manual_used = True
+    if override_yaw_deg is not None:
+        yaw_deg = float(math.degrees(normalize_pi_yaw(math.radians(float(override_yaw_deg)))))
+        yaw_r = math.radians(yaw_deg)
+        u_close = np.array([math.cos(yaw_r), math.sin(yaw_r)], dtype=np.float64)
+        proj_c = (pts[:, :2] - center_xy_m[None, :]) @ u_close
+        if proj_c.size >= 8 and override_width_m is None:
+            span_manual = float(np.percentile(proj_c, 98.0) - np.percentile(proj_c, 2.0))
+            width_m = max(0.006, min(0.094, span_manual))
+        manual_used = True
+    if override_width_m is not None:
+        width_m = max(0.006, min(0.094, float(override_width_m)))
+        manual_used = True
+    if manual_used and not source.startswith("manual"):
+        source = f"manual_drag({source})"
+
+    clearance_m, side_obs_m = compute_corridor_clearance_m(
+        all_roi_base,
+        pts,
+        center_xy_m,
+        width_m,
+        yaw_deg,
+        floor_z_m,
+        z_top_m=z_top_m,
+    )
+    quat = build_topdown_grasp_quat(yaw_deg)
+    return GraspEstimate(
+        grasp_ok=True,
+        reason="",
+        name=label,
+        source=source,
+        frame_id="base_link",
+        stamp_s=time.time(),
+        position_m=(round(float(center_xy_m[0]), 5), round(float(center_xy_m[1]), 5), round(float(z_top_m), 5)),
+        quat_xyzw=quat,
+        approach_distance_m=float(approach_distance_m),
+        width_m=round(float(width_m), 4),
+        height_m=round(float(height_m), 4),
+        clearance_width_m=clearance_m,
+        side_obstacle_m=side_obs_m,
+        grasp_z_override_m=None if override_grasp_z_m is None else round(float(override_grasp_z_m), 5),
+        score=round(float(score), 1),
+    )
+
+
+def estimate_grasp_from_rgbd_click(
+    depth_m: np.ndarray,
+    u: int,
+    v: int,
+    intrinsics: Tuple[float, float, float, float],
+    T_base_cam: np.ndarray,
+    *,
+    floor_z_m: float = 0.099,
+    label: str = "object",
+    roi_radius_px: int = 160,
+    cluster_radius_m: float = 0.095,
+    min_depth_m: float = 0.12,
+    max_depth_m: float = 2.5,
+    override_yaw_deg: Optional[float] = None,
+    override_width_m: Optional[float] = None,
+    override_center_xy_m: Optional[Tuple[float, float]] = None,
+    override_grasp_z_m: Optional[float] = None,
+    pin_click_center: bool = False,
+) -> GraspEstimate:
+    """Estimate `GraspEstimate` from a clicked pixel `(u, v)` using 8-connected foreground ROI + 2D PCA."""
+    bp = backproject_pixel_to_base(
+        depth_m, u, v, intrinsics, T_base_cam, min_depth_m=min_depth_m, max_depth_m=max_depth_m
+    )
+    if bp is None:
+        return GraspEstimate(
+            grasp_ok=False,
+            reason=f"클릭 픽셀({u},{v})의 유효 깊이 값이 없습니다.",
+            name=label,
+            source="rgbd_click_pca2d",
+        )
+    _, p_seed_base = bp
+    h, w = depth_m.shape[:2]
+    fx, fy, cx, cy = intrinsics
+    u0, u1 = max(0, u - roi_radius_px), min(w, u + roi_radius_px + 1)
+    v0, v1 = max(0, v - roi_radius_px), min(h, v + roi_radius_px + 1)
+    sub_d = depth_m[v0:v1, u0:u1]
+    uu, vv = np.meshgrid(np.arange(u0, u1, dtype=np.float64), np.arange(v0, v1, dtype=np.float64))
+    valid_2d = np.isfinite(sub_d) & (sub_d >= min_depth_m) & (sub_d <= max_depth_m)
+    if not np.any(valid_2d):
+        return GraspEstimate(grasp_ok=False, reason="ROI 내 유효 깊이 점군이 없습니다.", name=label, source="rgbd_click_pca2d")
+
+    z_grid = np.where(valid_2d, sub_d, 0.0)
+    x_cam = (uu - cx) * z_grid / fx
+    y_cam = (vv - cy) * z_grid / fy
+    pts_cam_grid = np.stack([x_cam, y_cam, z_grid], axis=-1)
+    R = np.asarray(T_base_cam[:3, :3], dtype=np.float64)
+    t = np.asarray(T_base_cam[:3, 3], dtype=np.float64)
+    pts_base_grid = pts_cam_grid @ R.T + t
+    pts_base_all = pts_base_grid[valid_2d]
+
+    seed_z = float(p_seed_base[2])
+    if seed_z < floor_z_m + 0.008:
+        return GraspEstimate(
+            grasp_ok=True,
+            reason="surface_click",
+            name=label,
+            source="rgbd_click_surface",
+            position_m=(round(float(p_seed_base[0]), 5), round(float(p_seed_base[1]), 5), round(seed_z, 5)),
+            quat_xyzw=build_topdown_grasp_quat(override_yaw_deg or 0.0),
+            width_m=override_width_m or 0.030,
+            height_m=max(0.005, round(seed_z - floor_z_m, 4)),
+            grasp_z_override_m=override_grasp_z_m,
+            score=70.0,
+        )
+
+    above_2d = valid_2d & (pts_base_grid[:, :, 2] >= floor_z_m + 0.004)
+    pts_obj = np.empty((0, 3), dtype=np.float64)
+    neighbor_roi_base = pts_base_all
+    try:
+        import cv2
+
+        num_labels, cc_map = cv2.connectedComponents(above_2d.astype(np.uint8), connectivity=8)
+        lu, lv = u - u0, v - v0
+        seed_lbl = int(cc_map[lv, lu]) if (0 <= lv < cc_map.shape[0] and 0 <= lu < cc_map.shape[1]) else 0
+        if seed_lbl == 0:
+            patch_cc = cc_map[max(0, lv - 4):lv + 5, max(0, lu - 4):lu + 5]
+            nz = patch_cc[patch_cc > 0]
+            if nz.size > 0:
+                seed_lbl = int(np.bincount(nz).argmax())
+        if seed_lbl > 0 and num_labels > 1:
+            comp_pts = pts_base_grid[cc_map == seed_lbl]
+            dist_xy = np.linalg.norm(comp_pts[:, :2] - p_seed_base[:2], axis=1)
+            pts_obj = comp_pts[dist_xy <= max(cluster_radius_m, 0.13)]
+            # Exclude target object's own component so handles/rims are never miscounted as neighbor obstacles
+            neighbor_roi_base = pts_base_grid[above_2d & (cc_map != seed_lbl)]
+    except Exception:
+        pts_obj = np.empty((0, 3), dtype=np.float64)
+
+    if pts_obj.shape[0] < 12:
+        dist_xy = np.linalg.norm(pts_base_all[:, :2] - p_seed_base[:2], axis=1)
+        obj_mask = (
+            (pts_base_all[:, 2] >= floor_z_m + 0.004)
+            & (dist_xy <= cluster_radius_m)
+            & (np.abs(pts_base_all[:, 2] - seed_z) <= 0.15)
+        )
+        pts_obj = pts_base_all[obj_mask]
+        neighbor_roi_base = pts_base_all[~obj_mask]
+
+    eff_center_xy = (
+        override_center_xy_m
+        if override_center_xy_m is not None
+        else ((float(p_seed_base[0]), float(p_seed_base[1])) if pin_click_center else None)
+    )
+    return estimate_grasp_from_cloud_base(
+        pts_obj,
+        floor_z_m=floor_z_m,
+        label=label,
+        source="rgbd_click_pca2d",
+        score=82.0,
+        all_roi_base=neighbor_roi_base,
+        override_yaw_deg=override_yaw_deg,
+        override_width_m=override_width_m,
+        override_center_xy_m=eff_center_xy,
+        override_grasp_z_m=override_grasp_z_m,
+    )
+
+
+def refine_grasp_from_close_rgbd(
+    depth_m: np.ndarray,
+    intrinsics: Tuple[float, float, float, float],
+    T_base_cam: np.ndarray,
+    initial: GraspEstimate,
+    *,
+    floor_z_m: float = 0.099,
+    roi_radius_m: float = 0.085,
+    max_drift_m: float = 0.065,
+    margin_per_side_m: float = 0.011,
+    stride: int = 2,
+    min_depth_m: float = 0.12,
+    max_depth_m: float = 1.5,
+) -> RefineOutcome:
+    """2-Step Closed-Loop (`Pre-grasp Look-again`): re-center grasp and measure corridor clearance up close.
+
+    Design invariants:
+      - Robot gripper fingers hang at `pre-grasp` (~0.08..0.14 m above object top). Bounding `z <= z_top_init + 0.045`
+        cleanly excludes self-observations of the RG2 fingertips from the close-range depth cloud.
+      - Uses 3D ROI centered on `initial.position_m` in `base_link`, extracts the nearest foreground connected component,
+        re-estimates `(cx, cy, z_top, yaw, width_m)` + obstacle corridor `clearance_width_m`, and clamps
+        `recommended_open_width_m` so fingers never over-open into adjacent clutter.
+    """
+    if not initial.grasp_ok:
+        return RefineOutcome(success=False, error_code="INVALID_INITIAL", message="초기 GraspTarget이 유효하지 않습니다.")
+
+    h, w = depth_m.shape[:2]
+    fx, fy, cx, cy = intrinsics
+    if fx <= 0.0 or fy <= 0.0:
+        return RefineOutcome(success=False, error_code="NO_CAMERA_INFO", message="카메라 내부 파라미터가 유효하지 않습니다.")
+
+    s = max(1, int(stride))
+    sub_d = depth_m[::s, ::s]
+    vv, uu = np.mgrid[0:h:s, 0:w:s]
+    valid_2d = np.isfinite(sub_d) & (sub_d >= min_depth_m) & (sub_d <= max_depth_m)
+    if not np.any(valid_2d):
+        return RefineOutcome(success=False, error_code="TARGET_LOST", message="근접 프레임에 유효 깊이 데이터가 없습니다.")
+
+    z_grid = np.where(valid_2d, sub_d, 0.0)
+    pts_cam_grid = np.stack([(uu - cx) * z_grid / fx, (vv - cy) * z_grid / fy, z_grid], axis=-1)
+    R_bc = np.asarray(T_base_cam[:3, :3], dtype=np.float64)
+    t_bc = np.asarray(T_base_cam[:3, 3], dtype=np.float64)
+    pts_base_grid = pts_cam_grid @ R_bc.T + t_bc
+
+    init_pos = np.asarray(initial.position_m, dtype=np.float64)
+    init_z_top = max(float(init_pos[2]), floor_z_m + max(initial.height_m, 0.02))
+    # Exclude robot gripper hanging above the object
+    z_upper_excl = init_z_top + 0.045
+    z_lower_floor = floor_z_m + 0.004
+
+    dx_grid = pts_base_grid[:, :, 0] - init_pos[0]
+    dy_grid = pts_base_grid[:, :, 1] - init_pos[1]
+    r_grid = np.hypot(dx_grid, dy_grid)
+
+    context_mask = valid_2d & (pts_base_grid[:, :, 2] >= z_lower_floor) & (pts_base_grid[:, :, 2] <= z_upper_excl) & (r_grid <= roi_radius_m + 0.075)
+    neighbor_roi_base = np.empty((0, 3), dtype=np.float64)
+
+    obj_cand_2d = context_mask & (r_grid <= roi_radius_m)
+    pts_obj = np.empty((0, 3), dtype=np.float64)
+    try:
+        import cv2
+
+        num_labels, cc_map = cv2.connectedComponents(context_mask.astype(np.uint8), connectivity=8)
+        best_lbl = 0
+        best_dist = float("inf")
+        for lbl in range(1, num_labels):
+            in_roi = (cc_map == lbl) & obj_cand_2d
+            if int(np.sum(in_roi)) < 12:
+                continue
+            c_pts = pts_base_grid[in_roi]
+            med_xy = np.median(c_pts[:, :2], axis=0)
+            d = float(np.linalg.norm(med_xy - init_pos[:2]))
+            if d < best_dist:
+                best_dist = d
+                best_lbl = lbl
+        if best_lbl > 0:
+            pts_obj = pts_base_grid[(cc_map == best_lbl) & obj_cand_2d]
+            # Strictly exclude the target object's own connected component from neighbor obstacles
+            neighbor_roi_base = pts_base_grid[context_mask & (cc_map != best_lbl)]
+    except Exception:
+        pts_obj = pts_base_grid[obj_cand_2d]
+        neighbor_roi_base = pts_base_grid[context_mask & ~obj_cand_2d]
+
+    if pts_obj.shape[0] < 15:
+        return RefineOutcome(
+            success=False,
+            error_code="TARGET_LOST",
+            message=f"Pre-grasp 근접 시야에서 타깃 점군이 부족합니다 ({pts_obj.shape[0]} pts < 15).",
+        )
+
+    is_manual = str(initial.source).startswith("manual")
+    init_yaw_deg = initial.yaw_deg
+    est = estimate_grasp_from_cloud_base(
+        pts_obj,
+        floor_z_m=floor_z_m,
+        label=initial.name,
+        source=f"refined({initial.source})",
+        score=max(initial.score, 90.0),
+        all_roi_base=neighbor_roi_base,
+        override_yaw_deg=init_yaw_deg if is_manual else None,
+        override_width_m=initial.width_m if is_manual else None,
+        override_grasp_z_m=initial.grasp_z_override_m,
+        approach_distance_m=initial.approach_distance_m,
+    )
+    if not est.grasp_ok:
+        return RefineOutcome(success=False, error_code="TARGET_LOST", message=est.reason)
+
+    # Preserve non-vertical 6-DoF approach orientation if initial target was tilted
+    init_appr = initial.approach_axis
+    if abs(float(init_appr[2])) < 0.98:
+        est.quat_xyzw = initial.quat_xyzw
+
+    est.recommended_force_n = initial.recommended_force_n
+
+    shift_xy = float(np.linalg.norm(np.asarray(est.position_m[:2]) - init_pos[:2]))
+    shift_3d = float(np.linalg.norm(np.asarray(est.position_m) - init_pos))
+    if shift_xy > float(max_drift_m):
+        return RefineOutcome(
+            success=False,
+            error_code="DRIFT_EXCEEDED",
+            message=f"근접 재관측 중심 편차({shift_xy * 1000.0:.1f} mm)가 허용 한계({max_drift_m * 1000.0:.1f} mm)를 초과했습니다.",
+            refined=est,
+            center_shift_m=shift_3d,
+        )
+
+    # Periodic parallel-jaw yaw shift in [-90, 90] deg
+    yaw_diff = math.degrees(normalize_pi_yaw(math.radians(est.yaw_deg - init_yaw_deg)))
+    width_delta = float(est.width_m - initial.width_m)
+
+    rec_open_m, blocked = compute_minimal_open_width_m(
+        est.width_m,
+        est.clearance_width_m,
+        margin_per_side_m=margin_per_side_m,
+    )
+    if blocked:
+        return RefineOutcome(
+            success=False,
+            error_code="OBSTACLE_BLOCKED",
+            message=(
+                f"손가락 진입 회랑 여유({est.clearance_width_m * 1000.0:.1f} mm)가 "
+                f"물체 폭({est.width_m * 1000.0:.1f} mm)보다 좁아 안전 개방이 불가합니다."
+            ),
+            refined=est,
+            center_shift_m=shift_3d,
+            yaw_shift_deg=round(yaw_diff, 2),
+            width_delta_m=round(width_delta, 4),
+            recommended_open_width_m=rec_open_m,
+        )
+
+    return RefineOutcome(
+        success=True,
+        error_code="",
+        message=(
+            f"근접 재관측 완료: Δxy={shift_xy * 1000.0:.1f}mm, Δyaw={yaw_diff:+.1f}°, "
+            f"W={est.width_m * 1000.0:.1f}mm → 최소 개방 {rec_open_m * 1000.0:.1f}mm"
+            + (f" (회랑 여유 {est.clearance_width_m * 1000.0:.1f}mm)" if est.clearance_width_m > 0 else "")
+        ),
+        refined=est,
+        center_shift_m=round(shift_3d, 5),
+        yaw_shift_deg=round(yaw_diff, 2),
+        width_delta_m=round(width_delta, 4),
+        recommended_open_width_m=rec_open_m,
+    )
+
+
+def _project_base_to_px(
+    p_base_m: np.ndarray,
+    intrinsics: Tuple[float, float, float, float],
+    T_cam_base: np.ndarray,
+) -> Optional[Tuple[int, int]]:
+    fx, fy, cx, cy = intrinsics
+    p_cam = (T_cam_base @ np.append(p_base_m, 1.0))[:3]
+    if p_cam[2] <= 0.05:
+        return None
+    return int(round(fx * p_cam[0] / p_cam[2] + cx)), int(round(fy * p_cam[1] / p_cam[2] + cy))
+
+
+def render_grasp_overlay(
+    rgb: np.ndarray,
+    primary: Optional[GraspEstimate],
+    *,
+    intrinsics: Optional[Tuple[float, float, float, float]] = None,
+    T_base_cam: Optional[np.ndarray] = None,
+    secondary: Optional[GraspEstimate] = None,
+    click_uv: Optional[Tuple[int, int]] = None,
+    drag_uv: Optional[Tuple[int, int]] = None,
+    open_width_m: Optional[float] = None,
+) -> np.ndarray:
+    """Draw 6-DoF grasp center, closing axis, RG2 finger pads, and minimal pre-open span onto RGB image."""
+    import cv2
+
+    vis = rgb.copy()
+    T_cam_base = np.linalg.inv(T_base_cam) if T_base_cam is not None else None
+
+    if click_uv is not None:
+        cv2.circle(vis, click_uv, 5, (255, 230, 40), 2)
+    if click_uv is not None and drag_uv is not None:
+        cv2.arrowedLine(vis, click_uv, drag_uv, (255, 190, 0), 2, tipLength=0.22)
+
+    if primary is not None and primary.grasp_ok and intrinsics is not None and T_cam_base is not None:
+        c_m = np.asarray(primary.position_m, dtype=np.float64)
+        c_px = _project_base_to_px(c_m, intrinsics, T_cam_base)
+        u_close = primary.closing_axis
+        u_orth = primary.rotation_matrix[:, 0]
+        half_w = max(0.012, float(primary.width_m) * 0.5)
+        pad_half = 0.014
+
+        # Object span (green)
+        p_l = _project_base_to_px(c_m - u_close * half_w, intrinsics, T_cam_base)
+        p_r = _project_base_to_px(c_m + u_close * half_w, intrinsics, T_cam_base)
+        if p_l is not None and p_r is not None:
+            cv2.line(vis, p_l, p_r, (0, 240, 120), 3)
+            for sign in (-1.0, 1.0):
+                jaw_c = c_m + sign * u_close * half_w
+                j1 = _project_base_to_px(jaw_c - u_orth * pad_half, intrinsics, T_cam_base)
+                j2 = _project_base_to_px(jaw_c + u_orth * pad_half, intrinsics, T_cam_base)
+                if j1 is not None and j2 is not None:
+                    cv2.line(vis, j1, j2, (0, 255, 200), 4)
+
+        # Minimal pre-grasp open span (cyan dashed-like outer markers)
+        eff_open = open_width_m
+        if eff_open is None:
+            eff_open, _ = compute_minimal_open_width_m(primary.width_m, primary.clearance_width_m)
+        half_o = max(half_w + 0.004, float(eff_open) * 0.5)
+        for sign in (-1.0, 1.0):
+            o_c = c_m + sign * u_close * half_o
+            o1 = _project_base_to_px(o_c - u_orth * pad_half, intrinsics, T_cam_base)
+            o2 = _project_base_to_px(o_c + u_orth * pad_half, intrinsics, T_cam_base)
+            if o1 is not None and o2 is not None:
+                cv2.line(vis, o1, o2, (80, 200, 255), 2)
+
+        if c_px is not None:
+            cv2.drawMarker(vis, c_px, (255, 60, 60), cv2.MARKER_CROSS, 18, 2)
+            label_txt = (
+                f"{primary.name} W={primary.width_m * 1000:.0f}mm "
+                f"open={eff_open * 1000:.0f}mm yaw={primary.yaw_deg:+.0f}deg"
+            )
+            pos_txt = (max(8, c_px[0] - 90), max(22, c_px[1] - 14))
+            cv2.putText(vis, label_txt, pos_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3)
+            cv2.putText(vis, label_txt, pos_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (40, 255, 140), 1)
+
+    if secondary is not None and secondary.grasp_ok and intrinsics is not None and T_cam_base is not None:
+        s_m = np.asarray(secondary.position_m, dtype=np.float64)
+        s_px = _project_base_to_px(s_m, intrinsics, T_cam_base)
+        if s_px is not None:
+            cv2.drawMarker(vis, s_px, (60, 180, 255), cv2.MARKER_DIAMOND, 20, 2)
+            cv2.putText(
+                vis, f"DEST {secondary.name}", (max(8, s_px[0] - 40), min(vis.shape[0] - 10, s_px[1] + 22)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (60, 200, 255), 2,
+            )
+    return vis
+
+
+def estimate_to_ros_msg(est: GraspEstimate, stamp_msg=None):
+    """Convert `GraspEstimate` to `cobot2_msgs.msg.GraspTarget`."""
+    from cobot2_msgs.msg import GraspTarget
+
+    msg = GraspTarget()
+    msg.header.frame_id = est.frame_id or "base_link"
+    if stamp_msg is not None:
+        msg.header.stamp = stamp_msg
+    msg.grasp_ok = bool(est.grasp_ok)
+    msg.reason = str(est.reason)
+    msg.name = str(est.name)
+    msg.source = str(est.source)
+    msg.grasp_pose.header.frame_id = est.frame_id or "base_link"
+    if stamp_msg is not None:
+        msg.grasp_pose.header.stamp = stamp_msg
+    msg.grasp_pose.pose.position.x = float(est.position_m[0])
+    msg.grasp_pose.pose.position.y = float(est.position_m[1])
+    msg.grasp_pose.pose.position.z = float(est.position_m[2])
+    msg.grasp_pose.pose.orientation.x = float(est.quat_xyzw[0])
+    msg.grasp_pose.pose.orientation.y = float(est.quat_xyzw[1])
+    msg.grasp_pose.pose.orientation.z = float(est.quat_xyzw[2])
+    msg.grasp_pose.pose.orientation.w = float(est.quat_xyzw[3])
+    msg.approach_distance_m = float(est.approach_distance_m)
+    msg.width_m = float(est.width_m)
+    msg.height_m = float(est.height_m)
+    msg.clearance_width_m = float(est.clearance_width_m)
+    msg.side_obstacle_m = float(est.side_obstacle_m)
+    msg.has_grasp_z_override = est.grasp_z_override_m is not None
+    msg.grasp_z_override_m = float(est.grasp_z_override_m) if est.grasp_z_override_m is not None else 0.0
+    msg.score = float(est.score)
+    msg.recommended_force_n = float(est.recommended_force_n)
+    return msg
+
+
+def estimate_from_ros_msg(msg) -> GraspEstimate:
+    """Convert `cobot2_msgs.msg.GraspTarget` to `GraspEstimate`."""
+    p = msg.grasp_pose.pose.position
+    q = msg.grasp_pose.pose.orientation
+    q_norm = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    quat = (q.x / q_norm, q.y / q_norm, q.z / q_norm, q.w / q_norm) if q_norm > 1e-6 else build_topdown_grasp_quat(0.0)
+    return GraspEstimate(
+        grasp_ok=bool(msg.grasp_ok),
+        reason=str(msg.reason),
+        name=str(msg.name),
+        source=str(msg.source),
+        frame_id=str(msg.grasp_pose.header.frame_id or msg.header.frame_id or "base_link"),
+        position_m=(float(p.x), float(p.y), float(p.z)),
+        quat_xyzw=quat,
+        approach_distance_m=float(msg.approach_distance_m) if msg.approach_distance_m > 0.0 else DEFAULT_APPROACH_DIST_M,
+        width_m=float(msg.width_m),
+        height_m=float(msg.height_m),
+        clearance_width_m=float(msg.clearance_width_m),
+        side_obstacle_m=float(msg.side_obstacle_m),
+        grasp_z_override_m=float(msg.grasp_z_override_m) if bool(msg.has_grasp_z_override) else None,
+        score=float(msg.score),
+        recommended_force_n=float(msg.recommended_force_n),
+    )

@@ -6,28 +6,40 @@
 
 | 경로 | 설명 |
 |---|---|
+| [`docs/engineering_casebook.html`](docs/engineering_casebook.html) | 용어·기호 사전 + 프로젝트 사건별 문제 인식·검증 근거·설계 전환 아카이브 (브라우저 열람용) |
 | [`docs/system_architecture.md`](docs/system_architecture.md) | 보조공학 로봇팔 전체 시스템 아키텍처, 모듈 배치, 리스크, 단계별 로드맵 |
 | [`docs/onrobot_fork_plan.md`](docs/onrobot_fork_plan.md) | `onrobot-ros2` 드라이버 fork 설계안, 오프라인 검증 현황, 팀 공유 절차 *(실기 검증 후 GitHub 공유 예정)* |
 | [`docs/real_hw_test_plan.md`](docs/real_hw_test_plan.md) | 실기 통합 테스트 런북 (Pre-flight, RG2 5단계, M0609 4단계, D435i 2단계, 롤백 절차) |
-| [`docs/package_structure.md`](docs/package_structure.md) | 팀 4파트 분담, 브랜치·폴더 경계, 고정 데이터 계약(`GraspTarget`/`TaskCommand`/`TaskResult`) 및 패키지화 전략 |
+| [`docs/package_structure.md`](docs/package_structure.md) | 팀 4파트 분담, 브랜치·폴더 경계, 고정 데이터 계약 및 패키지화 전략 |
 | [`docs/robot_task_design.md`](docs/robot_task_design.md) | `ArmStep`+`GripStep` 통일 프리미티브, 태스크 카탈로그, Fail-Hold 복구, `rosbag2_py` Raw MCAP 녹화/학습 확장 설계 |
 | [`docs/advanced_manipulation_roadmap.md`](docs/advanced_manipulation_roadmap.md) | Neo4j·온톨로지·3D 씬 그래프, MoveIt 2(통합 URDF/OctoMap), 6DoF 파지, Closed-loop 전환 조사 및 로드맵 |
 | [`docs/simulation_test_guide.md`](docs/simulation_test_guide.md) | 실기 전 3단계 가상 테스트 가이드 (RViz 가상 씬 · Gazebo Harmonic · Isaac Sim 5.1.0) |
+| `src/cobot2_msgs/` | 표준 ROS 2 타입 인터페이스 패키지 (`GraspTarget`/`TaskGoalSpec`/`ArmTelemetry`/`ButtonEvent` msg, `EstimateGrasp`/`RefineGrasp`/`QueryPoint3D` srv, `ExecuteTask`/`ManualMove` action) |
+| `src/cobot2_perception/` | GT-Free RGB-D 6-DoF 파지 추정, 장애물 회랑 간극 계산, 2스텝 근접 재관측(`RefineGrasp.srv`) 및 선택적 `/selected_object` 경계 브리지 |
+| `src/cobot2_control/` | `ArmStep`+`GripStep` 태스크 실행기, 좁은 폭 이동·`Pre-grasp` 지연 개방, `ExecuteTask`/`ManualMove` Action 서버, Dynamic Parameters, `bag/` Raw MCAP 녹화기 |
+| `src/cobot2_sim/` | Gazebo Harmonic 실물리 시뮬레이션 패키지 (일상 월드, 통합 URDF, 이벤트 기반 `cobot2_gazebo.launch.py`, RG2/F/T 브리지, `verify_gazebo_e2e`) |
+| `src/cobot2_hmi/` | 표준 ROS 2 Action/Service/Dynamic Parameter 클라이언트 기반 모듈형 HMI 콘솔 (`ros2 run cobot2_hmi cobot2_hmi`) |
 | `src/universal_seg_tools/` | 내재화한 범용 2D/3D 세그멘테이션 패키지 (`YOLOE`/`FastSAM` + `mask_to_3d_node`) |
+| `scripts/ros_env.sh` | 터미널 DDS/워크스페이스 전환 헬퍼 (`source scripts/ros_env.sh local` / `lan`) |
 | `config/cyclonedds/` | IP 단편화 방지용 팀 공용 CycloneDDS 설정 및 대화형 스크립트 (`setup_cyclonedds.sh`) |
-| `config/zones.yaml` | 작업 공간 안전 경계(`AREA_X/Y`, `FLOOR_Z`), 관찰 자세 및 구역/정리 트레이 슬롯 설정 |
 | `config/rviz/virtual_scene.rviz` | `/cobot2/virtual_scene` 마커가 기본 활성화된 RViz 리허설 설정 |
-| `sim/gazebo/` | Gazebo Harmonic 실물리 시뮬레이션 스택 (`cobot2_assistive_room.sdf` 일상 물체 9종+스위치 2종, 통합 URDF, `launch_cobot2_gazebo.py`, RG2/F/T·스위치 브리지, `verify_gazebo_e2e.py`) |
-| `grasp_estimator_node.py` | 독립 Part 2 GT-Free RGB-D/원격 세그 파지점 추정·드래그 축 지정·`/cobot2/grasp_overlay` 발행 노드 (로컬/원격 PC 실행) |
-| `cobot2_hmi.py`, `hmi/` | 하드웨어 비의존 모듈형 운영·디버그 HMI 콘솔 (파지축 오버레이·드래그/수동 지정·실시간 외력 그래프·수동 조그·임의 좌표·런타임 제약·색상 로그) |
-| `click_grasp_e2e.py` | 하위 호환 진입점 (`grasp_estimator_node` 순수 함수 재수출 + `cobot2_hmi.py` 실행) |
-| `m0609_arm.py`, `test_m0609_arm.py` | M0609 비동기 어댑터(RT 우선 + 서비스 폴백, CSV 기록) 및 GUI/Mock/CLI 테스터 |
-| `rg2_gripper.py`, `test_rg2_fork.py` | RG2 브링업 ROS 2 래퍼 및 fork 검증용 GUI/Mock/CLI 테스터 |
-| `robot_tasks.py`, `test_robot_tasks.py` | Wave 1/2 통일 프리미티브(`ArmStep`+`GripStep`)·`StopFlags`·`SkillRegistry`(`PRESS`/`PUSH_SLIDE` 포함)·Fail-Hold 복구 실행기 및 합동 Mock GUI/CLI 테스터 |
-| `virtual_scene_pub.py` | `mode:=virtual` RViz용 작업대·구역·물체 `MarkerArray` 퍼블리셔 |
-| `task_executor_node.py` | Part 2/4 ↔ Part 3 통합 실행 노드 (태스크 실행 + 수동 조그/임의 좌표 이동 + 런타임 제약 설정 + 15 Hz 텔레메트리) |
-| `bag_recorder.py` | `rosbag2_py` Raw MCAP 녹화(`debug`/`train` 프로필)·검사·선택 토픽 재발행·CSV 변환 도구 |
-| `tests/test_wave1_tasks.py` | Wave 1 단위 테스트 + ROS 2 합동 Mock & MCAP 왕복 E2E pytest 스위트 |
+| `tests/` | 6-DoF·2스텝 Closed-Loop·ROS 2 Action/Service/Dynamic Parameter 통합 pytest 스위트 |
+
+### 표준 ROS 2 패키지 빌드 및 실행 (Gazebo + HMI)
+
+```bash
+# 1) 워크스페이스 빌드 (최초 1회 또는 코드 수정 시)
+source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
+colcon build --symlink-install
+
+# 2) 터미널 1: 로컬 격리 환경 전환 + Gazebo Harmonic 실물리 + 인식/제어 노드 기동
+source scripts/ros_env.sh local
+ros2 launch cobot2_sim cobot2_gazebo.launch.py
+
+# 3) 터미널 2: 모듈형 운영·디버그 HMI 콘솔 실행
+source scripts/ros_env.sh local
+ros2 run cobot2_hmi cobot2_hmi
+```
 
 > **하드웨어-소프트웨어 경계 안내**: 로봇·그리퍼 제어와 상태 조회는 기본적으로 브링업 ROS 인터페이스(`/dsr01/dsr_controller2/*`, `/onrobot/*`)를 통해 진행합니다. 만약 이 경계를 넘어 하위 통신(Modbus 등)을 직접 다뤄야 한다면, 충돌이나 시뮬·실기 호환성 영향을 고려해 **왜 필요한지 이유를 정리한 뒤 팀원과 먼저 상의해 주세요.**
 

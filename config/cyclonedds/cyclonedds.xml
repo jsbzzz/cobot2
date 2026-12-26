@@ -8,7 +8,7 @@
       <MaxMessageSize>65500B</MaxMessageSize>
       <FragmentSize>1400B</FragmentSize>
       <Interfaces>
-        <!-- Auto-detect active NIC; pin name="enp1s0" etc. if multiple interfaces exist. -->
+        <!-- Auto-detect active NIC; pin name="<NIC_NAME>" only if multiple interfaces exist. -->
         <NetworkInterface autodetermine="true" priority="default" multicast="true"/>
       </Interfaces>
       <AllowMulticast>true</AllowMulticast>
@@ -20,7 +20,7 @@
     <!-- Uncomment only if multicast discovery is blocked across routers/APs.
     <Discovery>
       <Peers>
-        <Peer address="192.168.1.201"/>
+        <Peer address="<PEER_IP>"/>
       </Peers>
     </Discovery>
     -->
