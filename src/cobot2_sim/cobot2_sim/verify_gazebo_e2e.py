@@ -29,6 +29,7 @@ def main(args=None) -> None:
     parser = argparse.ArgumentParser(description="cobot2 canonical Gazebo Harmonic E2E verifier")
     parser.add_argument("--run-pick", action="store_true", help="Run GT-free 2-step closed-loop mug PLACE_AT")
     parser.add_argument("--run-press", action="store_true", help="Run tactile PRESS on call_button")
+    parser.add_argument("--save-snapshot", default="", help="Save live Pre-grasp RGB-D + 7-link RG2 TF snapshot (.npz)")
     parser.add_argument("--timeout", type=float, default=120.0, help="Task action timeout (s)")
     parsed, ros_args = parser.parse_known_args(args=args)
 
@@ -124,9 +125,15 @@ def main(args=None) -> None:
     spin_th.start()
 
     try:
-        # Wait for sensors, TF, and completed boot lookout posture (j3 ~ 90 deg, j5 ~ 90 deg, idle)
+        # Wait for sensors, TF, completed boot lookout posture, and active GripperDA_v2 TCP
+        from cobot2_control.robot_tasks import load_zone_config
+        from dsr_msgs2.srv import GetCurrentTcp
+
+        tcp_cli = node.create_client(GetCurrentTcp, "/dsr01/dsr_controller2/tcp/get_current_tcp")
+        lookout_j = load_zone_config().lookout_joints_deg
         deadline = time.monotonic() + 55.0
         tf_ok = False
+        tcp_ok = False
         while time.monotonic() < deadline:
             if not tf_ok:
                 try:
@@ -134,14 +141,20 @@ def main(args=None) -> None:
                     tf_ok = True
                 except Exception:
                     pass
+            if not tcp_ok and tcp_cli.service_is_ready():
+                tfut = tcp_cli.call_async(GetCurrentTcp.Request())
+                t_w = time.monotonic()
+                while not tfut.done() and time.monotonic() - t_w < 1.0:
+                    time.sleep(0.02)
+                if tfut.done() and tfut.result() is not None and str(tfut.result().info).strip() == "GripperDA_v2":
+                    tcp_ok = True
             with lock:
                 t = state["tel"]
                 at_lookout = (
                     t is not None
                     and not t.busy
                     and len(t.joint_positions_deg) == 6
-                    and abs(float(t.joint_positions_deg[2]) - 90.0) < 8.0
-                    and abs(float(t.joint_positions_deg[4]) - 90.0) < 8.0
+                    and all(abs(float(a) - float(b)) < 8.0 for a, b in zip(t.joint_positions_deg, lookout_j))
                 )
                 ready = (
                     state["rgb"] is not None
@@ -151,9 +164,10 @@ def main(args=None) -> None:
                     and state["rg2"] is not None
                     and at_lookout
                     and tf_ok
+                    and tcp_ok
                 )
             if ready and est_cli.service_is_ready() and task_act.server_is_ready():
-                time.sleep(0.5)  # Allow one fresh post-lookout RGB-D frame to settle
+                time.sleep(0.6)  # Allow one fresh post-lookout RGB-D frame & DRCF mode settle
                 break
             time.sleep(0.3)
 
@@ -238,11 +252,67 @@ def main(args=None) -> None:
             )
 
             feedback_steps: List[str] = []
+            snapshot_saved = [False]
+
+            def _capture_pregrasp_snapshot(target_msg: GraspTarget) -> None:
+                if not parsed.save_snapshot or snapshot_saved[0]:
+                    return
+                from pathlib import Path
+                from cobot2_perception.urdf_self_filter import RG2_LINK_NAMES
+
+                def _tf_mat(frame_id: str) -> Optional[np.ndarray]:
+                    try:
+                        tfm = tf_buffer.lookup_transform("base_link", frame_id, rclpy.time.Time())
+                        tr = tfm.transform.translation
+                        qr = tfm.transform.rotation
+                        M = np.eye(4, dtype=np.float64)
+                        M[:3, :3] = Rotation.from_quat([qr.x, qr.y, qr.z, qr.w]).as_matrix()
+                        M[:3, 3] = [tr.x, tr.y, tr.z]
+                        return M
+                    except Exception:
+                        return None
+
+                with lock:
+                    snap_rgb = None if state["rgb"] is None else state["rgb"].copy()
+                    snap_dm = None if state.get("depth_m") is None else state["depth_m"].copy()
+                    snap_intr = state["info"]
+                    snap_rg2 = state["rg2"]
+                T_bc_now = _tf_mat("camera_color_optical_frame")
+                if snap_rgb is None or snap_dm is None or snap_intr is None or T_bc_now is None:
+                    return
+                payload = {
+                    "rgb": snap_rgb,
+                    "depth_m": snap_dm,
+                    "intrinsics": np.asarray(snap_intr, dtype=np.float64),
+                    "T_base_cam": T_bc_now,
+                    "init_pos_m": np.asarray(
+                        [
+                            target_msg.grasp_pose.pose.position.x,
+                            target_msg.grasp_pose.pose.position.y,
+                            target_msg.grasp_pose.pose.position.z,
+                        ],
+                        dtype=np.float64,
+                    ),
+                    "init_width_m": np.asarray(float(target_msg.width_m), dtype=np.float64),
+                    "init_height_m": np.asarray(float(target_msg.height_m), dtype=np.float64),
+                    "rg2_width_mm": np.asarray(float(snap_rg2[0]) if snap_rg2 else 20.0, dtype=np.float64),
+                }
+                for lname in RG2_LINK_NAMES:
+                    M_l = _tf_mat(lname)
+                    if M_l is not None:
+                        payload[f"tf_{lname}"] = M_l
+                out_p = Path(parsed.save_snapshot)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(out_p, **payload)
+                snapshot_saved[0] = True
+                print(f"[INFO] Saved live Gazebo Pre-grasp snapshot ({len(payload)} keys) -> {out_p}")
 
             def on_fb(fb_msg):
                 fb = fb_msg.feedback
                 feedback_steps.append(fb.step_label)
                 print(f"  [FB {fb.progress * 100:4.0f}%] {fb.phase} :: {fb.step_label} | {fb.message}")
+                if fb.step_label in ("pre_grasp_refine_start", "pre_grasp_refined"):
+                    _capture_pregrasp_snapshot(gt)
 
             goal_msg = ExecuteTask.Goal()
             goal_msg.goal.task_id = "e2e_2step_mug_place"

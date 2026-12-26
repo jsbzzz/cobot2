@@ -22,15 +22,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import struct
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .grasp_math import (
     GraspEstimate,
+    RefineDiagnostics,
     backproject_pixel_to_base,
     build_topdown_grasp_quat,
     compute_drag_grasp_base,
@@ -43,6 +45,7 @@ from .grasp_math import (
     refine_grasp_from_close_rgbd,
     render_grasp_overlay,
 )
+from .urdf_self_filter import RG2_LINK_NAMES, UrdfMeshSelfFilter
 
 
 def create_grasp_estimator_node():
@@ -50,13 +53,15 @@ def create_grasp_estimator_node():
     from cobot2_msgs.msg import GraspTarget
     from cobot2_msgs.srv import EstimateGrasp, QueryPoint3D, RefineGrasp
     from cv_bridge import CvBridge
-    from geometry_msgs.msg import PointStamped
+    from geometry_msgs.msg import Point, PointStamped
     from rcl_interfaces.msg import SetParametersResult
     from rclpy.callback_groups import ReentrantCallbackGroup
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import CameraInfo, Image, PointCloud2
+    from sensor_msgs.msg import CameraInfo, Image, PointCloud2, PointField
+    from std_msgs.msg import ColorRGBA
     import tf2_ros
+    from visualization_msgs.msg import Marker, MarkerArray
 
     try:
         from vision_msgs.msg import Detection3DArray
@@ -71,6 +76,9 @@ def create_grasp_estimator_node():
             self.declare_parameter("perception_mode", "auto")  # auto | local_rgbd_pca | remote_seg
             self.declare_parameter("floor_z_m", 0.099)
             self.declare_parameter("finger_margin_per_side_m", 0.011)
+            self.declare_parameter("self_filter_mode", "urdf_mesh")  # urdf_mesh (canonical) | z_slice (legacy baseline)
+            self.declare_parameter("self_filter_padding_m", 0.008)
+            self.declare_parameter("publish_self_filter_debug", True)
             self.declare_parameter("rgb_topic", "/camera/color/image_raw")
             self.declare_parameter("depth_topic", "/camera/aligned_depth_to_color/image_raw")
             self.declare_parameter("camera_info_topic", "/camera/color/camera_info")
@@ -85,7 +93,18 @@ def create_grasp_estimator_node():
             self.mode = str(self.get_parameter("perception_mode").value)
             self.floor_z_m = float(self.get_parameter("floor_z_m").value)
             self.finger_margin_m = float(self.get_parameter("finger_margin_per_side_m").value)
+            self.self_filter_mode = str(self.get_parameter("self_filter_mode").value).strip().lower()
+            self.self_filter_padding_m = float(self.get_parameter("self_filter_padding_m").value)
+            self.publish_sf_debug = bool(self.get_parameter("publish_self_filter_debug").value)
             self.add_on_set_parameters_callback(self._on_params)
+
+            self.urdf_self_filter: Optional[UrdfMeshSelfFilter] = None
+            try:
+                self.urdf_self_filter = UrdfMeshSelfFilter.from_rg2_urdf(
+                    default_padding_m=self.self_filter_padding_m
+                )
+            except Exception as exc:
+                self.get_logger().warning(f"URDF STL Self-Filter 초기화 실패(z_slice 폴백 사용): {exc}")
 
             self.bridge = CvBridge()
             self.tf_buffer = tf2_ros.Buffer()
@@ -115,6 +134,8 @@ def create_grasp_estimator_node():
             self.overlay_pub = self.create_publisher(
                 Image, str(self.get_parameter("overlay_topic").value), qos_profile_sensor_data
             )
+            self.sf_markers_pub = self.create_publisher(MarkerArray, "/cobot2/self_filter_markers", 10)
+            self.sf_cloud_pub = self.create_publisher(PointCloud2, "/cobot2/self_filter_cloud", 10)
             self.uv_fwd_pub = self.create_publisher(
                 PointStamped, str(self.get_parameter("target_uv_topic").value), 10
             )
@@ -162,7 +183,9 @@ def create_grasp_estimator_node():
             hz = max(1.0, float(self.get_parameter("overlay_hz").value))
             self.create_timer(1.0 / hz, self._tick_overlay, callback_group=self.cb)
             self.get_logger().info(
-                f"cobot2_grasp_estimator ready (canonical services) | mode={self.mode} floor_z={self.floor_z_m:.3f}m"
+                f"cobot2_grasp_estimator ready (canonical services) | mode={self.mode} "
+                f"self_filter={self.self_filter_mode} (urdf_loaded={self.urdf_self_filter is not None}) "
+                f"floor_z={self.floor_z_m:.3f}m"
             )
 
         def _on_params(self, params) -> SetParametersResult:
@@ -173,7 +196,92 @@ def create_grasp_estimator_node():
                     self.floor_z_m = float(p.value)
                 elif p.name == "finger_margin_per_side_m":
                     self.finger_margin_m = max(0.004, float(p.value))
+                elif p.name == "self_filter_mode":
+                    val = str(p.value).strip().lower()
+                    if val not in ("urdf_mesh", "z_slice"):
+                        return SetParametersResult(successful=False, reason="self_filter_mode must be urdf_mesh or z_slice")
+                    self.self_filter_mode = val
+                elif p.name == "self_filter_padding_m":
+                    self.self_filter_padding_m = max(0.0, min(0.04, float(p.value)))
+                elif p.name == "publish_self_filter_debug":
+                    self.publish_sf_debug = bool(p.value)
             return SetParametersResult(successful=True)
+
+        def _lookup_rg2_link_transforms(self) -> Dict[str, np.ndarray]:
+            tfs: Dict[str, np.ndarray] = {}
+            for lname in RG2_LINK_NAMES:
+                T = self._lookup_T_base_cam(lname)
+                if T is not None:
+                    tfs[lname] = T
+            return tfs
+
+        def _publish_self_filter_debug(
+            self,
+            diag: Optional[RefineDiagnostics],
+            link_tfs: Dict[str, np.ndarray],
+        ) -> None:
+            if not self.publish_sf_debug or diag is None:
+                return
+            now_msg = self.get_clock().now().to_msg()
+
+            # 1) 3D URDF STL convex-hull TRIANGLE_LIST markers for RViz2
+            if self.urdf_self_filter is not None and link_tfs:
+                ma = MarkerArray()
+                meshes = self.urdf_self_filter.get_world_meshes(link_tfs, padding_m=diag.padding_m)
+                for idx, (lname, (verts, simplices)) in enumerate(meshes.items()):
+                    m = Marker()
+                    m.header.stamp = now_msg
+                    m.header.frame_id = "base_link"
+                    m.ns = "rg2_urdf_self_filter"
+                    m.id = idx
+                    m.type = Marker.TRIANGLE_LIST
+                    m.action = Marker.ADD
+                    m.scale.x = m.scale.y = m.scale.z = 1.0
+                    m.color = ColorRGBA(r=0.15, g=0.82, b=0.95, a=0.35)
+                    pts_list = []
+                    for tri in simplices:
+                        for vi in tri:
+                            v = verts[int(vi)]
+                            pts_list.append(Point(x=float(v[0]), y=float(v[1]), z=float(v[2])))
+                    m.points = pts_list
+                    ma.markers.append(m)
+                self.sf_markers_pub.publish(ma)
+
+            # 2) Color-coded debug PointCloud2 (Green=object, OrangeRed=self-removed, Blue=neighbors)
+            chunks: List[Tuple[np.ndarray, Tuple[int, int, int]]] = [
+                (diag.target_obj_base, (40, 235, 110)),
+                (diag.removed_self_base, (255, 75, 45)),
+                (diag.neighbor_obs_base, (70, 150, 255)),
+            ]
+            total = sum(arr.shape[0] for arr, _ in chunks if arr.size > 0)
+            if total == 0:
+                return
+            buf = bytearray(total * 16)
+            off = 0
+            for arr, (r, g, b) in chunks:
+                if arr.size == 0:
+                    continue
+                rgb_u32 = (int(r) << 16) | (int(g) << 8) | int(b)
+                for p in arr:
+                    struct.pack_into("<fffI", buf, off, float(p[0]), float(p[1]), float(p[2]), rgb_u32)
+                    off += 16
+            pc = PointCloud2()
+            pc.header.stamp = now_msg
+            pc.header.frame_id = "base_link"
+            pc.height = 1
+            pc.width = total
+            pc.is_dense = True
+            pc.is_bigendian = False
+            pc.point_step = 16
+            pc.row_step = 16 * total
+            pc.fields = [
+                PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+                PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+                PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+                PointField(name="rgb", offset=12, datatype=PointField.UINT32, count=1),
+            ]
+            pc.data = bytes(buf)
+            self.sf_cloud_pub.publish(pc)
 
         def _lookup_T_base_cam(self, frame_id: str) -> Optional[np.ndarray]:
             src = frame_id.strip("/") or "camera_color_optical_frame"
@@ -471,6 +579,12 @@ def create_grasp_estimator_node():
                 return response
 
             initial = estimate_from_ros_msg(request.initial_target)
+            link_tfs = self._lookup_rg2_link_transforms()
+            active_sf = (
+                self.urdf_self_filter
+                if (self.self_filter_mode == "urdf_mesh" and self.urdf_self_filter is not None and link_tfs)
+                else None
+            )
             outcome = refine_grasp_from_close_rgbd(
                 dm,
                 intr,
@@ -480,7 +594,12 @@ def create_grasp_estimator_node():
                 roi_radius_m=roi_radius_m,
                 max_drift_m=max_drift_m,
                 margin_per_side_m=self.finger_margin_m,
+                self_filter=active_sf,
+                link_transforms_base=link_tfs if active_sf is not None else None,
+                self_filter_padding_m=self.self_filter_padding_m,
+                collect_diagnostics=self.publish_sf_debug,
             )
+            self._publish_self_filter_debug(outcome.diagnostics, link_tfs)
             response.success = bool(outcome.success)
             response.error_code = outcome.error_code
             response.message = outcome.message

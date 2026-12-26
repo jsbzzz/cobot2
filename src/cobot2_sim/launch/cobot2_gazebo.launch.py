@@ -69,11 +69,13 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("rt_host", default_value="127.0.0.1", description="DRCF RT host parameter"),
         DeclareLaunchArgument("headless", default_value="false", description="Run gz sim headless server"),
         DeclareLaunchArgument("rviz", default_value="false", description="Launch RViz2"),
+        DeclareLaunchArgument("rviz_config", default_value="", description="Optional RViz2 config (.rviz)"),
         DeclareLaunchArgument("start_executor", default_value="true", description="Launch cobot2_control task_executor_node"),
         DeclareLaunchArgument("auto_move_lookout", default_value="true", description="Move to lookout posture on startup"),
         DeclareLaunchArgument("start_estimator", default_value="true", description="Launch cobot2_perception grasp_estimator_node"),
         DeclareLaunchArgument("start_legacy_bridge", default_value="false", description="Launch /selected_object JSON bridge"),
         DeclareLaunchArgument("perception_mode", default_value="auto", description="auto | remote_seg | local_rgbd_pca"),
+        DeclareLaunchArgument("self_filter_mode", default_value="urdf_mesh", description="urdf_mesh | z_slice"),
         DeclareLaunchArgument("enable_closed_loop_refine", default_value="true", description="Enable 2-step Pre-grasp Look-again"),
         DeclareLaunchArgument("record_bag", default_value="false", description="Record MCAP episode bags"),
         DeclareLaunchArgument("bag_profile", default_value="debug", description="debug | train"),
@@ -269,6 +271,12 @@ def generate_launch_description() -> LaunchDescription:
         package="cobot2_sim",
         executable="gz_ft_and_button_bridge",
         name="gz_ft_and_button_bridge",
+        parameters=[{
+            "auto_register_tcp": PythonExpression([
+                "False if ('", LaunchConfiguration("start_executor"), "' == 'true' and '",
+                LaunchConfiguration("auto_move_lookout"), "' == 'true') else True"
+            ]),
+        }],
         output="screen",
     )
 
@@ -278,6 +286,7 @@ def generate_launch_description() -> LaunchDescription:
         name="cobot2_grasp_estimator",
         parameters=[{
             "perception_mode": LaunchConfiguration("perception_mode"),
+            "self_filter_mode": LaunchConfiguration("self_filter_mode"),
             "floor_z_m": 0.099,
         }],
         condition=IfCondition(LaunchConfiguration("start_estimator")),
@@ -318,7 +327,18 @@ def generate_launch_description() -> LaunchDescription:
     rviz_node = Node(
         package="rviz2",
         executable="rviz2",
-        condition=IfCondition(LaunchConfiguration("rviz")),
+        arguments=["-d", LaunchConfiguration("rviz_config")],
+        condition=IfCondition(
+            PythonExpression(["'", LaunchConfiguration("rviz"), "' == 'true' and '", LaunchConfiguration("rviz_config"), "' != ''"])
+        ),
+        output="log",
+    )
+    rviz_node_default = Node(
+        package="rviz2",
+        executable="rviz2",
+        condition=IfCondition(
+            PythonExpression(["'", LaunchConfiguration("rviz"), "' == 'true' and '", LaunchConfiguration("rviz_config"), "' == ''"])
+        ),
         output="log",
     )
 
@@ -342,4 +362,5 @@ def generate_launch_description() -> LaunchDescription:
         gz_ft_bridge,
         on_gz_ctrl_ready,
         rviz_node,
+        rviz_node_default,
     ])

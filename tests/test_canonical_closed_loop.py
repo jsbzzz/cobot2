@@ -36,6 +36,17 @@ from cobot2_perception.grasp_math import (
     estimate_grasp_from_rgbd_click,
     refine_grasp_from_close_rgbd,
 )
+from cobot2_perception.urdf_self_filter import (
+    RG2_LINK_NAMES,
+    UrdfMeshSelfFilter,
+    compute_rg2_link_transforms,
+    sample_points_on_rg2_links,
+)
+from cobot2_perception.experiment_viz import (
+    _build_scenarios,
+    _run_scenario,
+    render_mcap_episode_dashboard,
+)
 
 
 def test_6dof_grasp_quat_to_doosan_zyz_aligns_physical_rg2_fingers():
@@ -229,6 +240,73 @@ def test_default_bag_root_points_to_workspace_bag():
     assert p.name == "bag"
 
 
+def test_urdf_mesh_self_filter_loads_all_7_rg2_links_and_masks_surface():
+    """Canonical URDF collision STL ConvexHull self-filter must load all 7 RG2 links,
+    keep 4-bar parallel finger pads aligned, mask 100% of RG2 surface points, and preserve 100% of object points."""
+    sf = UrdfMeshSelfFilter.from_rg2_urdf(default_padding_m=0.008)
+    assert tuple(sf.hulls.keys()) == RG2_LINK_NAMES
+    for lname, hull in sf.hulls.items():
+        assert hull.num_stl_triangles >= 500, f"Unexpected STL triangle count for {lname}: {hull.num_stl_triangles}"
+
+    # Verify 4-bar parallelogram keeps both inner_finger pads parallel to rg2_base_link across openings
+    T0 = np.eye(4, dtype=np.float64)
+    for w_m in (0.015, 0.055, 0.100):
+        tfs = compute_rg2_link_transforms(T0, width_m=w_m)
+        assert np.allclose(tfs["rg2_left_inner_finger"][:3, :3], np.eye(3), atol=1e-6)
+        R_z_pi = np.diag([-1.0, -1.0, 1.0])
+        assert np.allclose(tfs["rg2_right_inner_finger"][:3, :3], R_z_pi, atol=1e-6)
+
+    # Top-down gripper hovering above object: 100% robot removed, 0% object clipped
+    T_rg2 = np.array(
+        [[0.0, 1.0, 0.0, 0.40], [1.0, 0.0, 0.0, 0.00], [0.0, 0.0, -1.0, 0.52], [0.0, 0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    tfs = compute_rg2_link_transforms(T_rg2, width_m=0.025)
+    rob_pts = sample_points_on_rg2_links(sf, tfs, points_per_link=80, seed=7)
+    rng = np.random.default_rng(7)
+    obj_pts = np.column_stack(
+        [
+            rng.uniform(0.37, 0.43, 200),
+            rng.uniform(-0.03, 0.03, 200),
+            rng.uniform(0.11, 0.22, 200),
+        ]
+    )
+    mask_rob, per_link = sf.filter_points_base(rob_pts, tfs)
+    mask_obj, _ = sf.filter_points_base(obj_pts, tfs)
+    assert float(mask_rob.mean()) == 1.0
+    assert int(mask_obj.sum()) == 0
+    assert sum(per_link.values()) == rob_pts.shape[0]
+
+
+def test_exp01_before_zslice_vs_after_urdf_mesh_scenarios_b_and_c():
+    """Quantitative regression gate for Exp 01:
+    - Scenario B (tall +75 mm protrusion): Z-slice clips object top; URDF STL mesh preserves >= 98% & recovers true top Z.
+    - Scenario C (6-DoF horizontal side-grasp): Z-slice leaks RG2 fingers into target; URDF STL mesh removes 100% fingers."""
+    sf = UrdfMeshSelfFilter.from_rg2_urdf(default_padding_m=0.008)
+    scenarios = {sc["id"]: sc for sc in _build_scenarios(sf, snapshot_npz=None)}
+
+    # Scenario B: Tall protrusion
+    _, m_b_before = _run_scenario(scenarios["B"], sf=None)
+    _, m_b_after = _run_scenario(scenarios["B"], sf=sf)
+    assert m_b_before["obj_preserved_pct"] < 90.0
+    assert m_b_before["top_z_error_mm"] is not None and m_b_before["top_z_error_mm"] < -20.0
+    assert m_b_after["success"]
+    assert m_b_after["obj_preserved_pct"] >= 98.0
+    assert m_b_after["robot_leakage_pct"] == 0.0
+    assert m_b_after["top_z_error_mm"] is not None and abs(m_b_after["top_z_error_mm"]) < 18.0
+    assert (m_b_after["top_z_error_mm"] - m_b_before["top_z_error_mm"]) > 20.0
+
+    # Scenario C: 6-DoF horizontal side-grasp
+    _, m_c_before = _run_scenario(scenarios["C"], sf=None)
+    _, m_c_after = _run_scenario(scenarios["C"], sf=sf)
+    assert (m_c_before["robot_leakage_pct"] > 5.0) or (not m_c_before["success"])
+    assert m_c_after["success"]
+    assert m_c_after["robot_removed_pct"] >= 99.0
+    assert m_c_after["robot_leakage_pct"] == 0.0
+    assert m_c_after["obj_preserved_pct"] >= 98.0
+    assert m_c_after["center_error_xy_mm"] is not None and m_c_after["center_error_xy_mm"] < 6.0
+
+
 def test_live_ros2_actions_services_and_dynamic_params(tmp_path):
     """Isolated ROS 2 integration test of canonical ExecuteTask.action, ManualMove.action,
     EstimateGrasp.srv, RefineGrasp.srv, QueryPoint3D.srv, and Dynamic SetParameters."""
@@ -361,6 +439,56 @@ def test_live_ros2_actions_services_and_dynamic_params(tmp_path):
             time.sleep(0.05)
         assert mrf.result().result.success
         assert abs(grip.get_width_mm() - 45.0) < 1.0
+
+        # 6) Dynamic self_filter_mode toggle on cobot2_grasp_estimator + RViz2 debug MarkerArray/PointCloud2 + MCAP dashboard
+        from sensor_msgs.msg import PointCloud2
+        from visualization_msgs.msg import MarkerArray
+
+        got_markers = []
+        got_clouds = []
+        client_node.create_subscription(MarkerArray, "/cobot2/self_filter_markers", lambda m: got_markers.append(m), 10)
+        client_node.create_subscription(PointCloud2, "/cobot2/self_filter_cloud", lambda m: got_clouds.append(m), 10)
+
+        T_rg2_stub = np.array(
+            [[0.0, 1.0, 0.0, 0.40], [1.0, 0.0, 0.0, 0.00], [0.0, 0.0, -1.0, 0.52], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        est_node._lookup_rg2_link_transforms = lambda: compute_rg2_link_transforms(T_rg2_stub, width_m=0.020)
+
+        ep_cli = client_node.create_client(SetParameters, "/cobot2_grasp_estimator/set_parameters")
+        assert ep_cli.wait_for_service(timeout_sec=3.0)
+        r_cli = client_node.create_client(RefineGrasp, "/cobot2/refine_grasp")
+        assert r_cli.wait_for_service(timeout_sec=3.0)
+
+        for mode_val, expected_tag in (("z_slice", "[z_slice]"), ("urdf_mesh", "[urdf_mesh]")):
+            sp = RosParam(
+                name="self_filter_mode",
+                value=ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=mode_val),
+            )
+            spf = ep_cli.call_async(SetParameters.Request(parameters=[sp]))
+            t0 = time.monotonic()
+            while not spf.done() and time.monotonic() - t0 < 3.0:
+                time.sleep(0.02)
+            assert spf.done() and spf.result().results[0].successful
+
+            rf_call = r_cli.call_async(RefineGrasp.Request(initial_target=est_target, roi_radius_m=0.085, max_drift_m=0.065))
+            t0 = time.monotonic()
+            while not rf_call.done() and time.monotonic() - t0 < 3.0:
+                time.sleep(0.02)
+            assert rf_call.done() and rf_call.result().success
+            assert expected_tag in rf_call.result().message
+
+        t0 = time.monotonic()
+        while (not got_markers or not got_clouds) and time.monotonic() - t0 < 2.0:
+            time.sleep(0.05)
+        assert got_markers and len(got_markers[-1].markers) == 7
+        assert got_clouds and got_clouds[-1].width > 0
+
+        # Render contextual MCAP episode timeline PNG from the recorded bag!
+        dash_png = tmp_path / "mcap_dashboard.png"
+        dash_info = render_mcap_episode_dashboard(Path(res.bag_path), dash_png)
+        assert dash_png.is_file() and dash_png.stat().st_size > 10_000
+        assert dash_info["total_messages"] > 0
     finally:
         ex.shutdown()
         for n in (client_node, exec_node, est_node):

@@ -7,6 +7,7 @@
 | 경로 | 설명 |
 |---|---|
 | [`docs/engineering_casebook.html`](docs/engineering_casebook.html) | 용어·기호 사전 + 프로젝트 사건별 문제 인식·검증 근거·설계 전환 아카이브 (브라우저 열람용) |
+| [`docs/experiments/exp01_self_filter_zslice_vs_urdf_mesh/report.md`](docs/experiments/exp01_self_filter_zslice_vs_urdf_mesh/report.md) | **Exp 01** Before(`Z-slice`) vs After(`URDF STL Mesh + tf2`) 정량·시각 비교 슬라이드 및 MCAP 에피소드 대시보드 |
 | [`docs/system_architecture.md`](docs/system_architecture.md) | 보조공학 로봇팔 전체 시스템 아키텍처, 모듈 배치, 리스크, 단계별 로드맵 |
 | [`docs/onrobot_fork_plan.md`](docs/onrobot_fork_plan.md) | `onrobot-ros2` 드라이버 fork 설계안, 오프라인 검증 현황, 팀 공유 절차 *(실기 검증 후 GitHub 공유 예정)* |
 | [`docs/real_hw_test_plan.md`](docs/real_hw_test_plan.md) | 실기 통합 테스트 런북 (Pre-flight, RG2 5단계, M0609 4단계, D435i 2단계, 롤백 절차) |
@@ -23,6 +24,7 @@
 | `scripts/ros_env.sh` | 터미널 DDS/워크스페이스 전환 헬퍼 (`source scripts/ros_env.sh local` / `lan`) |
 | `config/cyclonedds/` | IP 단편화 방지용 팀 공용 CycloneDDS 설정 및 대화형 스크립트 (`setup_cyclonedds.sh`) |
 | `config/rviz/virtual_scene.rviz` | `/cobot2/virtual_scene` 마커가 기본 활성화된 RViz 리허설 설정 |
+| `config/rviz/self_filter_debug.rviz` | RG2 7개 링크 URDF STL Self-Filter 마커(`/cobot2/self_filter_markers`) · 색상 점군(`/cobot2/self_filter_cloud`) 실시간 RViz2 디버그 설정 |
 | `tests/` | 6-DoF·2스텝 Closed-Loop·ROS 2 Action/Service/Dynamic Parameter 통합 pytest 스위트 |
 
 ### 표준 ROS 2 패키지 빌드 및 실행 (Gazebo + HMI)
@@ -32,13 +34,20 @@
 source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
 colcon build --symlink-install
 
-# 2) 터미널 1: 로컬 격리 환경 전환 + Gazebo Harmonic 실물리 + 인식/제어 노드 기동
+# 2) 터미널 1: 로컬 격리 환경 전환 + Gazebo Harmonic 실물리 + RViz2 Self-Filter 디버그 동시 기동 (MCAP 녹화 포함)
 source scripts/ros_env.sh local
-ros2 launch cobot2_sim cobot2_gazebo.launch.py
+ros2 launch cobot2_sim cobot2_gazebo.launch.py \
+  rviz:=true rviz_config:=config/rviz/self_filter_debug.rviz record_bag:=true
 
 # 3) 터미널 2: 모듈형 운영·디버그 HMI 콘솔 실행
 source scripts/ros_env.sh local
 ros2 run cobot2_hmi cobot2_hmi
+
+# (선택) 터미널 3: 실행 중 Before(z_slice) ↔ After(urdf_mesh) 실시간 A/B 전환 및 녹화된 MCAP 대시보드 생성
+source scripts/ros_env.sh local
+ros2 param set /cobot2_grasp_estimator self_filter_mode z_slice    # Before 비교
+ros2 param set /cobot2_grasp_estimator self_filter_mode urdf_mesh  # After 복귀
+ros2 run cobot2_perception plot_mcap_episode bag/<episode_dir> docs/experiments/mcap_check.png
 ```
 
 > **하드웨어-소프트웨어 경계 안내**: 로봇·그리퍼 제어와 상태 조회는 기본적으로 브링업 ROS 인터페이스(`/dsr01/dsr_controller2/*`, `/onrobot/*`)를 통해 진행합니다. 만약 이 경계를 넘어 하위 통신(Modbus 등)을 직접 다뤄야 한다면, 충돌이나 시뮬·실기 호환성 영향을 고려해 **왜 필요한지 이유를 정리한 뒤 팀원과 먼저 상의해 주세요.**

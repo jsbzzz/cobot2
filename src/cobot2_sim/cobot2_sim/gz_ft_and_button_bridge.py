@@ -26,6 +26,8 @@ import numpy as np
 def main() -> None:
     import rclpy
     from cobot2_msgs.msg import ButtonEvent
+    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from geometry_msgs.msg import WrenchStamped
@@ -38,6 +40,7 @@ def main() -> None:
     class GazeboSensorBridgeNode(Node):
         def __init__(self):
             super().__init__("gz_ft_and_button_bridge")
+            self.cb = ReentrantCallbackGroup()
             self.declare_parameter("ema_alpha", 0.25)
             self.declare_parameter("median_window", 5)
             self.declare_parameter("tare_samples", 25)
@@ -65,6 +68,8 @@ def main() -> None:
 
             self._btn_pressed: Dict[str, bool] = {}
             self._btn_counts: Dict[str, int] = {}
+            self._dsr_j3_rad: float = 0.0
+            self._dsr_vel_max: float = 0.0
 
             self.tf_buffer = tf2_ros.Buffer()
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -80,35 +85,62 @@ def main() -> None:
                 JointState, "/sim/switch_panel/joint_states", self._on_switch_joints, 10
             )
             self.create_subscription(
+                JointState, "/dsr01/joint_states", self._on_dsr_joints, 10
+            )
+            self.create_subscription(
                 CameraInfo,
                 "/camera/color/camera_info",
                 self._on_camera_info,
                 qos_profile_sensor_data,
             )
-            self.create_service(Trigger, "/sim/tare_ft", self._cb_tare)
+            self.create_service(Trigger, "/sim/tare_ft", self._cb_tare, callback_group=self.cb)
+            self.create_service(Trigger, "/sim/register_tcp", self._cb_register_tcp, callback_group=self.cb)
 
             self.get_logger().info(
-                "gz_ft_and_button_bridge ready (/rt_topic/external_tcp_force, /sim/button_events)"
+                "gz_ft_and_button_bridge ready (/rt_topic/external_tcp_force, /sim/button_events, /sim/register_tcp)"
             )
             if self.auto_register_tcp:
-                threading.Thread(target=self._ensure_emulator_tcp, daemon=True).start()
+                threading.Thread(target=self._ensure_emulator_tcp, args=(True,), daemon=True).start()
 
-        def _ensure_emulator_tcp(self) -> None:
-            """DRCF 3.0.1 에뮬레이터 초기 기동 시 빈 TCP(플랜지 Z=0)를 RG2 끝단 TCP로 자동 등록."""
+        def _on_dsr_joints(self, msg: JointState) -> None:
+            if not msg.position or len(msg.position) < 3:
+                return
+            by_name = dict(zip(msg.name, msg.position))
+            j3 = float(by_name.get("joint_3", msg.position[2]))
+            vmax = max((abs(float(v)) for v in msg.velocity), default=0.0) if msg.velocity else 0.0
+            with self.lock:
+                self._dsr_j3_rad = j3
+                self._dsr_vel_max = vmax
+
+        def _cb_register_tcp(self, _req, res):
+            ok, msg = self._ensure_emulator_tcp(wait_unfold=False)
+            res.success = bool(ok)
+            res.message = str(msg)
+            return res
+
+        def _ensure_emulator_tcp(self, wait_unfold: bool = False) -> tuple[bool, str]:
+            """DRCF 3.0.1 에뮬레이터 초기 기동 시 빈 TCP(플랜지 Z=0)를 RG2 끝단 TCP로 자동 등록.
+
+            중요(DRCF 3.0.1 에뮬레이터 특이점 회피):
+              부팅 직후 원점 자세([0,0,0,0,0,0])에서 `set_current_tcp`를 호출하면 이후 첫 `amovel`이
+              DRCF 내부 버퍼 오염으로 `index: 1908 (6038 deg/s)`을 유발하므로,
+              `task_executor_node`가 관찰 자세로 전개한 직후 `/sim/register_tcp`를 호출합니다.
+            """
             try:
-                from dsr_msgs2.srv import ConfigCreateTcp, GetCurrentTcp, SetCurrentTcp, SetRobotMode
+                from dsr_msgs2.srv import ConfigCreateTcp, GetCurrentTcp, GetRobotState, SetCurrentTcp, SetRobotMode
             except Exception as e:
                 self.get_logger().warn(f"dsr_msgs2 TCP 자동 등록 생략: {e}")
-                return
+                return False, f"dsr_msgs2 unavailable: {e}"
 
-            get_cli = self.create_client(GetCurrentTcp, "/dsr01/dsr_controller2/tcp/get_current_tcp")
-            mode_cli = self.create_client(SetRobotMode, "/dsr01/dsr_controller2/system/set_robot_mode")
-            create_cli = self.create_client(ConfigCreateTcp, "/dsr01/dsr_controller2/tcp/config_create_tcp")
-            set_cli = self.create_client(SetCurrentTcp, "/dsr01/dsr_controller2/tcp/set_current_tcp")
+            get_cli = self.create_client(GetCurrentTcp, "/dsr01/dsr_controller2/tcp/get_current_tcp", callback_group=self.cb)
+            state_cli = self.create_client(GetRobotState, "/dsr01/dsr_controller2/system/get_robot_state", callback_group=self.cb)
+            mode_cli = self.create_client(SetRobotMode, "/dsr01/dsr_controller2/system/set_robot_mode", callback_group=self.cb)
+            create_cli = self.create_client(ConfigCreateTcp, "/dsr01/dsr_controller2/tcp/config_create_tcp", callback_group=self.cb)
+            set_cli = self.create_client(SetCurrentTcp, "/dsr01/dsr_controller2/tcp/set_current_tcp", callback_group=self.cb)
 
             if not get_cli.wait_for_service(timeout_sec=25.0):
                 self.get_logger().warn("DRCF TCP 서비스 대기 시간 초과 — 자동 등록 건너뜀")
-                return
+                return False, "DRCF TCP service timeout"
 
             def _call(cli, req, timeout_s: float = 5.0):
                 fut = cli.call_async(req)
@@ -117,10 +149,27 @@ def main() -> None:
                     time.sleep(0.05)
                 return fut.result() if fut.done() else None
 
+            if wait_unfold:
+                unfold_deadline = time.monotonic() + 25.0
+                quiet_since = None
+                while time.monotonic() < unfold_deadline:
+                    with self.lock:
+                        j3_abs = abs(self._dsr_j3_rad)
+                    if j3_abs >= 0.55:
+                        st_res = _call(state_cli, GetRobotState.Request(), timeout_s=2.0) if state_cli.service_is_ready() else None
+                        if st_res is not None and st_res.robot_state == 1:
+                            if quiet_since is None:
+                                quiet_since = time.monotonic()
+                            elif time.monotonic() - quiet_since >= 0.4:
+                                break
+                        else:
+                            quiet_since = None
+                    time.sleep(0.15)
+
             cur = _call(get_cli, GetCurrentTcp.Request())
             if cur is not None and cur.success and str(cur.info).strip() == self.tcp_name:
                 self.get_logger().info(f"DRCF TCP 이미 활성화됨: {self.tcp_name}")
-                return
+                return True, f"already active: {self.tcp_name}"
 
             # Doosan DRCF는 Manual(0) 모드에서만 TCP 생성/변경을 허용
             m0 = SetRobotMode.Request()
@@ -139,13 +188,15 @@ def main() -> None:
             m1 = SetRobotMode.Request()
             m1.robot_mode = 1
             _call(mode_cli, m1)
+            time.sleep(0.3)
 
             if res_set is not None and res_set.success:
-                self.get_logger().info(
-                    f"DRCF 에뮬레이터 TCP 자동 등록 완료: {self.tcp_name} (Z={self.tcp_z_mm:.1f} mm)"
-                )
-            else:
-                self.get_logger().warn(f"DRCF TCP 자동 등록 실패 ({self.tcp_name})")
+                msg_ok = f"DRCF 에뮬레이터 TCP 자동 등록 완료: {self.tcp_name} (Z={self.tcp_z_mm:.1f} mm)"
+                self.get_logger().info(msg_ok)
+                return True, msg_ok
+            msg_err = f"DRCF TCP 자동 등록 실패 ({self.tcp_name})"
+            self.get_logger().warn(msg_err)
+            return False, msg_err
 
         def _rotate_to_base(self, vec3: np.ndarray, src_frame: str) -> np.ndarray:
             frame = src_frame.strip("/") or "tool0"
@@ -238,11 +289,14 @@ def main() -> None:
 
     rclpy.init()
     node = GazeboSensorBridgeNode()
+    ex = MultiThreadedExecutor(num_threads=4)
+    ex.add_node(node)
     try:
-        rclpy.spin(node)
+        ex.spin()
     except KeyboardInterrupt:
         pass
     finally:
+        ex.shutdown()
         node.destroy_node()
         rclpy.try_shutdown()
 

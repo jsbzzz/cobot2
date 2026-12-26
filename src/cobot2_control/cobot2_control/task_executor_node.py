@@ -477,6 +477,12 @@ def create_executor_node(
             elif hasattr(self.arm, "pose"):
                 pose = [float(v) for v in self.arm.pose[:6]]
 
+            # Gazebo/Virtual(DRCF RT 미송출)에서 태스크 수행 중에도 move_line 폴링으로 갱신된 최신 TCP 포즈 노출
+            if pose is None and hasattr(self.arm, "get_diagnostics"):
+                diag_p = self.arm.get_diagnostics().get("pose")
+                if diag_p is not None and len(diag_p) >= 6:
+                    pose = [float(v) for v in diag_p[:6]]
+
             if pose is None and not msg.busy:
                 now_m = time.monotonic()
                 if now_m - self._last_idle_poll_t >= 1.0:
@@ -499,12 +505,10 @@ def create_executor_node(
                 msg.joint_positions_deg = [float(v) for v in self.arm.joints[:6]]
 
             ft = None
-            if hasattr(self.arm, "get_rt_value"):
-                rt_f = self.arm.get_rt_value("external_tcp_force")
-                if rt_f is not None and len(rt_f) >= 6:
-                    ft = [float(v) for v in rt_f[:6]]
-                elif rt_f is not None and len(rt_f) >= 3:
-                    ft = [float(v) for v in rt_f[:3]] + [0.0, 0.0, 0.0]
+            if hasattr(self.arm, "get_diagnostics"):
+                diag_f = self.arm.get_diagnostics().get("force")
+                if diag_f is not None and len(diag_f) >= 3:
+                    ft = [float(v) for v in diag_f[:6]] if len(diag_f) >= 6 else [float(v) for v in diag_f[:3]] + [0.0, 0.0, 0.0]
             elif hasattr(self.arm, "force"):
                 ft = [float(v) for v in self.arm.force[:3]] + [0.0, 0.0, 0.0]
             if ft is not None:
@@ -516,9 +520,13 @@ def create_executor_node(
                 gw = self.gripper.get_width_mm()
                 if gw is not None:
                     msg.gripper_width_m = float(gw) * 0.001
-                st = self.gripper.get_status()
-                msg.gripper_busy = bool(st.get("busy", False))
-                msg.gripper_grip_detected = bool(st.get("grip_detected", False))
+                if hasattr(self.gripper, "get_grip_detected"):
+                    gd = self.gripper.get_grip_detected()
+                    msg.gripper_grip_detected = bool(gd) if gd is not None else False
+                elif hasattr(self.gripper, "get_status"):
+                    st = self.gripper.get_status()
+                    msg.gripper_busy = bool(st.get("busy", False))
+                    msg.gripper_grip_detected = bool(st.get("grip_detected", False))
             except Exception:
                 pass
 
@@ -571,6 +579,16 @@ def create_executor_node(
                     cancel_event=self._cancel_event,
                 )
                 self.get_logger().info("초기 홈/관찰 자세(lookout) 이동 완료.")
+                # Gazebo DRCF 에뮬레이터: 팔 전개 직후 단일 제어권 스레드에서 TCP(GripperDA_v2) 등록 (경합·특이점 방지)
+                if self.environment == "gazebo":
+                    reg_cli = self.create_client(Trigger, "/sim/register_tcp", callback_group=self.cb_group)
+                    if reg_cli.wait_for_service(timeout_sec=5.0):
+                        rfut = reg_cli.call_async(Trigger.Request())
+                        t_w = time.monotonic()
+                        while not rfut.done() and time.monotonic() - t_w < 8.0:
+                            time.sleep(0.05)
+                        if rfut.done() and rfut.result() is not None:
+                            self.get_logger().info(f"Gazebo TCP 등록 응답: {rfut.result().message}")
             except Exception as exc:
                 self.get_logger().warning(f"초기 lookout 이동 실패(무시 가능): {exc}")
             finally:
