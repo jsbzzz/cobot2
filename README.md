@@ -6,6 +6,7 @@
 
 | 경로 | 설명 |
 |---|---|
+| [`docs/user_guide.html`](docs/user_guide.html) | **시각적 사용 설명서** (3-계층 구조도, Gazebo/실기 탭 명령, WASD·3D 트랙패드, 6-DoF 다이얼/Zg 바, `real_hw_assistant`, GitHub 공유 분류표) |
 | [`docs/engineering_casebook.html`](docs/engineering_casebook.html) | 용어·기호 사전 + 프로젝트 사건별 문제 인식·검증 근거·설계 전환 아카이브 (브라우저 열람용, 사건 1~10) |
 | [`docs/experiments/exp01_self_filter_zslice_vs_urdf_mesh/report.md`](docs/experiments/exp01_self_filter_zslice_vs_urdf_mesh/report.md) | **Exp 01** Before(`Z-slice`) vs After(`URDF STL Mesh + tf2`) 정량·시각 비교 슬라이드 및 MCAP 에피소드 대시보드 |
 | [`docs/experiments/exp02_rgbd_3d_depth_edge_segmentation/report.md`](docs/experiments/exp02_rgbd_3d_depth_edge_segmentation/report.md) | **Exp 02** Before(`2D 이진 연결 성분`) vs After(`3D 깊이 단차 14mm 그래프 분리`) 케이스별 원본 PNG·비교 슬라이드·JSON 지표 |

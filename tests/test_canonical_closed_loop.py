@@ -385,6 +385,102 @@ def test_exp02_3d_depth_edge_segmentation_separates_overlapping_switch_panel():
     assert mc_a["grasp_ok"] and mc_a["target_purity_pct"] >= 98.0 and mc_a["center_error_xy_mm"] < 8.0
 
 
+def test_recover_place_down_honors_runtime_safety_limit_and_press_settles():
+    """1) recover_place_down(constraints=...) must honor runtime safety_max_force_n (e.g. 40 N) instead of zones.yaml 20 N.
+    2) PRESS must settle after FORCE_TRIGGER before issuing press_retreat at <= 25 mm/s."""
+    from cobot2_control.robot_tasks import StopFlags
+
+    zones = load_zone_config()
+
+    class _ForceArm(_FakeArmBackend):
+        def __init__(self):
+            super().__init__()
+            self.pose = [360.0, 0.0, 320.0, 0.0, 180.0, 0.0]
+            self.step_calls = 0
+            self.force_spike_n = 0.0
+            self.retreat_vels = []
+
+        def send_move_line(self, target, vel, acc=None, *, rot_vel=20.0, rot_acc=20.0, ref=0, mode=0):
+            self.step_calls += 1
+            if self.force_spike_n > 0.0:
+                self.force = [0.0, 0.0, self.force_spike_n, 0.0, 0.0, 0.0]
+            self.retreat_vels.append((list(target[:3]), float(vel)))
+            super().send_move_line(target, vel, acc, rot_vel=rot_vel, rot_acc=rot_acc, ref=ref, mode=mode)
+
+    # Case 1: 28 N force during recovery -> default 20 N fails, explicit 40 N succeeds!
+    arm1 = _ForceArm()
+    arm1.force_spike_n = 28.0
+    grip1 = _FakeGripperBackend()
+    grip1.width_mm = 42.0
+    grip1.grip_detected = True
+    ex1 = TaskExecutor(arm1, grip1, zone_config=zones)
+    ex1._holding_object = True
+    res_def = ex1.recover_place_down()
+    assert res_def.status == TaskStatus.FAILED
+    assert "20.0" in res_def.message
+
+    arm2 = _ForceArm()
+    arm2.force_spike_n = 28.0
+    grip2 = _FakeGripperBackend()
+    grip2.width_mm = 42.0
+    grip2.grip_detected = True
+    ex2 = TaskExecutor(arm2, grip2, zone_config=zones)
+    ex2._holding_object = True
+    c40 = Constraints(safety_max_force_n=40.0, travel_speed_mm_s=45.0, descend_speed_mm_s=15.0)
+    res_rt = ex2.recover_place_down(constraints=c40)
+    assert res_rt.status == TaskStatus.SUCCEEDED
+
+    # Case 2: PRESS triggers ForceExceed on descend -> settles >= 0.18 s -> retreats with vel <= 25 mm/s
+    events_t = []
+
+    class _PressArm(_FakeArmBackend):
+        def __init__(self):
+            super().__init__()
+            self.pose = [360.0, 0.0, 290.0, 0.0, 180.0, 0.0]
+            self.active_label = ""
+            self.sent_vels = []
+
+        def send_move_line(self, target, vel, acc=None, *, rot_vel=20.0, rot_acc=20.0, ref=0, mode=0):
+            events_t.append(("send", time.monotonic(), float(target[2]), float(vel)))
+            self.sent_vels.append((float(target[2]), float(vel)))
+            if target[2] < 170.0:
+                self.force = [0.0, 0.0, 9.5, 0.0, 0.0, 0.0]
+            super().send_move_line(target, vel, acc, rot_vel=rot_vel, rot_acc=rot_acc, ref=ref, mode=mode)
+
+        def stop(self, stop_mode=2, timeout=2.0):
+            events_t.append(("stop", time.monotonic(), float(self.pose[2]), 0.0))
+            super().stop(stop_mode=stop_mode, timeout=timeout)
+
+    pa = _PressArm()
+    pg = _FakeGripperBackend()
+    ex_p = TaskExecutor(pa, pg, zone_config=zones)
+    tgt = GraspTarget(
+        grasp_ok=True,
+        name="call_button",
+        base_mm=[360.0, 0.0, 170.0],
+        height_mm=71.0,
+        width_mm=30.0,
+    )
+    res_p = ex_p.run(
+        TaskCommand(
+            task_id="press-settle-test",
+            action="PRESS",
+            target=tgt,
+            constraints=Constraints(travel_speed_mm_s=45.0, descend_speed_mm_s=15.0, touch_force_n=8.0, safety_max_force_n=40.0),
+        )
+    )
+    assert res_p.status == TaskStatus.SUCCEEDED
+    desc_step = next(s for s in res_p.step_history if s.label == "press_descend")
+    ret_step = next(s for s in res_p.step_history if s.label == "press_retreat")
+    assert bool(desc_step.stop_flags & StopFlags.FORCE_TRIGGER)
+    assert float(ret_step.command_summary["resolved_vel_mm_s"]) <= 25.0
+    # Verify stop -> retreat send gap >= 0.17 s
+    stop_times = [t for k, t, _, _ in events_t if k == "stop"]
+    ret_send_times = [t for k, t, z, _ in events_t if k == "send" and z > 250.0]
+    assert stop_times and ret_send_times
+    assert (ret_send_times[-1] - stop_times[0]) >= 0.17
+
+
 def test_tabletop_depth_plane_calibration_estimator():
     """Real-HW calibration helper must accurately recover tabletop floor_z_mm & tilt despite objects on table."""
     intr = (600.0, 600.0, 320.0, 240.0)

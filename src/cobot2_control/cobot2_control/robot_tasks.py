@@ -2988,16 +2988,19 @@ class TaskExecutor:
         *,
         zone: str = "safe_drop",
         task_id: str = "recover-place-down",
+        constraints: Optional[Constraints] = None,
         cancel_event: Optional[threading.Event] = None,
         recorder: Optional[EpisodeRecorderProtocol] = None,
     ) -> TaskResult:
         """Fail-Hold 상태에서 들고 있는 물체를 안전 구역(`safe_drop`)에 내려놓습니다."""
         started = time.monotonic()
-        constraints = resolve_constraints(zone_config=self.zone_config)
+        eff_constraints = (
+            constraints if constraints is not None else resolve_constraints(zone_config=self.zone_config)
+        )
         ctx = _RunContext(
             task_id=task_id,
             action="RECOVER_PLACE_DOWN",
-            constraints=constraints,
+            constraints=eff_constraints,
             cancel_event=cancel_event,
             confirm_event=None,
             recorder=recorder,
@@ -3351,12 +3354,23 @@ def _skill_press(executor: TaskExecutor, command: TaskCommand, ctx: _RunContext)
     )
     ctx.step_history.append(press_out)
 
-    # 4) 안전 상승 복귀
+    # 외력 정지(ForceExceed) 직후 감속이 완전히 끝나기 전에 상승 명령을 덮어쓰면
+    # 관성 잔여로 버튼 바닥(하드 스톱)을 재충돌하므로, 정지 안정화를 먼저 기다립니다.
+    if press_out.stop_flags & StopFlags.FORCE_TRIGGER:
+        t_settle_end = time.monotonic() + 0.50
+        t_min_end = time.monotonic() + 0.18
+        while time.monotonic() < t_settle_end:
+            executor.arm.spin_once(0.03)
+            if time.monotonic() >= t_min_end and not executor.arm.is_motion_busy():
+                break
+
+    # 4) 안전 상승 복귀 (접촉 직후 급반전 충격 방지: 저속 후퇴)
     executor._emit_event(ctx, TaskPhase.RETREAT, "press_retreat")
+    retreat_vel = min(float(ctx.constraints.travel_speed_mm_s), 25.0)
     ctx.step_history.append(
         executor.execute_arm_step(
             ArmStep(
-                generator=TargetPose(above_pose, vel_mm_s=ctx.constraints.travel_speed_mm_s),
+                generator=TargetPose(above_pose, vel_mm_s=retreat_vel),
                 termination=ReachPose(),
                 constraints=c_move,
                 label="press_retreat",

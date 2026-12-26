@@ -989,7 +989,8 @@ def create_executor_node(
                     return resp
                 self._busy = True
             try:
-                res = self.executor_engine.recover_place_down()
+                rt_constraints = self._build_runtime_constraints()
+                res = self.executor_engine.recover_place_down(constraints=rt_constraints)
                 resp.success = res.status == TaskStatus.SUCCEEDED
                 resp.message = res.message
             except Exception as exc:
