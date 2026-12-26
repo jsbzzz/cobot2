@@ -99,6 +99,7 @@ class ManualControlPanel(ttk.Frame):
         p_btns.pack(fill="x")
         ttk.Button(p_btns, text="현재 포즈 불러오기", command=self._fill_current_pose).pack(side="left", padx=2)
         ttk.Button(p_btns, text="좌표 이동 (MoveL)", command=self._move_abs_pose).pack(side="left", padx=2)
+        ttk.Button(p_btns, text="홈/관찰 자세", command=self._move_lookout).pack(side="left", padx=2)
         self.ignore_bounds = tk.BooleanVar(value=False)
         ttk.Checkbutton(p_btns, text="작업경계 무시(주의)", variable=self.ignore_bounds).pack(side="right", padx=2)
 
@@ -146,6 +147,12 @@ class ManualControlPanel(ttk.Frame):
         self.bridge.send_manual_command(
             {"kind": "move_pose", "pose_mm": goal, "ignore_bounds": bool(self.ignore_bounds.get())}
         )
+
+    def _move_lookout(self) -> None:
+        self.bridge.send_task_command(
+            {"task_id": self.bridge.next_id("lookout"), "action": "RETURN_LOOKOUT"}
+        )
+        self.bridge.log("MANUAL", "홈/관찰 자세(RETURN_LOOKOUT) 이동 요청")
 
     def _move_grip(self, width_mm: float) -> None:
         self.grip_w.set(round(width_mm, 1))

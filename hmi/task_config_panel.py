@@ -49,7 +49,7 @@ class TaskAndConfigPanel(ttk.Frame):
         ho_row.pack(fill="x", pady=(0, 4))
         ttk.Label(ho_row, text="HANDOVER 해제 방식:").pack(side="left")
         self.release_mode = tk.StringVar(value="hybrid")
-        for m in ("hybrid", "force", "confirm"):
+        for m in ("hybrid", "force_pull", "confirm"):
             ttk.Radiobutton(ho_row, text=m, value=m, variable=self.release_mode).pack(side="left", padx=4)
 
         btn_grid = ttk.Frame(tf)
@@ -182,8 +182,8 @@ class TaskAndConfigPanel(ttk.Frame):
             task_id=self.bridge.next_id(action.lower()),
             action=action,
             target=None if action == "RETURN_LOOKOUT" else t1,
-            destination=dest,
-            support_target=support,
+            secondary_target=support,
+            destination=dest if dest is not None else DestinationSpec(),
             release_mode=self.release_mode.get(),
             constraints=self._current_constraints_dict(),
         )

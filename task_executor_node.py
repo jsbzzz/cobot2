@@ -119,6 +119,8 @@ def _create_executor_node(
             self.declare_parameter("rg2_probe_timeout_s", 1.0)
             self.declare_parameter("telemetry_hz", 15.0)
             self.declare_parameter("manual_force_guard", True)
+            self.declare_parameter("auto_move_lookout", False)
+            self.declare_parameter("auto_lookout_delay_s", 2.5)
 
             ns = str(self.get_parameter("namespace").value)
             ctrl = str(self.get_parameter("controller").value)
@@ -266,6 +268,28 @@ def _create_executor_node(
                 f"record_bag={self.record_bag}({self.bag_profile}) "
                 f"gripper={type(self.gripper).__name__}"
             )
+
+            if bool(self.get_parameter("auto_move_lookout").value):
+                delay_s = max(0.5, float(self.get_parameter("auto_lookout_delay_s").value))
+                threading.Thread(target=self._auto_boot_lookout, args=(delay_s,), daemon=True).start()
+
+        def _auto_boot_lookout(self, delay_s: float) -> None:
+            """시뮬레이션 기동 직후 하늘을 향한 직립 홈([0..0])에서 작업 준비 자세(lookout)로 자동 전개."""
+            time.sleep(delay_s)
+            with self._lock:
+                if self._busy:
+                    return
+                self._busy = True
+                self._active_task_id = "boot-lookout"
+                self._active_phase = "RETREAT"
+                self._cancel_event.clear()
+            self.get_logger().info("초기 홈/관찰 자세(RETURN_LOOKOUT)로 자동 이동을 시작합니다...")
+            cmd = TaskCommand(
+                task_id="boot-lookout",
+                action="RETURN_LOOKOUT",
+                environment=self.environment,
+            )
+            self._run_worker(cmd)
 
         def _publish_json(self, pub, payload: Dict[str, Any]) -> None:
             msg = String()
@@ -552,6 +576,11 @@ def _create_executor_node(
                 elif kind == "jog_pose":
                     delta = [float(x) for x in req.get("delta_mm", [0, 0, 0, 0, 0, 0])[:6]]
                     cur = self.arm.get_pose()
+                    if bounds is not None and not bounds.contains_xyz(cur[0], cur[1], cur[2]):
+                        raise ValueError(
+                            f"현재 자세 {[round(v, 1) for v in cur[:3]]} mm가 작업 영역 밖(직립 자세 등)입니다. "
+                            "먼저 '홈/관찰 자세(LOOKOUT)' 버튼을 누르거나 관절 조그를 사용하세요."
+                        )
                     goal = [cur[i] + delta[i] for i in range(6)]
                     _check_bounds(goal)
                     out = self.executor_engine.execute_arm_step(
@@ -571,6 +600,17 @@ def _create_executor_node(
                     if len(goal) != 6:
                         raise ValueError("pose_mm는 6개 숫자 [x,y,z,rx,ry,rz]여야 합니다.")
                     _check_bounds(goal)
+                    cur = self.arm.get_pose()
+                    if bounds is not None and not bounds.contains_xyz(cur[0], cur[1], cur[2]):
+                        self.executor_engine.execute_arm_step(
+                            ArmStep(
+                                generator=TargetJoints(self.zone_config.lookout_joints_deg, vel_deg_s=30.0),
+                                termination=ReachPose(settle_s=0.20, min_wait_s=0.15),
+                                constraints=Constraints(safety_max_force_n=force_limit),
+                                label="manual_unfold_lookout",
+                            ),
+                            cancel_event=self._cancel_event,
+                        )
                     out = self.executor_engine.execute_arm_step(
                         ArmStep(
                             generator=TargetPose(goal, vel_mm_s=constraints.travel_speed_mm_s),
