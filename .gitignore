@@ -7,25 +7,34 @@ __pycache__/
 .venv
 .venv*/
 
+# ROS 2 colcon & recordings
+build/
+install/
+log/
+bag/
+/bag/
+
 # Large ML weights & runtime outputs
 *.pt
 *.pth
 *.onnx
 *.ts
 results/
+runs/
 scans/
 eval/output/
 data_gen/output/
 
-# Generated Isaac Sim USD / URDF build artifacts (reproducible via scripts/build_robot_usd.sh)
+# Generated Isaac Sim USD / URDF build artifacts (reproducible via tools/isaac_sim)
 assets/*.usd
 assets/*.usda
 assets/*.usdc
 assets/*.urdf
 assets/generated/
 
-# Logs & local env
+# Logs, editors & local env
 *.log
+*.swp
 .env
 .env.local
 .DS_Store
