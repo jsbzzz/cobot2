@@ -510,6 +510,10 @@ def _create_estimator_node():
     from sensor_msgs.msg import CameraInfo, Image, PointCloud2
     from std_msgs.msg import String
     import tf2_ros
+    try:
+        from vision_msgs.msg import Detection3DArray
+    except Exception:
+        Detection3DArray = None
 
     class GraspEstimatorNode(Node):
         def __init__(self):
@@ -541,7 +545,7 @@ def _create_estimator_node():
             self.latest_depth_m: Optional[np.ndarray] = None
             self.latest_info: Optional[Tuple[float, float, float, float]] = None
             self.latest_cam_frame: str = "camera_color_optical_frame"
-            self.latest_seg_det: Optional[dict] = None
+            self.latest_seg_dets_3d: List[Tuple[np.ndarray, str, float]] = []
             self.primary_target: Optional[GraspTarget] = None
             self.secondary_target: Optional[GraspTarget] = None
             self.last_click_uv: Optional[Tuple[int, int]] = None
@@ -584,10 +588,14 @@ def _create_estimator_node():
                 PointCloud2, str(self.get_parameter("target_cloud_topic").value), self._on_seg_cloud,
                 qos_profile_sensor_data, callback_group=self.cb,
             )
-            self.create_subscription(
-                String, str(self.get_parameter("detections_topic").value), self._on_seg_det,
-                10, callback_group=self.cb,
-            )
+            if Detection3DArray is not None:
+                self.create_subscription(
+                    Detection3DArray,
+                    str(self.get_parameter("detections_topic").value),
+                    self._on_seg_det3d,
+                    qos_profile_sensor_data,
+                    callback_group=self.cb,
+                )
 
             hz = max(1.0, float(self.get_parameter("overlay_hz").value))
             self.create_timer(1.0 / hz, self._tick_overlay, callback_group=self.cb)
@@ -632,13 +640,20 @@ def _create_estimator_node():
                 if msg.header.frame_id:
                     self.latest_cam_frame = msg.header.frame_id
 
-        def _on_seg_det(self, msg: String) -> None:
-            try:
-                data = json.loads(msg.data)
-            except Exception:
-                return
+        def _on_seg_det3d(self, msg) -> None:
+            parsed: List[Tuple[np.ndarray, str, float]] = []
+            for det in msg.detections:
+                pos = det.bbox.center.position
+                c = np.array([float(pos.x), float(pos.y), float(pos.z)], dtype=np.float64)
+                lbl = ""
+                sc = 0.0
+                if det.results:
+                    hyp = det.results[0].hypothesis
+                    lbl = str(hyp.class_id or "").strip()
+                    sc = float(hyp.score)
+                parsed.append((c, lbl, sc))
             with self.lock:
-                self.latest_seg_det = data
+                self.latest_seg_dets_3d = parsed
 
         def _publish_target(self, target: GraspTarget, slot: str = "primary") -> None:
             out = String()
@@ -656,12 +671,20 @@ def _create_estimator_node():
         def _on_seg_cloud(self, msg: PointCloud2) -> None:
             if self.mode == "local_rgbd_pca":
                 return
+            now = time.monotonic()
             with self.lock:
                 meta = self._pending_remote_meta
-                if meta is None or (time.monotonic() - meta.get("t", 0.0) > 3.0):
+                if meta is None:
+                    return
+                dt = now - meta.get("t", 0.0)
+                if dt > 3.5:
+                    self._pending_remote_meta = None
+                    return
+                # 새 /seg/target_uv 전송 직전 프레임의 래치된 점군과 섞이지 않도록 최소 1프레임 대기
+                if dt < 0.12:
                     return
                 self._pending_remote_meta = None
-                det = self.latest_seg_det
+                dets_3d = list(self.latest_seg_dets_3d)
                 cam_frame = msg.header.frame_id or self.latest_cam_frame
 
             T_base_cam = self._lookup_T_base_cam(cam_frame)
@@ -672,19 +695,26 @@ def _create_estimator_node():
                 return
             pts_base = (pts_cam @ T_base_cam[:3, :3].T) + T_base_cam[:3, 3]
             label = meta.get("label") or "object"
-            if det and isinstance(det.get("detections"), list) and det["detections"]:
-                sel_id = det.get("selected_id")
-                for d in det["detections"]:
-                    if sel_id is None or d.get("id") == sel_id:
-                        if d.get("label"):
-                            label = str(d["label"])
-                        break
+            score = 85.0
+            # Detection3DArray에서 점군 중심과 가장 가까운 객체의 클래스명·신뢰도 자동 매칭
+            if dets_3d:
+                cloud_c = np.median(pts_cam, axis=0)
+                best_d, best_lbl, best_sc = 0.15, "", 0.0
+                for c, lbl, sc in dets_3d:
+                    d = float(np.linalg.norm(c - cloud_c))
+                    if d < best_d and lbl:
+                        best_d, best_lbl, best_sc = d, lbl, sc
+                if best_lbl:
+                    label = best_lbl
+                    if best_sc > 0.0:
+                        score = round(best_sc * 100.0, 1)
             gt = estimate_grasp_from_cloud_base(
                 pts_base,
                 T_base_cam,
                 floor_z_m=self.floor_z_m,
                 label=label,
                 source="universal_seg_tools+pca2d",
+                score=score,
                 override_yaw_deg=meta.get("override_yaw_deg"),
                 override_width_mm=meta.get("override_width_mm"),
             )
