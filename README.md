@@ -18,12 +18,14 @@
 | `config/zones.yaml` | 작업 공간 안전 경계(`AREA_X/Y`, `FLOOR_Z`), 관찰 자세 및 구역/정리 트레이 슬롯 설정 |
 | `config/rviz/virtual_scene.rviz` | `/cobot2/virtual_scene` 마커가 기본 활성화된 RViz 리허설 설정 |
 | `sim/gazebo/` | Gazebo Harmonic 실물리 시뮬레이션 스택 (`cobot2_assistive_room.sdf` 일상 물체 9종+스위치 2종, 통합 URDF, `launch_cobot2_gazebo.py`, RG2/F/T·스위치 브리지, `verify_gazebo_e2e.py`) |
-| `click_grasp_e2e.py` | GT 미사용 클릭 기반 RGB-D/`universal_seg_tools`/`/selected_object` 파지점 추정 + Wave 1/2 태스크 E2E 대시보드 |
+| `grasp_estimator_node.py` | 독립 Part 2 GT-Free RGB-D/원격 세그 파지점 추정·드래그 축 지정·`/cobot2/grasp_overlay` 발행 노드 (로컬/원격 PC 실행) |
+| `cobot2_hmi.py`, `hmi/` | 하드웨어 비의존 모듈형 운영·디버그 HMI 콘솔 (파지축 오버레이·드래그/수동 지정·실시간 외력 그래프·수동 조그·임의 좌표·런타임 제약·색상 로그) |
+| `click_grasp_e2e.py` | 하위 호환 진입점 (`grasp_estimator_node` 순수 함수 재수출 + `cobot2_hmi.py` 실행) |
 | `m0609_arm.py`, `test_m0609_arm.py` | M0609 비동기 어댑터(RT 우선 + 서비스 폴백, CSV 기록) 및 GUI/Mock/CLI 테스터 |
 | `rg2_gripper.py`, `test_rg2_fork.py` | RG2 브링업 ROS 2 래퍼 및 fork 검증용 GUI/Mock/CLI 테스터 |
 | `robot_tasks.py`, `test_robot_tasks.py` | Wave 1/2 통일 프리미티브(`ArmStep`+`GripStep`)·`StopFlags`·`SkillRegistry`(`PRESS`/`PUSH_SLIDE` 포함)·Fail-Hold 복구 실행기 및 합동 Mock GUI/CLI 테스터 |
 | `virtual_scene_pub.py` | `mode:=virtual` RViz용 작업대·구역·물체 `MarkerArray` 퍼블리셔 |
-| `task_executor_node.py` | Part 2(`/selected_object`)·Part 4(`/cobot2/task_command`·취소·복구 서비스) ↔ `TaskExecutor` ROS 2 통합 실행 노드 |
+| `task_executor_node.py` | Part 2/4 ↔ Part 3 통합 실행 노드 (태스크 실행 + 수동 조그/임의 좌표 이동 + 런타임 제약 설정 + 15 Hz 텔레메트리) |
 | `bag_recorder.py` | `rosbag2_py` Raw MCAP 녹화(`debug`/`train` 프로필)·검사·선택 토픽 재발행·CSV 변환 도구 |
 | `tests/test_wave1_tasks.py` | Wave 1 단위 테스트 + ROS 2 합동 Mock & MCAP 왕복 E2E pytest 스위트 |
 

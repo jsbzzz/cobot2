@@ -57,28 +57,31 @@ ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   - 가상 D435i RGB-D (`640×480` 15 Hz → `/camera/color/image_raw`, `/camera/aligned_depth_to_color/image_raw`, `/camera/color/camera_info`, `/camera/depth/color/points`)
   - OnRobot RG2 (Gazebo Harmonic 네이티브 6축 `JointPositionController` + [`gz_rg2_bridge_node.py`](../sim/gazebo/gz_rg2_bridge_node.py) → `/onrobot/gripper_cmd`, `/onrobot/status`, `virtual_assume_grasp:=false` 실물리 스톨 파지 판정)
 
-### 3.2 실행 방법 A — 노트북 단독 (Gazebo + GT-Free 클릭 E2E 대시보드)
+### 3.2 실행 방법 A — 노트북 단독 (3-계층 노드 + 모듈형 HMI 콘솔)
+
+`launch_cobot2_gazebo.py`는 기본으로 `grasp_estimator_node.py`(파지점·오버레이)와 `task_executor_node.py`(태스크·수동 조그·런타임 제약·텔레메트리)를 함께 기동합니다.
 
 ```bash
-# 터미널 1: Gazebo Harmonic 실물리 시뮬레이션 + DRCF + RG2/F/T 브리지 + task_executor_node
+# 터미널 1: Gazebo Harmonic 실물리 + DRCF + RG2/F/T 브리지 + grasp_estimator + task_executor
 cd ~/workspace/cobot2
 source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
 CYCLONEDDS_URI="file://$HOME/workspace/cobot2/config/cyclonedds/cyclonedds.xml" \
 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   ros2 launch sim/gazebo/launch_cobot2_gazebo.py
 
-# 터미널 2: 클릭 기반 GT-Free 파지점 추정 + Wave 1/2 태스크 대시보드
+# 터미널 2: 모듈형 운영·디버그 HMI 콘솔 (기존 click_grasp_e2e.py로 실행해도 동일)
 cd ~/workspace/cobot2
 source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
 CYCLONEDDS_URI="file://$HOME/workspace/cobot2/config/cyclonedds/cyclonedds.xml" \
 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
-  python3 click_grasp_e2e.py
+  python3 cobot2_hmi.py
 ```
 
-1. 대시보드에서 **`관찰자세 (LOOKOUT)`**를 눌러 가상 D435i가 작업대를 내려다보게 합니다.
-2. 영상에서 목표 물체(또는 스위치 버튼)를 **좌클릭**하면 GT 없이 깊이 역투영 + 8-연결 컴포넌트 분리 + `pca_2d`로 3D 파지점을 계산합니다(`PLACE_ON_OBJECT` 받침대는 **우클릭**).
-3. `HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `PRESS`, `PUSH_SLIDE` 버튼으로 실행하고, 필요 시 `Confirm` / `STOP (Fail-Hold)` / `recover_*`로 제어합니다.
-4. GUI 없이 자동 E2E 검증만 돌릴 때:
+1. **`관찰자세 (LOOKOUT)`**를 눌러 가상 D435i가 작업대를 내려다보게 합니다.
+2. **파지점·축 지정**: 영상에서 **좌클릭**(RGB-D PCA 자동 추정), **좌클릭 드래그**(파지 닫힘축 `Yaw` 직접 지정 + 중심 고정), 또는 하단 **수동 직접 지정 바**(`[X,Y,Z,W,H,Yaw]` 입력) 중 원하는 방식을 선택합니다. 오버레이에 파지 중심·닫힘축·손가락 패드가 실시간 표시됩니다.
+3. **목적지·태스크 실행**: 등록 구역 / **우클릭 3D 지점** / **직접 XYZ 입력** 중 목적지를 고른 뒤 `HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `PRESS`, `PUSH_SLIDE`를 실행합니다.
+4. **런타임 외력 상한 & 수동 제어**: 브링업 재기동 없이 `외력 상한(5~60 N)`·속도를 슬라이더로 즉시 바꿀 수 있으며, 우측 **`수동 조그 · 임의 좌표 · RG2`** 탭과 좌측 **실시간 외력 그래프 + 색상 로그 콘솔**로 문제 원인을 바로 확인할 수 있습니다.
+5. GUI 없이 자동 E2E 검증만 돌릴 때:
    ```bash
    # 터미널 1에서 headless:=true 로 기동 후
    ros2 launch sim/gazebo/launch_cobot2_gazebo.py headless:=true rviz:=false
@@ -86,26 +89,23 @@ ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
    python3 sim/gazebo/verify_gazebo_e2e.py --run-pick
    ```
 
-### 3.3 실행 방법 B — 분산 실행 (`다른 노트북` Gazebo ↔ `4060 컴퓨터` 인식 모델)
+### 3.3 실행 방법 B — 분산 실행 (`다른 노트북` Gazebo ↔ `4060 컴퓨터` 인식/HMI)
 
-시뮬레이션/로봇 실행은 `다른 노트북`에서 돌리고, 무거운 딥러닝 세그멘테이션·파지 모델만 `4060 컴퓨터`에 띄워 ROS 2 네트워크로 결과를 받아 실행할 수 있습니다. (양쪽 PC의 `ROS_DOMAIN_ID`를 동일하게 맞추고, 유선/동일 서브넷용 CycloneDDS 설정을 사용하며 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`는 해제합니다.)
+3-계층 노드(`grasp_estimator_node`, `task_executor_node`, `cobot2_hmi`)가 모두 표준 ROS 2 토픽·서비스로만 통신하므로 원하는 노드를 `4060 컴퓨터`와 `다른 노트북`에 자유롭게 나눠 배치할 수 있습니다. (양쪽 PC의 `ROS_DOMAIN_ID`를 맞추고 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`는 해제합니다.)
 
 ```bash
-# [다른 노트북 - 터미널 1] Gazebo + 가상 D435i + task_executor_node 기동
-ros2 launch sim/gazebo/launch_cobot2_gazebo.py
+# [다른 노트북] Gazebo + task_executor_node 기동 (인식 노드는 4060 컴퓨터로 분리)
+ros2 launch sim/gazebo/launch_cobot2_gazebo.py start_estimator:=false
 
-# [4060 컴퓨터] 가상 D435i 토픽을 구독해 세그멘테이션 모델 실행 (택 1)
-#   옵션 1) universal_seg_tools (클릭 픽셀 /seg/target_uv 수신 -> /seg/target_cloud, /seg/detections_3d 발행)
+# [4060 컴퓨터 - 터미널 1] 세그멘테이션 모델 실행 (택 1)
 ros2 launch universal_seg_tools seg_rgbd.launch.py target_select_mode:=point_uv
-#   옵션 2) live_object.py (클릭 후 /selected_object 직접 발행)
-python3 live_object.py
+# 또는: python3 live_object.py
 
-# [다른 노트북 - 터미널 2] 대시보드 실행
-#   --perception auto (기본): 원격 /seg/target_cloud 또는 /selected_object가 활성이면 자동 사용,
-#                             모델 서버 미기동 시 로컬 RGB-D PCA로 자동 폴백
-#   --perception remote_seg : 4060 컴퓨터 universal_seg_tools 응답 전용
-#   --perception external_selected : 4060 컴퓨터 /selected_object 수신 전용
-python3 click_grasp_e2e.py --perception auto
+# [4060 컴퓨터 - 터미널 2] 파지 추정 + 오버레이 노드 실행
+python3 grasp_estimator_node.py --ros-args -p perception_mode:=auto
+
+# [다른 노트북 또는 4060 컴퓨터] 모듈형 HMI 콘솔 실행 (어느 PC에서나 동일)
+python3 cobot2_hmi.py
 ```
 
 > **참고**: 헤드리스 검증에서 `PLACE_AT` (머그컵 GT-free 클릭 → 물리 스톨 파지 `GRIP=1` → 15.7 cm 인양 → `place_default` 배치)와 `PRESS` (스프링 `call_button` 4.02 mm 물리 눌림 + `ForceExceed(z=6.33N>=6.00N)` 종료 후 원복)까지 실제 물리 왕복을 확인했습니다. (참고용 경량 초기 월드 [`sim/gazebo/cobot2_tabletop.sdf`](../sim/gazebo/cobot2_tabletop.sdf)도 유지되어 있습니다.)
