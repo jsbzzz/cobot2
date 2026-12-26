@@ -1011,17 +1011,29 @@ def test_wave2_press_push_slide_and_gazebo_perception_units():
     )
     assert gt.grasp_ok and abs(gt.base_mm[0] - 400.0) < 4.0 and abs(gt.height_mm - 90.0) < 4.0
 
-    # 5) 드래그 기반 수동 파지축 + 중심 고정 + 오버레이 렌더링 단위 검증
-    from grasp_estimator_node import compute_drag_yaw_base_deg, render_grasp_overlay
+    # 5) 드래그 기반 수동 파지(중심+축+폭) + 직접 집기 높이(grasp_z_mm) + 오버레이 검증
+    from grasp_estimator_node import compute_drag_grasp_base, compute_drag_yaw_base_deg, render_grasp_overlay
+    from robot_tasks import compute_pick_plan
 
     dm = depth_image_to_meters(depth_mm)
+    drag_out = compute_drag_grasp_base(dm, 290, 240, 350, 240, (600.0, 600.0, 320.0, 240.0), T_base_cam)
+    assert drag_out is not None
+    mid_xy, yaw_drag_h, span_mm = drag_out
+    assert abs(mid_xy[0] - 0.40) < 0.005 and abs(yaw_drag_h) < 1.0 and 30.0 <= span_mm <= 42.0, drag_out
+
     yaw_drag = compute_drag_yaw_base_deg(dm, 320, 240, 360, 200, (600.0, 600.0, 320.0, 240.0), T_base_cam)
     assert yaw_drag is not None and abs(yaw_drag - 45.0) < 2.0, yaw_drag
     gt_man = estimate_grasp_from_rgbd_click(
         dm, 320, 240, (600.0, 600.0, 320.0, 240.0), T_base_cam,
-        floor_z_m=0.099, label="cup", override_yaw_deg=yaw_drag, pin_click_center=True,
+        floor_z_m=0.099, label="object", override_yaw_deg=yaw_drag, override_width_mm=28.0,
+        override_grasp_z_mm=165.0, pin_click_center=True,
     )
-    assert gt_man.grasp_ok and abs(gt_man.angle_deg - 45.0) < 1.0 and "manual_axis" in gt_man.source
+    assert gt_man.grasp_ok and abs(gt_man.angle_deg - 45.0) < 1.0 and abs(gt_man.width_mm - 28.0) < 0.1
+    assert gt_man.grasp_z_mm == 165.0 and gt_man.source.startswith("manual_drag")
+    plan_man = compute_pick_plan(gt_man, [400.0, 0.0, 300.0, 45.0, 180.0, 45.0], cfg, Constraints())
+    assert abs(plan_man["grip"][2] - 165.0) < 0.5, plan_man["grip"]
+    assert abs(plan_man["open_width_mm"] - 53.0) < 0.5, plan_man["open_width_mm"]
+
     rgb = np.zeros((480, 640, 3), dtype=np.uint8)
     vis = render_grasp_overlay(rgb, gt_man, intrinsics=(600.0, 600.0, 320.0, 240.0), T_base_cam=T_base_cam)
     assert vis.shape == rgb.shape and int(vis.sum()) > 0

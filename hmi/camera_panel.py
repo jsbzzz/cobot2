@@ -47,9 +47,11 @@ class CameraGraspPanel(ttk.LabelFrame):
         ttk.Radiobutton(bar2, text="클릭 상공 이동", value="move_above", variable=self.click_mode).pack(side="left", padx=3)
 
         self.pin_center_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar2, text="클릭점=중심고정", variable=self.pin_center_var).pack(side="left", padx=4)
+        ttk.Checkbutton(bar2, text="클릭=중심", variable=self.pin_center_var).pack(side="left", padx=2)
+        self.drag_span_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar2, text="드래그=양쪽손가락(폭+축)", variable=self.drag_span_var).pack(side="left", padx=2)
 
-        ttk.Label(bar2, text="상공여유(mm):").pack(side="right")
+        ttk.Label(bar2, text="상공(mm):").pack(side="right")
         self.clearance_var = tk.DoubleVar(value=90.0)
         ttk.Spinbox(bar2, from_=30, to=250, increment=10, width=5, textvariable=self.clearance_var).pack(side="right", padx=2)
 
@@ -71,38 +73,42 @@ class CameraGraspPanel(ttk.LabelFrame):
         self.lbl_secondary = ttk.Label(self, text="2차/목표 지점: 없음 (우클릭으로 임의 배치/받침대 3D 지점 지정)", foreground="#5c7cfa")
         self.lbl_secondary.pack(fill="x", pady=(0, 4))
 
-        # 수동 타깃(중심·축·폭·높이) 직접 편집 바 — 파지 알고리즘 없이 태스크 자체 검증용
-        man = ttk.LabelFrame(self, text="파지점 · 축 · 폭 수동 직접 지정 / 수정 (태스크 단독 검증용)", padding=4)
+        # 수동 타깃(중심·축·폭·높이·집기 Z) 직접 편집 바 — 라벨 비워두면 기본 'object'(라벨 룰 미강제)
+        man = ttk.LabelFrame(self, text="파지점 · 축 · 폭 · 집기높이(Zg) 수동 직접 지정 / 수정", padding=4)
         man.pack(fill="x")
 
         row_a = ttk.Frame(man)
         row_a.pack(fill="x", pady=1)
-        self.ent_label = tk.StringVar(value="mug")
+        self.ent_label = tk.StringVar(value="")
         self.ent_x = tk.DoubleVar(value=370.0)
         self.ent_y = tk.DoubleVar(value=85.0)
         self.ent_z = tk.DoubleVar(value=190.0)
-        self.ent_w = tk.DoubleVar(value=62.0)
+        self.ent_w = tk.DoubleVar(value=55.0)
         self.ent_h = tk.DoubleVar(value=90.0)
         self.ent_yaw = tk.DoubleVar(value=0.0)
+        self.ent_zg = tk.StringVar(value="")  # 비워두면 자동(top - grip_depth), 숫자 입력 시 해당 Z(mm) 직접 파지
 
         for lbl, var, w in (
-            ("라벨", self.ent_label, 9),
-            ("X", self.ent_x, 6),
-            ("Y", self.ent_y, 6),
-            ("Z", self.ent_z, 6),
+            ("라벨(선택)", self.ent_label, 8),
+            ("X", self.ent_x, 5),
+            ("Y", self.ent_y, 5),
+            ("Z윗면", self.ent_z, 5),
             ("폭W", self.ent_w, 5),
             ("높이H", self.ent_h, 5),
             ("축Yaw°", self.ent_yaw, 5),
+            ("집기Zg", self.ent_zg, 5),
         ):
-            ttk.Label(row_a, text=lbl).pack(side="left", padx=(3, 1))
+            ttk.Label(row_a, text=lbl).pack(side="left", padx=(2, 1))
             ttk.Entry(row_a, textvariable=var, width=w).pack(side="left", padx=(0, 2))
 
         row_b = ttk.Frame(man)
         row_b.pack(fill="x", pady=(3, 0))
-        ttk.Button(row_b, text="현재 추정값 불러오기", command=self._load_current_target).pack(side="left", padx=2)
-        ttk.Button(row_b, text="수동 주 타깃 적용 (/selected_object)", command=self._apply_manual_primary).pack(side="left", padx=2)
-        ttk.Button(row_b, text="수동 2차 목표 적용", command=self._apply_manual_secondary).pack(side="left", padx=2)
-        ttk.Button(row_b, text="선택 초기화", command=self._clear_targets).pack(side="right", padx=2)
+        self.lock_manual_w_z = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row_b, text="클릭/드래그 시 수동 폭W·집기Zg 우선", variable=self.lock_manual_w_z).pack(side="left", padx=2)
+        ttk.Button(row_b, text="추정값 불러오기", command=self._load_current_target).pack(side="left", padx=2)
+        ttk.Button(row_b, text="수동 주 타깃 적용", command=self._apply_manual_primary).pack(side="left", padx=2)
+        ttk.Button(row_b, text="2차 적용", command=self._apply_manual_secondary).pack(side="left", padx=2)
+        ttk.Button(row_b, text="초기화", command=self._clear_targets).pack(side="right", padx=2)
 
     def _clamp_uv(self, x: int, y: int) -> Tuple[int, int]:
         return max(0, min(self._img_w - 1, int(x))), max(0, min(self._img_h - 1, int(y)))
@@ -165,14 +171,37 @@ class CameraGraspPanel(ttk.LabelFrame):
             self.bridge.query_pixel_3d(u1, v1, _on_pt)
             return
 
-        # 기본 mode == "pick" (12 px 이상 드래그 시 파지 닫힘축 직접 지정!)
+        # 기본 mode == "pick" (12 px 이상 드래그 시 중심+축+폭 직접 지정, 수동 고정 체크 시 입력 W·Zg 우선!)
         drag_uv = (u2, v2) if math.hypot(u2 - u1, v2 - v1) >= 12.0 else None
-        pin = bool(self.pin_center_var.get()) or (drag_uv is not None)
+        drag_span = bool(self.drag_span_var.get())
+        pin = bool(self.pin_center_var.get()) or (drag_uv is not None and not drag_span)
+        ov_w = None
+        ov_zg = None
+        zg_raw = self.ent_zg.get().strip()
+        if zg_raw:
+            try:
+                ov_zg = float(zg_raw)
+            except ValueError:
+                self.bridge.log("WARN", f"집기Zg 값이 숫자가 아닙니다: {zg_raw!r}")
+        if self.lock_manual_w_z.get():
+            try:
+                ov_w = float(self.ent_w.get())
+            except Exception:
+                pass
         self.bridge.send_grasp_click(
-            u1, v1, slot="primary", label=label, drag_uv=drag_uv, pin_click_center=pin
+            u1,
+            v1,
+            slot="primary",
+            label=label,
+            drag_uv=drag_uv,
+            drag_defines_span=drag_span,
+            override_width_mm=ov_w,
+            override_grasp_z_mm=ov_zg,
+            pin_click_center=pin,
         )
         if drag_uv is not None:
-            self.bridge.log("PERCEPT", f"파지점+드래그 축 요청: ({u1},{v1}) -> ({u2},{v2}) [중심고정]")
+            mode_txt = "양쪽손가락(중심+축+폭)" if (drag_span and ov_w is None) else "수동 축+폭"
+            self.bridge.log("PERCEPT", f"수동 드래그 요청[{mode_txt}]: ({u1},{v1}) -> ({u2},{v2})")
         else:
             self.bridge.log("PERCEPT", f"파지점 클릭 요청: ({u1},{v1}) label='{label}'")
 
@@ -187,24 +216,27 @@ class CameraGraspPanel(ttk.LabelFrame):
         if t is None or not t.base_mm:
             self.bridge.log("WARN", "불러올 주 타깃 추정값이 없습니다.")
             return
-        self.ent_label.set(t.name)
+        self.ent_label.set("" if t.name in ("object", "unknown") else t.name)
         self.ent_x.set(round(t.base_mm[0], 1))
         self.ent_y.set(round(t.base_mm[1], 1))
         self.ent_z.set(round(t.base_mm[2], 1))
         self.ent_w.set(round(t.width_mm, 1))
         self.ent_h.set(round(t.height_mm, 1))
         self.ent_yaw.set(round(t.angle_deg, 1))
+        self.ent_zg.set("" if t.grasp_z_mm is None else f"{t.grasp_z_mm:.1f}")
 
     def _build_manual_target(self) -> Optional[GraspTarget]:
         try:
             x, y, z = float(self.ent_x.get()), float(self.ent_y.get()), float(self.ent_z.get())
             w, h, yaw = float(self.ent_w.get()), float(self.ent_h.get()), float(self.ent_yaw.get())
+            zg_s = self.ent_zg.get().strip()
+            zg = float(zg_s) if zg_s else None
         except Exception as exc:
             self.bridge.log("ERROR", f"수동 타깃 숫자 입력 오류: {exc}")
             return None
         return GraspTarget(
             grasp_ok=True,
-            name=self.ent_label.get().strip() or "manual_obj",
+            name=self.ent_label.get().strip() or "object",
             stamp=time.time(),
             base_mm=[x, y, z],
             width_mm=w,
@@ -213,6 +245,7 @@ class CameraGraspPanel(ttk.LabelFrame):
             side_mm=0.0,
             score=100.0,
             source="manual_hmi",
+            grasp_z_mm=zg,
         )
 
     def _apply_manual_primary(self) -> None:
@@ -260,9 +293,10 @@ class CameraGraspPanel(ttk.LabelFrame):
             self.canvas.itemconfigure(self._img_item, image=self._photo)
 
         if t1 is not None:
+            zg_txt = f" Zg={t1.grasp_z_mm:.0f}" if t1.grasp_z_mm is not None else ""
             self.lbl_primary.configure(
                 text=f"주 타깃 [{t1.source}] {t1.name} | ok={t1.grasp_ok} | "
-                f"base={t1.base_mm} | W={t1.width_mm} H={t1.height_mm} yaw={t1.angle_deg:+.1f}° side={t1.side_mm}mm"
+                f"base={t1.base_mm}{zg_txt} | W={t1.width_mm} H={t1.height_mm} yaw={t1.angle_deg:+.1f}° side={t1.side_mm}mm"
             )
         else:
             self.lbl_primary.configure(text="주 타깃: 없음 (관찰자세 이동 후 물체 클릭/드래그 또는 수동 입력)")

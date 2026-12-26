@@ -114,6 +114,50 @@ def backproject_pixel_to_base(
     return p_cam, p_base
 
 
+def compute_drag_grasp_base(
+    depth_m: np.ndarray,
+    u1: int,
+    v1: int,
+    u2: int,
+    v2: int,
+    intrinsics: Tuple[float, float, float, float],
+    T_base_cam: np.ndarray,
+) -> Optional[Tuple[Tuple[float, float], float, float]]:
+    """영상 드래그 `(u1,v1)->(u2,v2)`에서 `base_link` XY `(중점_m, 닫힘축_deg, 드래그길이_mm)`를 계산."""
+    if math.hypot(u2 - u1, v2 - v1) < 6.0:
+        return None
+    p1 = backproject_pixel_to_base(depth_m, u1, v1, intrinsics, T_base_cam)
+    p2 = backproject_pixel_to_base(depth_m, u2, v2, intrinsics, T_base_cam)
+    if p1 is None and p2 is None:
+        return None
+    fx, fy, cx, cy = intrinsics
+    T = np.asarray(T_base_cam, dtype=np.float64)
+    if p1 is not None:
+        p1_cam, p1_base = p1
+        z_ref = float(p1_cam[2])
+    else:
+        assert p2 is not None
+        z_ref = float(p2[0][2])
+        p1_cam = np.array([(u1 - cx) * z_ref / fx, (v1 - cy) * z_ref / fy, z_ref], dtype=np.float64)
+        p1_base = (T @ np.append(p1_cam, 1.0))[:3]
+
+    # 끝점에 직접 깊이가 있으면 사용하되, 배경(바닥)으로 튀면 시작점 깊이 평면으로 투영
+    if p2 is not None and abs(float(p2[0][2]) - z_ref) <= 0.12:
+        p2_base = p2[1]
+    else:
+        p2_cam = np.array([(u2 - cx) * z_ref / fx, (v2 - cy) * z_ref / fy, z_ref], dtype=np.float64)
+        p2_base = (T @ np.append(p2_cam, 1.0))[:3]
+
+    dxy = p2_base[:2] - p1_base[:2]
+    dist_m = float(np.linalg.norm(dxy))
+    if dist_m < 1e-4:
+        return None
+    mid_xy = (0.5 * float(p1_base[0] + p2_base[0]), 0.5 * float(p1_base[1] + p2_base[1]))
+    yaw_deg = round(math.degrees(normalize_pi_yaw(math.atan2(float(dxy[1]), float(dxy[0])))), 1)
+    span_mm = round(max(8.0, min(94.0, dist_m * 1000.0)), 1)
+    return mid_xy, yaw_deg, span_mm
+
+
 def compute_drag_yaw_base_deg(
     depth_m: np.ndarray,
     u1: int,
@@ -124,22 +168,8 @@ def compute_drag_yaw_base_deg(
     T_base_cam: np.ndarray,
 ) -> Optional[float]:
     """영상 드래그 벡터 `(u1,v1)->(u2,v2)`를 `base_link` XY 평면의 닫힘축 각도(deg, [-90, 90])로 변환."""
-    if math.hypot(u2 - u1, v2 - v1) < 6.0:
-        return None
-    p1 = backproject_pixel_to_base(depth_m, u1, v1, intrinsics, T_base_cam)
-    if p1 is None:
-        return None
-    p1_cam, p1_base = p1
-    # 끝점에 유효 깊이가 없어도 시작점과 동일 깊이 평면으로 투영해 방향 계산
-    fx, fy, cx, cy = intrinsics
-    z_ref = float(p1_cam[2])
-    p2_cam = np.array([(u2 - cx) * z_ref / fx, (v2 - cy) * z_ref / fy, z_ref], dtype=np.float64)
-    p2_base = (np.asarray(T_base_cam, dtype=np.float64) @ np.append(p2_cam, 1.0))[:3]
-    dxy = p2_base[:2] - p1_base[:2]
-    if float(np.linalg.norm(dxy)) < 1e-4:
-        return None
-    yaw_rad = normalize_pi_yaw(math.atan2(float(dxy[1]), float(dxy[0])))
-    return round(math.degrees(yaw_rad), 1)
+    out = compute_drag_grasp_base(depth_m, u1, v1, u2, v2, intrinsics, T_base_cam)
+    return None if out is None else out[1]
 
 
 def _compute_side_obstacle_mm(
@@ -193,6 +223,7 @@ def estimate_grasp_from_cloud_base(
     override_yaw_deg: Optional[float] = None,
     override_width_mm: Optional[float] = None,
     override_center_xy_m: Optional[Tuple[float, float]] = None,
+    override_grasp_z_mm: Optional[float] = None,
 ) -> GraspTarget:
     """`base_link` 기준 3D 물체 점군 `(N, 3)` [m]로부터 `GraspTarget`을 산출합니다."""
     pts = np.asarray(pts_base, dtype=np.float64).reshape(-1, 3)
@@ -241,9 +272,11 @@ def estimate_grasp_from_cloud_base(
         dy = float(np.ptp(pts[:, 1]))
         width_mm = max(6.0, min(dx, dy) * 1000.0)
 
-    # 사용자가 드래그·수동 입력으로 중심/축/폭을 지정한 경우 해당 축 기준 폭 재계산 또는 오버라이드
+    # 사용자가 드래그·수동 입력으로 중심/축/폭/높이를 지정한 경우 해당 수동 값을 최우선 유지
+    manual_used = False
     if override_center_xy_m is not None:
         center_xy_m = np.array([float(override_center_xy_m[0]), float(override_center_xy_m[1])], dtype=np.float64)
+        manual_used = True
     if override_yaw_deg is not None:
         angle_deg = float(math.degrees(normalize_pi_yaw(math.radians(float(override_yaw_deg)))))
         yaw_r = math.radians(angle_deg)
@@ -251,10 +284,13 @@ def estimate_grasp_from_cloud_base(
         proj_c = (pts[:, :2] - center_xy_m[None, :]) @ u_close
         if proj_c.size >= 8 and override_width_mm is None:
             span_manual = float(np.percentile(proj_c, 98.0) - np.percentile(proj_c, 2.0)) * 1000.0
-            width_mm = max(6.0, min(95.0, span_manual))
-        source = f"{source}+manual_axis"
+            width_mm = max(6.0, min(94.0, span_manual))
+        manual_used = True
     if override_width_mm is not None:
-        width_mm = max(6.0, min(110.0, float(override_width_mm)))
+        width_mm = max(6.0, min(94.0, float(override_width_mm)))
+        manual_used = True
+    if manual_used and not source.startswith("manual"):
+        source = f"manual_drag({source})"
 
     spot_base_m = np.array([float(center_xy_m[0]), float(center_xy_m[1]), z_top_m], dtype=np.float64)
     T_cam_base = np.linalg.inv(np.asarray(T_base_cam, dtype=np.float64))
@@ -277,6 +313,7 @@ def estimate_grasp_from_cloud_base(
         side_mm=side_mm,
         score=round(float(score), 1),
         source=source,
+        grasp_z_mm=None if override_grasp_z_mm is None else round(float(override_grasp_z_mm), 1),
     )
 
 
@@ -295,6 +332,8 @@ def estimate_grasp_from_rgbd_click(
     max_depth_m: float = 2.5,
     override_yaw_deg: Optional[float] = None,
     override_width_mm: Optional[float] = None,
+    override_center_xy_m: Optional[Tuple[float, float]] = None,
+    override_grasp_z_mm: Optional[float] = None,
     pin_click_center: bool = False,
 ) -> GraspTarget:
     """클릭 픽셀 `(u, v)` + 실제 깊이 영상 + `CameraInfo` + `tf2`만으로 파지점을 계산합니다 (GT 0%).
@@ -395,6 +434,10 @@ def estimate_grasp_from_rgbd_click(
         if cluster.shape[0] < 8:
             cluster = pool[dxy <= cluster_radius_m * 1.35]
 
+    eff_center = override_center_xy_m
+    if eff_center is None and pin_click_center:
+        eff_center = (float(p_seed_base[0]), float(p_seed_base[1]))
+
     return estimate_grasp_from_cloud_base(
         cluster,
         T_base_cam,
@@ -405,7 +448,8 @@ def estimate_grasp_from_rgbd_click(
         all_roi_base=pts_above if pts_above.shape[0] >= 8 else pts_base,
         override_yaw_deg=override_yaw_deg,
         override_width_mm=override_width_mm,
-        override_center_xy_m=(float(p_seed_base[0]), float(p_seed_base[1])) if pin_click_center else None,
+        override_center_xy_m=eff_center,
+        override_grasp_z_mm=override_grasp_z_mm,
     )
 
 
@@ -581,6 +625,10 @@ def _create_estimator_node():
                 10, callback_group=self.cb,
             )
             self.create_subscription(
+                PointStamped, "/clicked_point", self._on_rviz_clicked_point,
+                10, callback_group=self.cb,
+            )
+            self.create_subscription(
                 String, "/cobot2/grasp_request", self._on_grasp_request,
                 10, callback_group=self.cb,
             )
@@ -732,6 +780,39 @@ def _create_estimator_node():
                 forward_uv=False,
             )
 
+        def _on_rviz_clicked_point(self, msg: PointStamped) -> None:
+            """RViz2 'Publish Point'(/clicked_point)로 3D 점군 위의 원하는 높이(X, Y, Z)를 직접 파지점으로 설정."""
+            src_frame = (msg.header.frame_id or "base_link").strip("/")
+            pt = np.array([float(msg.point.x), float(msg.point.y), float(msg.point.z)], dtype=np.float64)
+            if src_frame != "base_link":
+                T_b_s = self._lookup_T_base_cam(src_frame)
+                if T_b_s is None:
+                    self.get_logger().warning(f"RViz /clicked_point TF 변환 실패: base_link <- {src_frame}")
+                    return
+                pt = (T_b_s @ np.append(pt, 1.0))[:3]
+            x_mm, y_mm, z_mm = round(pt[0] * 1000.0, 1), round(pt[1] * 1000.0, 1), round(pt[2] * 1000.0, 1)
+            with self.lock:
+                prev = self.primary_target
+            w_mm = prev.width_mm if (prev is not None and prev.grasp_ok) else 55.0
+            yaw_deg = prev.angle_deg if (prev is not None and prev.grasp_ok) else 0.0
+            h_mm = max(25.0, round(z_mm - self.zone_cfg.floor_z_mm + 20.0, 1))
+            gt = GraspTarget(
+                grasp_ok=True,
+                name="rviz_point",
+                stamp=time.time(),
+                frame_id="base_link",
+                base_mm=[x_mm, y_mm, max(z_mm, self.zone_cfg.floor_z_mm + 20.0)],
+                grasp_z_mm=z_mm,
+                height_mm=h_mm,
+                width_mm=w_mm,
+                angle_deg=yaw_deg,
+                side_mm=0.0,
+                score=100.0,
+                source="manual_rviz_3d",
+            )
+            self._publish_target(gt, slot="primary")
+            self.get_logger().info(f"RViz 3D 점 파지 설정: base=({x_mm}, {y_mm}, Zg={z_mm}) mm W={w_mm} yaw={yaw_deg}°")
+
         def _on_grasp_request(self, msg: String) -> None:
             try:
                 req = json.loads(msg.data)
@@ -798,8 +879,10 @@ def _create_estimator_node():
                 slot=str(req.get("slot", "primary")),
                 label=str(req.get("label", "object") or "object"),
                 drag_uv=(int(drag_u), int(drag_v)) if drag_u is not None and drag_v is not None else None,
+                drag_defines_span=bool(req.get("drag_defines_span", True)),
                 override_yaw_deg=req.get("override_yaw_deg"),
                 override_width_mm=req.get("override_width_mm"),
+                override_grasp_z_mm=req.get("override_grasp_z_mm"),
                 pin_click_center=bool(req.get("pin_click_center", False)),
                 forward_uv=True,
             )
@@ -812,8 +895,10 @@ def _create_estimator_node():
             slot: str,
             label: str,
             drag_uv: Optional[Tuple[int, int]] = None,
+            drag_defines_span: bool = True,
             override_yaw_deg: Optional[float] = None,
             override_width_mm: Optional[float] = None,
+            override_grasp_z_mm: Optional[float] = None,
             pin_click_center: bool = False,
             forward_uv: bool = True,
         ) -> None:
@@ -826,18 +911,29 @@ def _create_estimator_node():
 
             T_base_cam = self._lookup_T_base_cam(cam_frame)
             eff_yaw = override_yaw_deg
-            if eff_yaw is None and drag_uv is not None and dm is not None and intr is not None and T_base_cam is not None:
-                eff_yaw = compute_drag_yaw_base_deg(dm, u, v, drag_uv[0], drag_uv[1], intr, T_base_cam)
+            eff_width = override_width_mm
+            eff_center_xy: Optional[Tuple[float, float]] = None
+            if drag_uv is not None and dm is not None and intr is not None and T_base_cam is not None:
+                drag_res = compute_drag_grasp_base(dm, u, v, drag_uv[0], drag_uv[1], intr, T_base_cam)
+                if drag_res is not None:
+                    mid_xy, d_yaw, d_span_mm = drag_res
+                    if eff_yaw is None:
+                        eff_yaw = d_yaw
+                    if drag_defines_span:
+                        eff_center_xy = mid_xy
+                        if eff_width is None:
+                            eff_width = d_span_mm
 
-            # 원격 universal_seg_tools에 클릭 UV 전달 (auto / remote_seg)
-            if forward_uv and self.mode in ("auto", "remote_seg"):
+            # 수동 드래그(중심+축+폭 직접 지정)가 아닐 때만 원격 universal_seg_tools에 UV 전달
+            is_manual_drag = (drag_uv is not None) or (override_width_mm is not None) or (override_yaw_deg is not None)
+            if forward_uv and self.mode in ("auto", "remote_seg") and not is_manual_drag:
                 with self.lock:
                     self._pending_remote_meta = {
                         "t": time.monotonic(),
                         "slot": slot,
                         "label": label,
                         "override_yaw_deg": eff_yaw,
-                        "override_width_mm": override_width_mm,
+                        "override_width_mm": eff_width,
                     }
                 pt = PointStamped()
                 pt.header.stamp = self.get_clock().now().to_msg()
@@ -846,7 +942,7 @@ def _create_estimator_node():
                 pt.point.y = float(v)
                 self.uv_fwd_pub.publish(pt)
 
-            if self.mode == "remote_seg":
+            if self.mode == "remote_seg" and not is_manual_drag:
                 return
 
             if dm is None or intr is None or T_base_cam is None:
@@ -868,7 +964,9 @@ def _create_estimator_node():
                 floor_z_m=self.floor_z_m,
                 label=label,
                 override_yaw_deg=eff_yaw,
-                override_width_mm=override_width_mm,
+                override_width_mm=eff_width,
+                override_center_xy_m=eff_center_xy,
+                override_grasp_z_mm=override_grasp_z_mm,
                 pin_click_center=pin_click_center,
             )
             self._publish_target(gt, slot=slot)
@@ -938,7 +1036,7 @@ def _self_test() -> None:
         override_yaw_deg=drag_yaw, pin_click_center=True,
     )
     assert gt_manual.grasp_ok and abs(gt_manual.angle_deg - 45.0) < 1.0
-    assert "manual_axis" in gt_manual.source
+    assert gt_manual.source.startswith("manual_drag")
 
     # 3) 오버레이 렌더링 점검
     rgb = np.zeros((480, 640, 3), dtype=np.uint8)

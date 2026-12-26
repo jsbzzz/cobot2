@@ -261,8 +261,10 @@ class HmiRosBridge:
         slot: str = "primary",
         label: str = "object",
         drag_uv: Optional[Tuple[int, int]] = None,
+        drag_defines_span: bool = True,
         override_yaw_deg: Optional[float] = None,
         override_width_mm: Optional[float] = None,
+        override_grasp_z_mm: Optional[float] = None,
         pin_click_center: bool = False,
     ) -> None:
         payload: Dict[str, Any] = {
@@ -271,6 +273,7 @@ class HmiRosBridge:
             "v": int(v),
             "slot": slot,
             "label": label,
+            "drag_defines_span": bool(drag_defines_span),
             "pin_click_center": bool(pin_click_center),
         }
         if drag_uv is not None:
@@ -280,6 +283,8 @@ class HmiRosBridge:
             payload["override_yaw_deg"] = float(override_yaw_deg)
         if override_width_mm is not None:
             payload["override_width_mm"] = float(override_width_mm)
+        if override_grasp_z_mm is not None:
+            payload["override_grasp_z_mm"] = float(override_grasp_z_mm)
         self._pub_json(self.grasp_req_pub, payload)
 
     def send_manual_target(self, target: GraspTarget, slot: str = "primary") -> None:

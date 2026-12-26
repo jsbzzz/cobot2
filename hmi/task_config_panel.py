@@ -78,6 +78,7 @@ class TaskAndConfigPanel(ttk.Frame):
         self.var_safety_f = tk.DoubleVar(value=20.0)
         self.var_touch_f = tk.DoubleVar(value=8.0)
         self.var_grip_f = tk.DoubleVar(value=15.0)
+        self.var_grip_depth = tk.DoubleVar(value=float(self.zone_cfg.grip_depth_mm))
         self.var_travel_v = tk.DoubleVar(value=40.0)
         self.var_descend_v = tk.DoubleVar(value=15.0)
         self.var_manual_guard = tk.BooleanVar(value=True)
@@ -86,6 +87,7 @@ class TaskAndConfigPanel(ttk.Frame):
             ("비상 외력 상한 (N):", self.var_safety_f, 5.0, 60.0, 2.0),
             ("접촉 감지력 touch (N):", self.var_touch_f, 2.0, 25.0, 1.0),
             ("그리퍼 파지력 grip (N):", self.var_grip_f, 5.0, 40.0, 1.0),
+            ("파지 깊이 grip_depth (mm):", self.var_grip_depth, 10.0, 120.0, 5.0),
             ("이동 속도 (mm/s):", self.var_travel_v, 10.0, 150.0, 5.0),
             ("하강 속도 (mm/s):", self.var_descend_v, 5.0, 60.0, 5.0),
         ]
@@ -125,6 +127,7 @@ class TaskAndConfigPanel(ttk.Frame):
             "safety_max_force_n": round(float(self.var_safety_f.get()), 1),
             "touch_force_n": round(float(self.var_touch_f.get()), 1),
             "grip_force_n": round(float(self.var_grip_f.get()), 1),
+            "grip_depth_mm": round(float(self.var_grip_depth.get()), 1),
             "travel_speed_mm_s": round(float(self.var_travel_v.get()), 1),
             "descend_speed_mm_s": round(float(self.var_descend_v.get()), 1),
         }
@@ -138,6 +141,7 @@ class TaskAndConfigPanel(ttk.Frame):
         self.var_safety_f.set(20.0)
         self.var_touch_f.set(8.0)
         self.var_grip_f.set(15.0)
+        self.var_grip_depth.set(float(self.zone_cfg.grip_depth_mm))
         self.var_travel_v.set(40.0)
         self.var_descend_v.set(15.0)
         self.var_manual_guard.set(True)

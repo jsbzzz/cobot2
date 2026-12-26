@@ -396,6 +396,7 @@ class Constraints:
     pull_threshold_n: float = 4.0
     handover_timeout_s: float = 15.0
     safety_max_force_n: float = 20.0
+    grip_depth_mm: Optional[float] = None
     fail_hold: bool = True
     max_retries: int = 0
     workspace_bounds: Optional[WorkspaceBounds] = None
@@ -414,6 +415,7 @@ class Constraints:
             "pull_threshold_n": self.pull_threshold_n,
             "handover_timeout_s": self.handover_timeout_s,
             "safety_max_force_n": self.safety_max_force_n,
+            "grip_depth_mm": self.grip_depth_mm,
             "fail_hold": self.fail_hold,
             "max_retries": self.max_retries,
             "workspace_bounds": (
@@ -437,6 +439,7 @@ class Constraints:
                 "pull_threshold_n",
                 "handover_timeout_s",
                 "safety_max_force_n",
+                "grip_depth_mm",
                 "fail_hold",
                 "max_retries",
                 "workspace_bounds",
@@ -516,6 +519,7 @@ def resolve_constraints(
         "pull_threshold_n",
         "handover_timeout_s",
         "safety_max_force_n",
+        "grip_depth_mm",
         "fail_hold",
         "max_retries",
     }
@@ -546,12 +550,14 @@ class GraspTarget:
     score: float = 0.0
     source: str = ""
     recommended_force_n: Optional[float] = None
+    grasp_z_mm: Optional[float] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "GraspTarget":
         cam = data.get("camera_mm")
         base = data.get("base_mm")
         rec_f = data.get("recommended_force_n")
+        gz = data.get("grasp_z_mm")
         return cls(
             grasp_ok=bool(data.get("grasp_ok", True)),
             reason=str(data.get("reason", "")),
@@ -567,6 +573,7 @@ class GraspTarget:
             score=float(data.get("score", 0.0)),
             source=str(data.get("from", data.get("source", ""))),
             recommended_force_n=None if rec_f is None else float(rec_f),
+            grasp_z_mm=None if gz is None else float(gz),
         )
 
     def to_dict(self) -> dict:
@@ -585,6 +592,7 @@ class GraspTarget:
             "score": self.score,
             "from": self.source,
             "recommended_force_n": self.recommended_force_n,
+            "grasp_z_mm": self.grasp_z_mm,
         }
 
 
@@ -1643,7 +1651,15 @@ def compute_pick_plan(
             f"파지 가능한 폭 범위를 벗어났습니다 (width={width:.1f} mm, 허용 5~{zone_config.max_grasp_width_mm:.1f} mm).",
         )
 
-    tip_above_table = max(height - zone_config.grip_depth_mm, zone_config.floor_gap_mm)
+    eff_grip_depth = (
+        float(constraints.grip_depth_mm)
+        if constraints.grip_depth_mm is not None
+        else float(zone_config.grip_depth_mm)
+    )
+    if target.grasp_z_mm is not None:
+        tip_above_table = max(float(target.grasp_z_mm) - floor_z, zone_config.floor_gap_mm)
+    else:
+        tip_above_table = max(height - eff_grip_depth, zone_config.floor_gap_mm)
     if side_mm > tip_above_table - 3.0 and side_mm > 5.0:
         raise TaskExecutionError(
             "OBSTACLE_BLOCKED",
@@ -1690,6 +1706,12 @@ def compute_pick_plan(
     if (abs(dart_dx) > 1e-3 or abs(dart_dy) > 1e-3) and bounds.contains_xyz(x + dart_dx, y + dart_dy, above_z):
         dart_pose = [x + dart_dx, y + dart_dy, above_z] + turn
 
+    # 수동 지정(드래그/직접 입력/RViz)일 때는 지정 폭에 맞춰 과도하게 벌어지지 않도록 +25mm만 여유 확보
+    if str(target.source).startswith("manual"):
+        open_width = min(MAX_WIDTH_MM, max(width + 25.0, 40.0))
+    else:
+        open_width = min(MAX_WIDTH_MM, max(width + 30.0, 80.0))
+
     return {
         "spot_mm": [x, y, float(spot[2])],
         "tip_above_table_mm": tip_above_table,
@@ -1699,7 +1721,7 @@ def compute_pick_plan(
         "above": [x, y, above_z] + turn,
         "grip": [x, y, grip_z] + turn,
         "lift": [x, y, lift_z] + turn,
-        "open_width_mm": min(MAX_WIDTH_MM, max(width + 30.0, 80.0)),
+        "open_width_mm": open_width,
     }
 
 

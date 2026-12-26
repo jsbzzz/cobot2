@@ -340,6 +340,7 @@ def _create_executor_node(
                 "safety_max_force_n": (5.0, 80.0),
                 "touch_force_n": (1.0, 30.0),
                 "grip_force_n": (5.0, 40.0),
+                "grip_depth_mm": (5.0, 140.0),
                 "travel_speed_mm_s": (5.0, 200.0),
                 "descend_speed_mm_s": (5.0, 100.0),
                 "pull_threshold_n": (1.0, 20.0),
