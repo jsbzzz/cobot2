@@ -30,6 +30,7 @@ def main(args=None) -> None:
     parser.add_argument("--run-pick", action="store_true", help="Run GT-free 2-step closed-loop mug PLACE_AT")
     parser.add_argument("--run-press", action="store_true", help="Run tactile PRESS on call_button")
     parser.add_argument("--save-snapshot", default="", help="Save live Pre-grasp RGB-D + 7-link RG2 TF snapshot (.npz)")
+    parser.add_argument("--save-lookout-snapshot", default="", help="Save live Lookout RGB-D + camera TF snapshot (.npz)")
     parser.add_argument("--timeout", type=float, default=120.0, help="Task action timeout (s)")
     parsed, ros_args = parser.parse_known_args(args=args)
 
@@ -188,6 +189,47 @@ def main(args=None) -> None:
             print(f"[{'PASS' if ok else 'FAIL'}] {label}")
         if not all(ok for _, ok in checks):
             sys.exit(1)
+
+        # Optional: save live Gazebo lookout RGB-D + T_base_cam snapshot AND verify medicine_bottle vs switch_panel separation
+        if parsed.save_lookout_snapshot:
+            from pathlib import Path
+            from scipy.spatial.transform import Rotation
+
+            tf_bc0 = tf_buffer.lookup_transform("base_link", "camera_color_optical_frame", rclpy.time.Time())
+            tr0 = tf_bc0.transform.translation
+            qr0 = tf_bc0.transform.rotation
+            T_bc0 = np.eye(4, dtype=np.float64)
+            T_bc0[:3, :3] = Rotation.from_quat([qr0.x, qr0.y, qr0.z, qr0.w]).as_matrix()
+            T_bc0[:3, 3] = [tr0.x, tr0.y, tr0.z]
+            with lock:
+                l_rgb = state["rgb"].copy()
+                l_dm = state["depth_m"].copy()
+                l_intr = np.asarray(state["info"], dtype=np.float64)
+            out_lk = Path(parsed.save_lookout_snapshot)
+            out_lk.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(out_lk, rgb=l_rgb, depth_m=l_dm, intrinsics=l_intr, T_base_cam=T_bc0)
+            print(f"[INFO] Saved live Gazebo Lookout snapshot -> {out_lk}")
+
+            # Project medicine_bottle top (0.295, 0.175, 0.173) into live camera pixel and verify 3D depth-edge separation
+            fx0, fy0, cx0, cy0 = state["info"]
+            p_med_c = (np.linalg.inv(T_bc0) @ np.array([0.295, 0.175, 0.173, 1.0], dtype=np.float64))[:3]
+            u_m, v_m = int(round(fx0 * p_med_c[0] / p_med_c[2] + cx0)), int(round(fy0 * p_med_c[1] / p_med_c[2] + cy0))
+            if 0 <= u_m < l_dm.shape[1] and 0 <= v_m < l_dm.shape[0]:
+                m_req = EstimateGrasp.Request(mode="click", role="primary", label="약통", u=u_m, v=v_m)
+                mf = est_cli.call_async(m_req)
+                while not mf.done():
+                    time.sleep(0.03)
+                mr = mf.result()
+                if mr is not None and mr.success:
+                    mp = mr.target.grasp_pose.pose.position
+                    err_med_mm = math.hypot(mp.x - 0.295, mp.y - 0.175) * 1000.0
+                    med_ok = (err_med_mm < 15.0) and (mr.target.width_m < 0.068)
+                    print(
+                        f"[{'PASS' if med_ok else 'FAIL'}] Exp 02 Live Gazebo medicine_bottle isolation: "
+                        f"xy_err={err_med_mm:.1f}mm W={mr.target.width_m*1000:.1f}mm (no switch_panel bleed)"
+                    )
+                    if not med_ok:
+                        sys.exit(1)
 
         # Find a graspable tabletop object pixel directly from live Depth + TF (GT-free & lighting-independent)
         if parsed.run_pick:

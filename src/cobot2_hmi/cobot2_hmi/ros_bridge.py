@@ -90,6 +90,8 @@ class HmiRosBridge:
         self.force_history: Deque[Tuple[float, float, float, float, float]] = deque(maxlen=400)
         self.peak_force_n: float = 0.0
         self.latest_force_n: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._last_rt_force_t: float = 0.0
+        self._manual_in_flight: bool = False
 
         self._active_task_gh = None
         self._active_manual_gh = None
@@ -110,7 +112,7 @@ class HmiRosBridge:
         self.srv_recover_place = self.node.create_client(Trigger, "/cobot2/recover_place_down", callback_group=self.cb)
         self.srv_recover_rel = self.node.create_client(Trigger, "/cobot2/recover_release", callback_group=self.cb)
         self.srv_reset_tidy = self.node.create_client(Trigger, "/cobot2/reset_tidy_slots", callback_group=self.cb)
-        self.srv_tare_ft = self.node.create_client(Trigger, "/sim/tare_ft", callback_group=self.cb)
+        self.srv_tare_ft = self.node.create_client(Trigger, "/cobot2/tare_ft", callback_group=self.cb)
 
         # Typed Subscriptions
         self.node.create_subscription(Image, rgb_topic, self._on_rgb, qos_profile_sensor_data, callback_group=self.cb)
@@ -203,13 +205,18 @@ class HmiRosBridge:
             "gripper_grip_detected": bool(msg.gripper_grip_detected),
             "safety_max_force_n": self.safety_max_force_n,
         }
+        now = time.monotonic()
         with self.lock:
             self.latest_telemetry = d
-            if not self.force_history:
+            # 실기(use_rt_topic_pub=false)에서 /rt_topic/external_tcp_force 미수신 시 텔레메트리 외력으로 차트 지속 갱신
+            if (now - self._last_rt_force_t) > 0.25:
                 fx, fy, fz = d["force_n"]
                 fn = d["force_norm_n"]
                 self.latest_force_n = (fx, fy, fz, fn)
-                self.force_history.append((time.monotonic(), fx, fy, fz, fn))
+                if fn > self.peak_force_n:
+                    self.peak_force_n = fn
+                if not self.force_history or (now - self.force_history[-1][0]) >= 0.05:
+                    self.force_history.append((now, fx, fy, fz, fn))
 
     def _on_rt_force(self, msg) -> None:
         if len(msg.data) < 3:
@@ -218,6 +225,7 @@ class HmiRosBridge:
         fn = math.sqrt(fx * fx + fy * fy + fz * fz)
         now = time.monotonic()
         with self.lock:
+            self._last_rt_force_t = now
             self.latest_force_n = (fx, fy, fz, fn)
             if fn > self.peak_force_n:
                 self.peak_force_n = fn
@@ -238,7 +246,11 @@ class HmiRosBridge:
         slot: str = "primary",
         label: str = "object",
         drag_uv: Optional[Tuple[int, int]] = None,
-        **_kwargs,
+        drag_defines_span: bool = True,
+        pin_click_center: bool = False,
+        override_width_mm: Optional[float] = None,
+        override_grasp_z_mm: Optional[float] = None,
+        override_quat_xyzw: Optional[List[float]] = None,
     ) -> None:
         def _worker():
             if not self.srv_estimate.wait_for_service(timeout_sec=1.5):
@@ -250,9 +262,23 @@ class HmiRosBridge:
             req.label = label or "object"
             req.u = int(u)
             req.v = int(v)
+            req.pin_click_center = bool(pin_click_center)
+            req.drag_defines_span = bool(drag_defines_span)
             if drag_uv is not None:
                 req.u2 = int(drag_uv[0])
                 req.v2 = int(drag_uv[1])
+            if override_width_mm is not None and float(override_width_mm) > 0.0:
+                req.has_override_width = True
+                req.override_width_m = float(override_width_mm) * 0.001
+            if override_grasp_z_mm is not None:
+                req.has_override_grasp_z = True
+                req.override_grasp_z_m = float(override_grasp_z_mm) * 0.001
+            if override_quat_xyzw is not None and len(override_quat_xyzw) == 4:
+                req.has_override_quat = True
+                req.override_quat.x = float(override_quat_xyzw[0])
+                req.override_quat.y = float(override_quat_xyzw[1])
+                req.override_quat.z = float(override_quat_xyzw[2])
+                req.override_quat.w = float(override_quat_xyzw[3])
             fut = self.srv_estimate.call_async(req)
             t0 = time.monotonic()
             while not fut.done() and time.monotonic() - t0 < 5.0:
@@ -261,6 +287,20 @@ class HmiRosBridge:
                 res = fut.result()
                 if not res.success:
                     self.log("WARN", f"EstimateGrasp: {res.message}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def clear_targets(self) -> None:
+        with self.lock:
+            self.primary_target = None
+            self.secondary_target = None
+
+        def _worker():
+            if not self.srv_estimate.wait_for_service(timeout_sec=1.0):
+                return
+            req = self._EstimateGrasp.Request()
+            req.mode = "clear"
+            self.srv_estimate.call_async(req)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -379,69 +419,92 @@ class HmiRosBridge:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def send_manual_command(self, payload: Dict[str, Any]) -> None:
+    def is_robot_busy(self) -> bool:
+        with self.lock:
+            return bool(self._manual_in_flight or self._active_manual_gh is not None or self.latest_telemetry.get("busy"))
+
+    def send_manual_command(self, payload: Dict[str, Any], *, drop_if_busy: bool = False) -> None:
         kind = str(payload.get("kind", "")).lower()
         if kind == "stop":
             self.send_stop()
             return
+        with self.lock:
+            if drop_if_busy and (
+                self._manual_in_flight or self._active_manual_gh is not None or self.latest_telemetry.get("busy")
+            ):
+                return
+            self._manual_in_flight = True
 
         def _worker():
-            if not self.act_manual.wait_for_server(timeout_sec=1.5):
-                self.log("ERROR", "/cobot2/manual_move 액션 서버가 응답하지 않습니다.")
-                return
-            goal = self._ManualMove.Goal()
-            goal.force_guard = bool(payload.get("force_guard", True))
-            if kind == "lookout":
-                goal.command_type = "lookout"
-            elif kind == "jog_pose":
-                goal.command_type = "jog"
-                dxyz = payload.get("delta_mm", [0.0, 0.0, 0.0])
-                goal.delta_xyz_m = [float(dxyz[0]) * 0.001, float(dxyz[1]) * 0.001, float(dxyz[2]) * 0.001]
-                drpy = payload.get("delta_deg", [0.0, 0.0, 0.0])
-                goal.delta_rpy_deg = [float(drpy[0]), float(drpy[1]), float(drpy[2])]
-                goal.speed_m_s = float(payload.get("speed_mm_s", 35.0)) * 0.001
-            elif kind == "jog_joint":
-                goal.command_type = "jog_joint"
-                goal.target_joints_deg = [float(v) for v in payload.get("delta_deg", [0.0] * 6)]
-            elif kind in ("move_pose", "move_above_point"):
-                goal.command_type = kind
-                goal.target_pose.header.frame_id = "base_link"
-                if kind == "move_pose":
-                    p = payload.get("pose_mm", [400.0, 0.0, 300.0, 0.0, 180.0, 0.0])
-                    pos_m, quat = doosan_pose_to_pos_quat(p)
-                    goal.target_pose.pose.position.x, goal.target_pose.pose.position.y, goal.target_pose.pose.position.z = pos_m
-                    goal.target_pose.pose.orientation.x, goal.target_pose.pose.orientation.y, goal.target_pose.pose.orientation.z, goal.target_pose.pose.orientation.w = quat
+            try:
+                if not self.act_manual.wait_for_server(timeout_sec=1.5):
+                    self.log("ERROR", "/cobot2/manual_move 액션 서버가 응답하지 않습니다.")
+                    return
+                goal = self._ManualMove.Goal()
+                goal.force_guard = bool(payload.get("force_guard", True))
+                goal.ignore_bounds = bool(payload.get("ignore_bounds", False))
+                goal.frame_id = str(payload.get("frame_id", "base_link"))
+                if kind == "lookout":
+                    goal.command_type = "lookout"
+                elif kind == "jog_pose":
+                    goal.command_type = "jog"
+                    raw_d = payload.get("delta_mm", [0.0, 0.0, 0.0])
+                    goal.delta_xyz_m = [float(raw_d[0]) * 0.001, float(raw_d[1]) * 0.001, float(raw_d[2]) * 0.001]
+                    if "delta_deg" in payload:
+                        drpy = payload["delta_deg"]
+                    elif len(raw_d) >= 6:
+                        drpy = raw_d[3:6]
+                    else:
+                        drpy = [0.0, 0.0, 0.0]
+                    goal.delta_rpy_deg = [float(drpy[0]), float(drpy[1]), float(drpy[2])]
+                    goal.speed_m_s = float(payload.get("speed_mm_s", 35.0)) * 0.001
+                elif kind == "jog_joint":
+                    goal.command_type = "jog_joint"
+                    goal.target_joints_deg = [float(v) for v in payload.get("delta_deg", [0.0] * 6)]
+                elif kind in ("move_pose", "move_above_point"):
+                    goal.command_type = kind
+                    goal.target_pose.header.frame_id = "base_link"
+                    if kind == "move_pose":
+                        p = payload.get("pose_mm", [400.0, 0.0, 300.0, 0.0, 180.0, 0.0])
+                        pos_m, quat = doosan_pose_to_pos_quat(p)
+                        goal.target_pose.pose.position.x, goal.target_pose.pose.position.y, goal.target_pose.pose.position.z = pos_m
+                        goal.target_pose.pose.orientation.x, goal.target_pose.pose.orientation.y, goal.target_pose.pose.orientation.z, goal.target_pose.pose.orientation.w = quat
+                    else:
+                        pt = payload.get("point_mm") or payload.get("base_mm") or [400.0, 0.0, 150.0]
+                        z_off = payload.get("z_offset_mm", payload.get("clearance_mm", 80.0))
+                        goal.target_pose.pose.position.x = float(pt[0]) * 0.001
+                        goal.target_pose.pose.position.y = float(pt[1]) * 0.001
+                        goal.target_pose.pose.position.z = float(pt[2]) * 0.001
+                        goal.above_offset_m = float(z_off) * 0.001
+                    goal.speed_m_s = float(payload.get("speed_mm_s", 35.0)) * 0.001
+                elif kind == "move_gripper":
+                    goal.command_type = "move_gripper"
+                    goal.gripper_width_m = float(payload.get("width_mm", 80.0)) * 0.001
+                    goal.gripper_force_n = float(payload.get("force_n", 15.0))
                 else:
-                    pt = payload.get("point_mm", [400.0, 0.0, 150.0])
-                    goal.target_pose.pose.position.x = float(pt[0]) * 0.001
-                    goal.target_pose.pose.position.y = float(pt[1]) * 0.001
-                    goal.target_pose.pose.position.z = float(pt[2]) * 0.001
-                    goal.above_offset_m = float(payload.get("z_offset_mm", 80.0)) * 0.001
-                goal.speed_m_s = float(payload.get("speed_mm_s", 35.0)) * 0.001
-            elif kind == "move_gripper":
-                goal.command_type = "move_gripper"
-                goal.gripper_width_m = float(payload.get("width_mm", 80.0)) * 0.001
-                goal.gripper_force_n = float(payload.get("force_n", 15.0))
-            else:
-                self.log("WARN", f"지원하지 않는 수동 명령: {kind}")
-                return
+                    self.log("WARN", f"지원하지 않는 수동 명령: {kind}")
+                    return
 
-            send_fut = self.act_manual.send_goal_async(goal)
-            while not send_fut.done():
-                time.sleep(0.02)
-            gh = send_fut.result()
-            if gh is None or not gh.accepted:
-                self.log("WARN", f"수동 명령({kind}) 거절됨 (동작 중).")
-                return
-            with self.lock:
-                self._active_manual_gh = gh
-            res_fut = gh.get_result_async()
-            while not res_fut.done():
-                time.sleep(0.05)
-            with self.lock:
-                self._active_manual_gh = None
-            res = res_fut.result().result
-            self.log("MANUAL" if res.success else "ERROR", f"[수동:{kind}] {res.message}")
+                send_fut = self.act_manual.send_goal_async(goal)
+                while not send_fut.done():
+                    time.sleep(0.02)
+                gh = send_fut.result()
+                if gh is None or not gh.accepted:
+                    if not drop_if_busy:
+                        self.log("WARN", f"수동 명령({kind}) 거절됨 (동작 중).")
+                    return
+                with self.lock:
+                    self._active_manual_gh = gh
+                res_fut = gh.get_result_async()
+                while not res_fut.done():
+                    time.sleep(0.04)
+                with self.lock:
+                    self._active_manual_gh = None
+                res = res_fut.result().result
+                self.log("MANUAL" if res.success else "ERROR", f"[수동:{kind}] {res.message}")
+            finally:
+                with self.lock:
+                    self._manual_in_flight = False
 
         threading.Thread(target=_worker, daemon=True).start()
 

@@ -21,6 +21,7 @@ setup(
             "grasp_estimator_node = cobot2_perception.grasp_estimator_node:main",
             "legacy_selected_object_bridge = cobot2_perception.legacy_selected_object_bridge:main",
             "run_exp01_self_filter = cobot2_perception.experiment_viz:main_exp01",
+            "run_exp02_depth_edge = cobot2_perception.exp02_depth_edge_viz:main_exp02",
             "plot_mcap_episode = cobot2_perception.experiment_viz:main_plot_mcap",
         ],
     },

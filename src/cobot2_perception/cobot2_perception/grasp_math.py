@@ -101,6 +101,117 @@ def build_topdown_grasp_quat(yaw_deg: float) -> Tuple[float, float, float, float
     return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
 
 
+def build_6dof_grasp_quat(
+    tilt_deg: float,
+    azimuth_deg: float = 0.0,
+    roll_deg: float = 0.0,
+) -> Tuple[float, float, float, float]:
+    """Build 6-DoF grasp quaternion `[qx, qy, qz, qw]` in `base_link` (`+Z` = approach, `+Y` = finger closing).
+
+    - `tilt_deg = 0`   -> pure vertical top-down grasp (`approach = [0, 0, -1]`, `roll_deg` = closing yaw).
+    - `tilt_deg = 90`  -> horizontal side grasp approaching along `[cos(azimuth), sin(azimuth), 0]`,
+                          with `roll_deg = 0` keeping fingers horizontal (parallel to tabletop).
+    """
+    tilt_c = max(0.0, min(90.0, float(tilt_deg)))
+    if tilt_c < 1e-3:
+        return build_topdown_grasp_quat(float(roll_deg))
+    tr = math.radians(tilt_c)
+    ar = math.radians(float(azimuth_deg))
+    z_appr = np.array(
+        [math.sin(tr) * math.cos(ar), math.sin(tr) * math.sin(ar), -math.cos(tr)],
+        dtype=np.float64,
+    )
+    z_appr /= max(1e-9, float(np.linalg.norm(z_appr)))
+    # Base horizontal finger-closing direction perpendicular to approach (keeps jaws level with table at roll=0)
+    y_horiz = np.array([-math.sin(ar), math.cos(ar), 0.0], dtype=np.float64)
+    x_orth = np.cross(y_horiz, z_appr)
+    x_orth /= max(1e-9, float(np.linalg.norm(x_orth)))
+    y_horiz = np.cross(z_appr, x_orth)
+    R0 = np.column_stack([x_orth, y_horiz, z_appr])
+    if abs(float(roll_deg)) > 1e-4:
+        R_spin = Rotation.from_rotvec(math.radians(float(roll_deg)) * z_appr).as_matrix()
+        R0 = R_spin @ R0
+    q = Rotation.from_matrix(R0).as_quat()
+    return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+
+
+def decompose_6dof_grasp_quat(quat_xyzw: Sequence[float]) -> Tuple[float, float, float]:
+    """Inverse of `build_6dof_grasp_quat`: returns `(tilt_deg, azimuth_deg, roll_deg)`."""
+    R = Rotation.from_quat([float(v) for v in quat_xyzw]).as_matrix()
+    z_appr = R[:, 2]
+    cos_t = max(-1.0, min(1.0, -float(z_appr[2])))
+    tilt_deg = math.degrees(math.acos(cos_t))
+    if tilt_deg < 1.0:
+        return 0.0, 0.0, yaw_deg_from_quat(quat_xyzw)
+    azimuth_deg = math.degrees(math.atan2(float(z_appr[1]), float(z_appr[0])))
+    ar = math.radians(azimuth_deg)
+    y_ref = np.array([-math.sin(ar), math.cos(ar), 0.0], dtype=np.float64)
+    x_ref = np.cross(y_ref, z_appr)
+    x_ref /= max(1e-9, float(np.linalg.norm(x_ref)))
+    y_cur = R[:, 1]
+    roll_deg = math.degrees(math.atan2(float(-np.dot(y_cur, x_ref)), float(np.dot(y_cur, y_ref))))
+    roll_deg = ((roll_deg + 90.0) % 180.0) - 90.0
+    return round(tilt_deg, 1), round(azimuth_deg, 1), round(roll_deg, 1)
+
+
+def segment_3d_depth_connected_components(
+    above_2d: np.ndarray,
+    pts_base_grid: np.ndarray,
+    *,
+    edge_jump_m: float = 0.014,
+) -> Tuple[int, np.ndarray]:
+    """3D depth-discontinuity-aware connected components on a 2D foreground mask (`(H, W)`).
+
+    Unlike 2D `cv2.connectedComponents(above_2d)` which merges foreground & background objects whose 2D silhouettes
+    overlap (e.g. a foreground cup partially occluding a taller/wider switch panel behind it), this builds a
+    4-connected pixel graph keeping edges ONLY where adjacent pixels are within `edge_jump_m` (default 14 mm)
+    in 3D Euclidean space (`base_link`), preserving 100% of boundary pixels without occlusion bleed.
+
+    Returns `(num_labels, cc_map)` with `0` = background and `1..num_labels-1` = 3D-continuous components.
+    """
+    mask = np.asarray(above_2d, dtype=bool)
+    h, w = mask.shape[:2]
+    cc_map = np.zeros((h, w), dtype=np.int32)
+    ys, xs = np.nonzero(mask)
+    n_valid = int(ys.size)
+    if n_valid == 0:
+        return 1, cc_map
+
+    if edge_jump_m <= 0.0:
+        import cv2
+
+        return cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
+
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    idx_grid = np.full((h, w), -1, dtype=np.int32)
+    idx_grid[ys, xs] = np.arange(n_valid, dtype=np.int32)
+    jump_sq = float(edge_jump_m) ** 2
+
+    # Horizontal 4-neighbors
+    h_both = mask[:, :-1] & mask[:, 1:]
+    dh = pts_base_grid[:, 1:, :] - pts_base_grid[:, :-1, :]
+    h_ok = h_both & (np.einsum("ijk,ijk->ij", dh, dh) <= jump_sq)
+    uh = idx_grid[:, :-1][h_ok]
+    vh = idx_grid[:, 1:][h_ok]
+
+    # Vertical 4-neighbors
+    v_both = mask[:-1, :] & mask[1:, :]
+    dv = pts_base_grid[1:, :, :] - pts_base_grid[:-1, :, :]
+    v_ok = v_both & (np.einsum("ijk,ijk->ij", dv, dv) <= jump_sq)
+    uv = idx_grid[:-1, :][v_ok]
+    vv = idx_grid[1:, :][v_ok]
+
+    rows = np.concatenate([uh, vh, uv, vv])
+    cols = np.concatenate([vh, uh, vv, uv])
+    data = np.ones(rows.size, dtype=np.uint8)
+    adj = coo_matrix((data, (rows, cols)), shape=(n_valid, n_valid))
+    n_comp, labels_1d = connected_components(adj, directed=False, return_labels=True)
+    cc_map[ys, xs] = labels_1d.astype(np.int32) + 1
+    return int(n_comp) + 1, cc_map
+
+
 def yaw_deg_from_quat(quat_xyzw: Sequence[float]) -> float:
     """Extract normalized parallel-jaw closing-axis yaw in [-90, 90] deg from grasp quaternion."""
     R = Rotation.from_quat([float(x) for x in quat_xyzw]).as_matrix()
@@ -332,6 +443,7 @@ def estimate_grasp_from_cloud_base(
     override_width_m: Optional[float] = None,
     override_center_xy_m: Optional[Tuple[float, float]] = None,
     override_grasp_z_m: Optional[float] = None,
+    override_quat_xyzw: Optional[Sequence[float]] = None,
     approach_distance_m: float = DEFAULT_APPROACH_DIST_M,
 ) -> GraspEstimate:
     """Estimate a canonical 6-DoF `GraspEstimate` from a `base_link` object point cloud `(N, 3)` [m]."""
@@ -394,6 +506,12 @@ def estimate_grasp_from_cloud_base(
     if override_width_m is not None:
         width_m = max(0.006, min(0.094, float(override_width_m)))
         manual_used = True
+    if override_quat_xyzw is not None and len(override_quat_xyzw) == 4:
+        quat = tuple(float(v) for v in override_quat_xyzw)
+        yaw_deg = yaw_deg_from_quat(quat)
+        manual_used = True
+    else:
+        quat = build_topdown_grasp_quat(yaw_deg)
     if manual_used and not source.startswith("manual"):
         source = f"manual_drag({source})"
 
@@ -406,7 +524,6 @@ def estimate_grasp_from_cloud_base(
         floor_z_m,
         z_top_m=z_top_m,
     )
-    quat = build_topdown_grasp_quat(yaw_deg)
     return GraspEstimate(
         grasp_ok=True,
         reason="",
@@ -443,18 +560,40 @@ def estimate_grasp_from_rgbd_click(
     override_width_m: Optional[float] = None,
     override_center_xy_m: Optional[Tuple[float, float]] = None,
     override_grasp_z_m: Optional[float] = None,
+    override_quat_xyzw: Optional[Sequence[float]] = None,
     pin_click_center: bool = False,
-) -> GraspEstimate:
-    """Estimate `GraspEstimate` from a clicked pixel `(u, v)` using 8-connected foreground ROI + 2D PCA."""
+    depth_edge_jump_m: float = 0.014,
+    return_debug: bool = False,
+):
+    """Estimate `GraspEstimate` from a clicked pixel `(u, v)` using 3D depth-edge-aware connected components + PCA."""
+    def _wrap_ret(est_val: GraspEstimate, dbg_override: Optional[Dict[str, Any]] = None):
+        if not return_debug:
+            return est_val
+        base_dbg = {
+            "p_seed_base": np.zeros(3, dtype=np.float64),
+            "pts_obj": np.empty((0, 3), dtype=np.float64),
+            "neighbor_pts": np.empty((0, 3), dtype=np.float64),
+            "roi_bounds_px": (0, 0, 0, 0),
+            "cc_map": np.zeros((1, 1), dtype=np.int32),
+            "seed_lbl": 0,
+            "depth_edge_jump_m": float(depth_edge_jump_m),
+            "cc_ms": 0.0,
+        }
+        if dbg_override:
+            base_dbg.update(dbg_override)
+        return est_val, base_dbg
+
     bp = backproject_pixel_to_base(
         depth_m, u, v, intrinsics, T_base_cam, min_depth_m=min_depth_m, max_depth_m=max_depth_m
     )
     if bp is None:
-        return GraspEstimate(
-            grasp_ok=False,
-            reason=f"클릭 픽셀({u},{v})의 유효 깊이 값이 없습니다.",
-            name=label,
-            source="rgbd_click_pca2d",
+        return _wrap_ret(
+            GraspEstimate(
+                grasp_ok=False,
+                reason=f"클릭 픽셀({u},{v})의 유효 깊이 값이 없습니다.",
+                name=label,
+                source="rgbd_click_pca2d",
+            )
         )
     _, p_seed_base = bp
     h, w = depth_m.shape[:2]
@@ -465,7 +604,10 @@ def estimate_grasp_from_rgbd_click(
     uu, vv = np.meshgrid(np.arange(u0, u1, dtype=np.float64), np.arange(v0, v1, dtype=np.float64))
     valid_2d = np.isfinite(sub_d) & (sub_d >= min_depth_m) & (sub_d <= max_depth_m)
     if not np.any(valid_2d):
-        return GraspEstimate(grasp_ok=False, reason="ROI 내 유효 깊이 점군이 없습니다.", name=label, source="rgbd_click_pca2d")
+        return _wrap_ret(
+            GraspEstimate(grasp_ok=False, reason="ROI 내 유효 깊이 점군이 없습니다.", name=label, source="rgbd_click_pca2d"),
+            {"p_seed_base": p_seed_base, "roi_bounds_px": (u0, v0, u1, v1)},
+        )
 
     z_grid = np.where(valid_2d, sub_d, 0.0)
     x_cam = (uu - cx) * z_grid / fx
@@ -478,26 +620,32 @@ def estimate_grasp_from_rgbd_click(
 
     seed_z = float(p_seed_base[2])
     if seed_z < floor_z_m + 0.008:
-        return GraspEstimate(
-            grasp_ok=True,
-            reason="surface_click",
-            name=label,
-            source="rgbd_click_surface",
-            position_m=(round(float(p_seed_base[0]), 5), round(float(p_seed_base[1]), 5), round(seed_z, 5)),
-            quat_xyzw=build_topdown_grasp_quat(override_yaw_deg or 0.0),
-            width_m=override_width_m or 0.030,
-            height_m=max(0.005, round(seed_z - floor_z_m, 4)),
-            grasp_z_override_m=override_grasp_z_m,
-            score=70.0,
+        return _wrap_ret(
+            GraspEstimate(
+                grasp_ok=True,
+                reason="surface_click",
+                name=label,
+                source="rgbd_click_surface",
+                position_m=(round(float(p_seed_base[0]), 5), round(float(p_seed_base[1]), 5), round(seed_z, 5)),
+                quat_xyzw=build_topdown_grasp_quat(override_yaw_deg or 0.0),
+                width_m=override_width_m or 0.030,
+                height_m=max(0.005, round(seed_z - floor_z_m, 4)),
+                grasp_z_override_m=override_grasp_z_m,
+                score=70.0,
+            ),
+            {"p_seed_base": p_seed_base, "neighbor_pts": pts_base_all, "roi_bounds_px": (u0, v0, u1, v1)},
         )
 
     above_2d = valid_2d & (pts_base_grid[:, :, 2] >= floor_z_m + 0.004)
     pts_obj = np.empty((0, 3), dtype=np.float64)
     neighbor_roi_base = pts_base_all
+    t_cc0 = time.perf_counter()
+    cc_map = np.zeros(above_2d.shape[:2], dtype=np.int32)
+    seed_lbl = 0
     try:
-        import cv2
-
-        num_labels, cc_map = cv2.connectedComponents(above_2d.astype(np.uint8), connectivity=8)
+        num_labels, cc_map = segment_3d_depth_connected_components(
+            above_2d, pts_base_grid, edge_jump_m=float(depth_edge_jump_m)
+        )
         lu, lv = u - u0, v - v0
         seed_lbl = int(cc_map[lv, lu]) if (0 <= lv < cc_map.shape[0] and 0 <= lu < cc_map.shape[1]) else 0
         if seed_lbl == 0:
@@ -509,17 +657,17 @@ def estimate_grasp_from_rgbd_click(
             comp_pts = pts_base_grid[cc_map == seed_lbl]
             dist_xy = np.linalg.norm(comp_pts[:, :2] - p_seed_base[:2], axis=1)
             pts_obj = comp_pts[dist_xy <= max(cluster_radius_m, 0.13)]
-            # Exclude target object's own component so handles/rims are never miscounted as neighbor obstacles
             neighbor_roi_base = pts_base_grid[above_2d & (cc_map != seed_lbl)]
     except Exception:
         pts_obj = np.empty((0, 3), dtype=np.float64)
+    t_cc_ms = (time.perf_counter() - t_cc0) * 1000.0
 
     if pts_obj.shape[0] < 12:
         dist_xy = np.linalg.norm(pts_base_all[:, :2] - p_seed_base[:2], axis=1)
         obj_mask = (
             (pts_base_all[:, 2] >= floor_z_m + 0.004)
             & (dist_xy <= cluster_radius_m)
-            & (np.abs(pts_base_all[:, 2] - seed_z) <= 0.15)
+            & (np.abs(pts_base_all[:, 2] - seed_z) <= 0.05)
         )
         pts_obj = pts_base_all[obj_mask]
         neighbor_roi_base = pts_base_all[~obj_mask]
@@ -529,18 +677,31 @@ def estimate_grasp_from_rgbd_click(
         if override_center_xy_m is not None
         else ((float(p_seed_base[0]), float(p_seed_base[1])) if pin_click_center else None)
     )
-    return estimate_grasp_from_cloud_base(
+    est = estimate_grasp_from_cloud_base(
         pts_obj,
         floor_z_m=floor_z_m,
         label=label,
-        source="rgbd_click_pca2d",
+        source="rgbd_click_3d_cc_pca" if depth_edge_jump_m > 0.0 else "rgbd_click_2d_cc_pca",
         score=82.0,
         all_roi_base=neighbor_roi_base,
         override_yaw_deg=override_yaw_deg,
         override_width_m=override_width_m,
         override_center_xy_m=eff_center_xy,
         override_grasp_z_m=override_grasp_z_m,
+        override_quat_xyzw=override_quat_xyzw,
     )
+    if return_debug:
+        return est, {
+            "p_seed_base": p_seed_base,
+            "pts_obj": pts_obj,
+            "neighbor_pts": neighbor_roi_base,
+            "roi_bounds_px": (u0, v0, u1, v1),
+            "cc_map": cc_map,
+            "seed_lbl": seed_lbl,
+            "depth_edge_jump_m": float(depth_edge_jump_m),
+            "cc_ms": round(t_cc_ms, 3),
+        }
+    return est
 
 
 def refine_grasp_from_close_rgbd(
@@ -629,9 +790,11 @@ def refine_grasp_from_close_rgbd(
     obj_cand_2d = context_mask & (r_grid <= roi_radius_m)
     pts_obj = np.empty((0, 3), dtype=np.float64)
     try:
-        import cv2
-
-        num_labels, cc_map = cv2.connectedComponents(context_mask.astype(np.uint8), connectivity=8)
+        # stride=2 subsampled grid -> scale edge_jump proportionally (max 22 mm)
+        eff_jump_m = min(0.025, 0.014 * max(1, s))
+        num_labels, cc_map = segment_3d_depth_connected_components(
+            context_mask, pts_base_grid, edge_jump_m=eff_jump_m
+        )
         best_lbl = 0
         best_dist = float("inf")
         for lbl in range(1, num_labels):
@@ -900,12 +1063,25 @@ def render_grasp_overlay(
         cv2.arrowedLine(vis, click_uv, drag_uv, (255, 190, 0), 2, tipLength=0.22)
 
     if primary is not None and primary.grasp_ok and intrinsics is not None and T_cam_base is not None:
-        c_m = np.asarray(primary.position_m, dtype=np.float64)
+        c_top_m = np.asarray(primary.position_m, dtype=np.float64)
+        c_m = c_top_m.copy()
+        if primary.grasp_z_override_m is not None:
+            c_m[2] = float(primary.grasp_z_override_m)
         c_px = _project_base_to_px(c_m, intrinsics, T_cam_base)
+        c_top_px = _project_base_to_px(c_top_m, intrinsics, T_cam_base)
         u_close = primary.closing_axis
+        u_appr = primary.approach_axis
         u_orth = primary.rotation_matrix[:, 0]
         half_w = max(0.012, float(primary.width_m) * 0.5)
         pad_half = 0.014
+
+        # 6-DoF approach direction arrow (pre-grasp -> grasp point)
+        p_pre = _project_base_to_px(c_m - u_appr * 0.085, intrinsics, T_cam_base)
+        if p_pre is not None and c_px is not None and math.hypot(p_pre[0] - c_px[0], p_pre[1] - c_px[1]) >= 4.0:
+            cv2.arrowedLine(vis, p_pre, c_px, (255, 140, 240), 2, tipLength=0.25)
+        if c_top_px is not None and c_px is not None and primary.grasp_z_override_m is not None:
+            cv2.line(vis, c_top_px, c_px, (255, 215, 70), 1)
+            cv2.circle(vis, c_top_px, 3, (255, 215, 70), -1)
 
         # Object span (green)
         p_l = _project_base_to_px(c_m - u_close * half_w, intrinsics, T_cam_base)

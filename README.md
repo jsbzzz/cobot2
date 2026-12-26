@@ -6,11 +6,12 @@
 
 | 경로 | 설명 |
 |---|---|
-| [`docs/engineering_casebook.html`](docs/engineering_casebook.html) | 용어·기호 사전 + 프로젝트 사건별 문제 인식·검증 근거·설계 전환 아카이브 (브라우저 열람용) |
+| [`docs/engineering_casebook.html`](docs/engineering_casebook.html) | 용어·기호 사전 + 프로젝트 사건별 문제 인식·검증 근거·설계 전환 아카이브 (브라우저 열람용, 사건 1~10) |
 | [`docs/experiments/exp01_self_filter_zslice_vs_urdf_mesh/report.md`](docs/experiments/exp01_self_filter_zslice_vs_urdf_mesh/report.md) | **Exp 01** Before(`Z-slice`) vs After(`URDF STL Mesh + tf2`) 정량·시각 비교 슬라이드 및 MCAP 에피소드 대시보드 |
+| [`docs/experiments/exp02_rgbd_3d_depth_edge_segmentation/report.md`](docs/experiments/exp02_rgbd_3d_depth_edge_segmentation/report.md) | **Exp 02** Before(`2D 이진 연결 성분`) vs After(`3D 깊이 단차 14mm 그래프 분리`) 케이스별 원본 PNG·비교 슬라이드·JSON 지표 |
 | [`docs/system_architecture.md`](docs/system_architecture.md) | 보조공학 로봇팔 전체 시스템 아키텍처, 모듈 배치, 리스크, 단계별 로드맵 |
 | [`docs/onrobot_fork_plan.md`](docs/onrobot_fork_plan.md) | `onrobot-ros2` 드라이버 fork 설계안, 오프라인 검증 현황, 팀 공유 절차 *(실기 검증 후 GitHub 공유 예정)* |
-| [`docs/real_hw_test_plan.md`](docs/real_hw_test_plan.md) | 실기 통합 테스트 런북 (Pre-flight, RG2 5단계, M0609 4단계, D435i 2단계, 롤백 절차) |
+| [`docs/real_hw_test_plan.md`](docs/real_hw_test_plan.md) | 실기 통합 테스트 런북 (`real_hw_assistant` 대화형 캘리브레이션, RG2 5단계, M0609 4단계, D435i 2단계, Wave 1 5단계) |
 | [`docs/package_structure.md`](docs/package_structure.md) | 팀 4파트 분담, 브랜치·폴더 경계, 고정 데이터 계약 및 패키지화 전략 |
 | [`docs/robot_task_design.md`](docs/robot_task_design.md) | `ArmStep`+`GripStep` 통일 프리미티브, 태스크 카탈로그, Fail-Hold 복구, `rosbag2_py` Raw MCAP 녹화/학습 확장 설계 |
 | [`docs/advanced_manipulation_roadmap.md`](docs/advanced_manipulation_roadmap.md) | Neo4j·온톨로지·3D 씬 그래프, MoveIt 2(통합 URDF/OctoMap), 6DoF 파지, Closed-loop 전환 조사 및 로드맵 |
@@ -43,11 +44,32 @@ ros2 launch cobot2_sim cobot2_gazebo.launch.py \
 source scripts/ros_env.sh local
 ros2 run cobot2_hmi cobot2_hmi
 
-# (선택) 터미널 3: 실행 중 Before(z_slice) ↔ After(urdf_mesh) 실시간 A/B 전환 및 녹화된 MCAP 대시보드 생성
+# (선택) 터미널 3: 실행 중 Before ↔ After 실시간 A/B 전환 및 녹화된 MCAP 대시보드 생성
 source scripts/ros_env.sh local
-ros2 param set /cobot2_grasp_estimator self_filter_mode z_slice    # Before 비교
-ros2 param set /cobot2_grasp_estimator self_filter_mode urdf_mesh  # After 복귀
+ros2 param set /cobot2_grasp_estimator self_filter_mode z_slice      # Exp 01 Before 비교
+ros2 param set /cobot2_grasp_estimator self_filter_mode urdf_mesh    # Exp 01 After 복귀
+ros2 param set /cobot2_grasp_estimator depth_edge_jump_m 0.0         # Exp 02 Before(2D 연결성분) 비교
+ros2 param set /cobot2_grasp_estimator depth_edge_jump_m 0.014       # Exp 02 After(3D 14mm 단차 분리) 복귀
 ros2 run cobot2_perception plot_mcap_episode bag/<episode_dir> docs/experiments/mcap_check.png
+```
+
+### 실기 (Real Hardware: `M0609 + RG2 + D435i`) 기동 및 대화형 캘리브레이션
+
+```bash
+# 1) 터미널 1: 실기 브링업 기동 (cobot2_ws)
+source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
+ros2 launch m0609_rg2_bringup bringup.launch.py mode:=real host:=<로봇_IP> rt_host:=<RT_IP> camera:=true
+
+# 2) 터미널 2: cobot2 실기 앱 노드(인식 + 실행기) 기동
+source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash && source install/setup.bash
+ros2 launch cobot2_control cobot2_real_app.launch.py record_bag:=true
+
+# 3) 터미널 3: 단계별 한글 설명이 나오는 프리플라이트 감사(--check-only) 및 대화형 TCP/floor_z_mm 캘리브레이션
+ros2 run cobot2_control real_hw_assistant --check-only   # 로봇 움직임 0 mm 무동작 감사
+ros2 run cobot2_control real_hw_assistant                # 대화형 TCP(222 mm)·작업대 높이(깊이+종이접촉)·마이크로 조그 보정
+
+# 4) 터미널 4: HMI 콘솔 기동 (1280x720 클릭 자동 스케일링 · TCP 3축 WASD/트랙패드 조그 · 6-DoF 반구 다이얼/Zg 바)
+ros2 run cobot2_hmi cobot2_hmi
 ```
 
 > **하드웨어-소프트웨어 경계 안내**: 로봇·그리퍼 제어와 상태 조회는 기본적으로 브링업 ROS 인터페이스(`/dsr01/dsr_controller2/*`, `/onrobot/*`)를 통해 진행합니다. 만약 이 경계를 넘어 하위 통신(Modbus 등)을 직접 다뤄야 한다면, 충돌이나 시뮬·실기 호환성 영향을 고려해 **왜 필요한지 이유를 정리한 뒤 팀원과 먼저 상의해 주세요.**

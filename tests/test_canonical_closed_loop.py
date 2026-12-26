@@ -13,6 +13,8 @@ from scipy.spatial.transform import Rotation
 
 from cobot2_control.bag_recorder import default_bag_root
 from cobot2_control.m0609_arm import R_LINK6_TO_RG2, grasp_quat_to_doosan_zyz, rotation_matrix_to_doosan_zyz
+from cobot2_control.real_hw_assistant import measure_tabletop_depth_plane_mm
+from cobot2_control.task_executor_node import compute_jog_target_pose
 from cobot2_control.robot_tasks import (
     Constraints,
     DestinationSpec,
@@ -29,13 +31,16 @@ from cobot2_control.robot_tasks import (
 )
 from cobot2_perception.grasp_math import (
     GraspEstimate,
+    build_6dof_grasp_quat,
     build_topdown_grasp_quat,
     compute_corridor_clearance_m,
     compute_minimal_open_width_m,
+    decompose_6dof_grasp_quat,
     depth_image_to_meters,
     estimate_grasp_from_rgbd_click,
     refine_grasp_from_close_rgbd,
 )
+from cobot2_perception.exp02_depth_edge_viz import _build_exp02_scenarios, _evaluate_exp02_case
 from cobot2_perception.urdf_self_filter import (
     RG2_LINK_NAMES,
     UrdfMeshSelfFilter,
@@ -307,6 +312,93 @@ def test_exp01_before_zslice_vs_after_urdf_mesh_scenarios_b_and_c():
     assert m_c_after["center_error_xy_mm"] is not None and m_c_after["center_error_xy_mm"] < 6.0
 
 
+def test_tcp_and_base_3axis_matrix_jog_eliminates_zyz_gimbal_lock():
+    """At vertical ry=180 deg (ZYZ gimbal singularity), TCP-frame matrix jog must produce clean orthogonal
+    rotations around all 3 physical RG2 axes (Rx pitch, Ry tilt, Rz wrist spin) and gripper-aligned translations."""
+    cur = [380.0, 20.0, 280.0, 45.0, 180.0, 45.0]  # Exact DRCF gimbal-split pose at ry=180
+    R_cur = Rotation.from_euler("ZYZ", cur[3:6], degrees=True).as_matrix()
+    R_rg2_cur = R_cur @ R_LINK6_TO_RG2
+
+    # 1) TCP +Z translation (+30 mm) must move straight DOWN (-30 mm in base Z) since gripper points down!
+    p_tz = compute_jog_target_pose(cur, [0.0, 0.0, 30.0], [0.0, 0.0, 0.0], frame_id="tcp")
+    assert np.allclose(p_tz[:3], [380.0, 20.0, 250.0], atol=1e-4)
+
+    # 2) All 3 TCP rotation axes (Rx, Ry, Rz) must produce distinct 20-deg orthogonal rotations (never collapsed!)
+    rot_axes_world = []
+    for axis_i in range(3):
+        d_deg = [0.0, 0.0, 0.0]
+        d_deg[axis_i] = 20.0
+        tgt = compute_jog_target_pose(cur, [0.0, 0.0, 0.0], d_deg, frame_id="tcp")
+        R_new = Rotation.from_euler("ZYZ", tgt[3:6], degrees=True).as_matrix()
+        R_rg2_new = R_new @ R_LINK6_TO_RG2
+        R_rel = R_rg2_cur.T @ R_rg2_new
+        rv = Rotation.from_matrix(R_rel).as_rotvec()
+        assert abs(math.degrees(float(np.linalg.norm(rv))) - 20.0) < 0.05
+        rot_axes_world.append(R_rg2_cur @ (rv / np.linalg.norm(rv)))
+
+    # Pairwise dot products between the 3 world rotation axes must be 0 (mutually orthogonal!)
+    assert abs(float(np.dot(rot_axes_world[0], rot_axes_world[1]))) < 1e-4
+    assert abs(float(np.dot(rot_axes_world[1], rot_axes_world[2]))) < 1e-4
+    assert abs(float(np.dot(rot_axes_world[0], rot_axes_world[2]))) < 1e-4
+
+
+def test_6dof_hemisphere_quat_roundtrip_and_realsense_hd_click_scaling():
+    """Verify 6-DoF tilt/azimuth/roll quaternion roundtrip and 1280x720 -> 640x440 HMI canvas UV unscaling."""
+    for tilt, az, roll in [(0.0, 0.0, 25.0), (35.0, 0.0, 0.0), (35.0, -60.0, 20.0), (85.0, 90.0, -15.0)]:
+        q = build_6dof_grasp_quat(tilt, az, roll)
+        t2, az2, r2 = decompose_6dof_grasp_quat(q)
+        assert abs(t2 - tilt) < 0.5
+        if tilt > 1.0:
+            assert abs(((az2 - az + 180.0) % 360.0) - 180.0) < 0.5
+        assert abs(r2 - roll) < 0.5
+
+    # Verify RealSense 1280x720 click scaling logic (center of 640x440 canvas -> (640, 360) in 1280x720!)
+    from cobot2_hmi.camera_panel import CameraGraspPanel
+
+    dummy = object.__new__(CameraGraspPanel)
+    dummy._raw_w, dummy._raw_h = 1280, 720
+    ru, rv = dummy._canvas_to_raw_uv(320, 220)
+    assert (ru, rv) == (640, 360)
+
+
+def test_exp02_3d_depth_edge_segmentation_separates_overlapping_switch_panel():
+    """Quantitative regression gate for Exp 02:
+    - Scenario A (medicine_bottle vs switch_panel): 2D binary CC bleeds into switch_panel (>40% bleed, >30 mm shift);
+      3D depth-edge CC isolates medicine_bottle (<3% bleed, <8 mm XY error, width ~44 mm).
+    - Scenario B (slanted cup vs snack_box): 2D binary CC bleeds; 3D depth-edge CC isolates cup cleanly.
+    - Scenario C (single slanted remote): 3D depth-edge CC preserves >=98% purity with zero over-fragmentation."""
+    scenarios = {sc["id"]: sc for sc in _build_exp02_scenarios(snapshot_npz=None)}
+
+    _, _, ma_b = _evaluate_exp02_case(scenarios["A"], edge_jump_m=0.0)
+    _, _, ma_a = _evaluate_exp02_case(scenarios["A"], edge_jump_m=0.014)
+    assert ma_b["background_bleed_pct"] > 40.0 and ma_b["center_error_xy_mm"] > 30.0
+    assert ma_a["grasp_ok"] and ma_a["background_bleed_pct"] <= 3.0
+    assert ma_a["target_purity_pct"] >= 97.0 and ma_a["center_error_xy_mm"] < 8.0
+    assert abs(ma_a["est_width_mm"] - 44.0) < 12.0
+
+    _, _, mb_b = _evaluate_exp02_case(scenarios["B"], edge_jump_m=0.0)
+    _, _, mb_a = _evaluate_exp02_case(scenarios["B"], edge_jump_m=0.014)
+    assert mb_b["background_bleed_pct"] > 30.0
+    assert mb_a["grasp_ok"] and mb_a["background_bleed_pct"] <= 3.0 and mb_a["center_error_xy_mm"] < 10.0
+
+    _, _, mc_a = _evaluate_exp02_case(scenarios["C"], edge_jump_m=0.014)
+    assert mc_a["grasp_ok"] and mc_a["target_purity_pct"] >= 98.0 and mc_a["center_error_xy_mm"] < 8.0
+
+
+def test_tabletop_depth_plane_calibration_estimator():
+    """Real-HW calibration helper must accurately recover tabletop floor_z_mm & tilt despite objects on table."""
+    intr = (600.0, 600.0, 320.0, 240.0)
+    T_bc = np.array([[1.0, 0.0, 0.0, 0.42], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.54], [0.0, 0.0, 0.0, 1.0]])
+    true_floor_m = 0.114  # Simulated 114.0 mm real table height (+15 mm higher than Gazebo 99 mm)
+    depth = np.full((480, 640), 0.54 - true_floor_m, dtype=np.float64)
+    # Place a tall object in the middle (must not bias floor_z_depth_mm!)
+    depth[190:290, 270:370] = 0.54 - (true_floor_m + 0.095)
+    info = measure_tabletop_depth_plane_mm(depth, intr, T_bc, expected_floor_m=0.099)
+    assert info is not None
+    assert abs(info["floor_z_depth_mm"] - 114.0) < 1.5
+    assert info["plane_tilt_deg"] < 0.5
+
+
 def test_live_ros2_actions_services_and_dynamic_params(tmp_path):
     """Isolated ROS 2 integration test of canonical ExecuteTask.action, ManualMove.action,
     EstimateGrasp.srv, RefineGrasp.srv, QueryPoint3D.srv, and Dynamic SetParameters."""
@@ -489,6 +581,65 @@ def test_live_ros2_actions_services_and_dynamic_params(tmp_path):
         dash_info = render_mcap_episode_dashboard(Path(res.bag_path), dash_png)
         assert dash_png.is_file() and dash_png.stat().st_size > 10_000
         assert dash_info["total_messages"] > 0
+
+        # 7) Verify ManualMove TCP 3-axis rotation jog (at ry=180!), EstimateGrasp 6-DoF/Zg overrides + clear, and /cobot2/tare_ft
+        from std_srvs.srv import Trigger
+
+        arm.pose = [380.0, 10.0, 280.0, 45.0, 180.0, 45.0]
+        rot_goal = ManualMove.Goal(
+            command_type="jog",
+            frame_id="tcp",
+            delta_xyz_m=[0.0, 0.0, 0.0],
+            delta_rpy_deg=[12.0, -8.0, 15.0],
+            force_guard=True,
+        )
+        rj_sf = act_man.send_goal_async(rot_goal)
+        t0 = time.monotonic()
+        while not rj_sf.done() and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        rj_gh = rj_sf.result()
+        assert rj_gh is not None and rj_gh.accepted
+        rj_rf = rj_gh.get_result_async()
+        t0 = time.monotonic()
+        while not rj_rf.done() and time.monotonic() - t0 < 5.0:
+            time.sleep(0.03)
+        assert rj_rf.result().result.success
+
+        q6 = build_6dof_grasp_quat(35.0, 0.0, 15.0)
+        ov_req = EstimateGrasp.Request(
+            mode="click",
+            role="primary",
+            label="mug_6dof",
+            u=320,
+            v=240,
+            has_override_width=True,
+            override_width_m=0.052,
+            has_override_grasp_z=True,
+            override_grasp_z_m=0.142,
+            has_override_quat=True,
+        )
+        ov_req.override_quat.x, ov_req.override_quat.y, ov_req.override_quat.z, ov_req.override_quat.w = q6
+        ov_f = e_cli.call_async(ov_req)
+        t0 = time.monotonic()
+        while not ov_f.done() and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        ov_res = ov_f.result()
+        assert ov_res.success and abs(ov_res.target.width_m - 0.052) < 1e-3
+        assert ov_res.target.has_grasp_z_override and abs(ov_res.target.grasp_z_override_m - 0.142) < 1e-3
+
+        clr_f = e_cli.call_async(EstimateGrasp.Request(mode="clear"))
+        t0 = time.monotonic()
+        while not clr_f.done() and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        assert clr_f.result().success and est_node.primary_target is None
+
+        tare_cli = client_node.create_client(Trigger, "/cobot2/tare_ft")
+        assert tare_cli.wait_for_service(timeout_sec=3.0)
+        tf_f = tare_cli.call_async(Trigger.Request())
+        t0 = time.monotonic()
+        while not tf_f.done() and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        assert tf_f.result().success
     finally:
         ex.shutdown()
         for n in (client_node, exec_node, est_node):

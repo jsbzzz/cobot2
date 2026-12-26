@@ -78,6 +78,7 @@ def create_grasp_estimator_node():
             self.declare_parameter("finger_margin_per_side_m", 0.011)
             self.declare_parameter("self_filter_mode", "urdf_mesh")  # urdf_mesh (canonical) | z_slice (legacy baseline)
             self.declare_parameter("self_filter_padding_m", 0.008)
+            self.declare_parameter("depth_edge_jump_m", 0.014)  # >0: 3D depth-edge cut (canonical), <=0: legacy 2D cc
             self.declare_parameter("publish_self_filter_debug", True)
             self.declare_parameter("rgb_topic", "/camera/color/image_raw")
             self.declare_parameter("depth_topic", "/camera/aligned_depth_to_color/image_raw")
@@ -95,6 +96,7 @@ def create_grasp_estimator_node():
             self.finger_margin_m = float(self.get_parameter("finger_margin_per_side_m").value)
             self.self_filter_mode = str(self.get_parameter("self_filter_mode").value).strip().lower()
             self.self_filter_padding_m = float(self.get_parameter("self_filter_padding_m").value)
+            self.depth_edge_jump_m = float(self.get_parameter("depth_edge_jump_m").value)
             self.publish_sf_debug = bool(self.get_parameter("publish_self_filter_debug").value)
             self.add_on_set_parameters_callback(self._on_params)
 
@@ -203,6 +205,8 @@ def create_grasp_estimator_node():
                     self.self_filter_mode = val
                 elif p.name == "self_filter_padding_m":
                     self.self_filter_padding_m = max(0.0, min(0.04, float(p.value)))
+                elif p.name == "depth_edge_jump_m":
+                    self.depth_edge_jump_m = max(0.0, min(0.10, float(p.value)))
                 elif p.name == "publish_self_filter_debug":
                     self.publish_sf_debug = bool(p.value)
             return SetParametersResult(successful=True)
@@ -447,6 +451,11 @@ def create_grasp_estimator_node():
             role: str = "primary",
             label: str = "object",
             drag_uv: Optional[Tuple[int, int]] = None,
+            drag_defines_span: bool = True,
+            pin_click_center: bool = False,
+            override_width_m: Optional[float] = None,
+            override_grasp_z_m: Optional[float] = None,
+            override_quat_xyzw: Optional[Tuple[float, float, float, float]] = None,
             forward_uv: bool = True,
         ) -> GraspEstimate:
             with self.lock:
@@ -458,14 +467,19 @@ def create_grasp_estimator_node():
 
             T_base_cam = self._lookup_T_base_cam(cam_frame)
             eff_yaw = None
-            eff_width = None
+            eff_width = override_width_m
             eff_center_xy = None
             if drag_uv is not None and dm is not None and intr is not None and T_base_cam is not None:
                 drag_res = compute_drag_grasp_base(dm, u, v, drag_uv[0], drag_uv[1], intr, T_base_cam)
                 if drag_res is not None:
-                    eff_center_xy, eff_yaw, eff_width = drag_res
+                    d_center, d_yaw, d_width = drag_res
+                    eff_yaw = d_yaw
+                    if drag_defines_span:
+                        eff_center_xy = d_center
+                        if eff_width is None:
+                            eff_width = d_width
 
-            is_manual_drag = drag_uv is not None
+            is_manual_drag = (drag_uv is not None) or (override_quat_xyzw is not None)
             if forward_uv and self.mode in ("auto", "remote_seg") and not is_manual_drag:
                 with self.lock:
                     self._pending_remote_meta = {
@@ -485,7 +499,7 @@ def create_grasp_estimator_node():
                     grasp_ok=False,
                     reason="깊이 영상·CameraInfo 또는 TF(base_link←camera)가 아직 수신되지 않았습니다.",
                     name=label,
-                    source="rgbd_click_pca2d",
+                    source="rgbd_click_3d_cc_pca",
                 )
                 self._publish_target(est, role=role)
                 return est
@@ -497,6 +511,10 @@ def create_grasp_estimator_node():
                 override_yaw_deg=eff_yaw,
                 override_width_m=eff_width,
                 override_center_xy_m=eff_center_xy,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+                pin_click_center=bool(pin_click_center),
+                depth_edge_jump_m=self.depth_edge_jump_m,
             )
             self._publish_target(est, role=role)
             return est
@@ -528,13 +546,26 @@ def create_grasp_estimator_node():
                 return response
 
             drag_uv = (int(request.u2), int(request.v2)) if mode == "drag" else None
+            ov_w = float(request.override_width_m) if bool(request.has_override_width) else None
+            ov_zg = float(request.override_grasp_z_m) if bool(request.has_override_grasp_z) else None
+            ov_quat = None
+            if bool(request.has_override_quat):
+                oq = request.override_quat
+                qn = math.sqrt(oq.x * oq.x + oq.y * oq.y + oq.z * oq.z + oq.w * oq.w)
+                if qn > 1e-6:
+                    ov_quat = (oq.x / qn, oq.y / qn, oq.z / qn, oq.w / qn)
             est = self._estimate_from_click(
                 u=int(request.u),
                 v=int(request.v),
                 role=role,
                 label=label,
                 drag_uv=drag_uv,
-                forward_uv=(mode != "drag"),
+                drag_defines_span=bool(request.drag_defines_span) if mode == "drag" else True,
+                pin_click_center=bool(request.pin_click_center),
+                override_width_m=ov_w,
+                override_grasp_z_m=ov_zg,
+                override_quat_xyzw=ov_quat,
+                forward_uv=(mode != "drag" and ov_quat is None),
             )
             response.success = bool(est.grasp_ok)
             response.message = "파지점 추정 완료" if est.grasp_ok else est.reason

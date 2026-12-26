@@ -290,6 +290,7 @@
     <a href="#case-7"><span class="pill-sm">사건 7</span>파지축 한계 & 3-계층 HMI 분리</a>
     <a href="#case-8"><span class="pill-sm">사건 8</span>6-DoF 2스텝 Closed-Loop & 정석화</a>
     <a href="#case-9"><span class="pill-sm">사건 9</span>Exp 01: URDF STL Self-Filter & 아카이브</a>
+    <a href="#case-10"><span class="pill-sm">사건 10</span>Exp 02: 3D 단차 분리 · 3축 조그/6-DoF · 실기 도우미</a>
 
     <h2>부록 · 구조 매트릭스</h2>
     <a href="#appendix-hmi"><span class="pill-sm">HMI</span>HMI 내부 통신 Before / After</a>
@@ -304,7 +305,7 @@
         발생한 모든 <strong>문제 인식 → 테스트·수치 근거 → 근본 원인 → 대안 제시 및 채택 → 검증 결과</strong>를 시간순 사건별로 정리한 아카이브입니다.
       </p>
       <div class="meta-row">
-        <span class="meta-chip">기간: 2026-12-24 ~ 2026-12-26 (KST)</span>
+        <span class="meta-chip">기간: 2026-12-24 ~ 2026-12-27 (KST)</span>
         <span class="meta-chip">환경: Ubuntu 24.04 · ROS 2 Jazzy · Gazebo Harmonic</span>
         <span class="meta-chip">브랜치: feat/robot-tasks (Option A 정석 패키지화 완료)</span>
         <span class="meta-chip">기준 원칙: Canonical-First · GT-Free · Fail-Hold</span>
@@ -793,7 +794,7 @@
       <article class="case" id="case-9">
         <div class="case-header">
           <h3 class="case-title">사건 9 (Exp 01). URDF STL 메쉬 + tf2 3D Self-Filter 전환 & Before/After 시각·수치 아카이브 체계 구축</h3>
-          <div><span class="case-id">사건 9 · 현재</span> <span class="case-date">2026-12-26 밤 · Exp 01 실물리 · MCAP 검증 완료</span></div>
+          <div><span class="case-id">사건 9</span> <span class="case-date">2026-12-26 밤 · 커밋 e1af535, 2751ab6</span></div>
         </div>
         <div class="blocks">
           <div class="block">
@@ -881,6 +882,110 @@
               <li><span class="status-pass">PASS</span> 정적 위생 감사(<code>code_hygiene_guard.py --audit</code>): <code>src/cobot2_*</code> 전체 <strong>탐지 0건</strong>.</li>
               <li><span class="status-pass">PASS</span> 실시간 Gazebo Harmonic E2E(<code>self_filter_mode:=urdf_mesh</code>, <code>record_bag:=true</code>): <code>PLACE_AT</code> (<code>Δxy=1.7 mm, W=69.8 → open 91.8 mm</code>) + <code>call_button PRESS</code> (<code>4.01 mm</code>) 전 항목 통과.</li>
               <li>상세 산출물: <a href="experiments/exp01_self_filter_zslice_vs_urdf_mesh/report.md" style="color:var(--accent);">report.md</a> · <a href="experiments/exp01_self_filter_zslice_vs_urdf_mesh/before_scenarios.png" style="color:var(--accent);">before_scenarios.png</a> · <a href="experiments/exp01_self_filter_zslice_vs_urdf_mesh/after_scenarios.png" style="color:var(--accent);">after_scenarios.png</a> · <a href="experiments/exp01_self_filter_zslice_vs_urdf_mesh/before_metrics.json" style="color:var(--accent);">before_metrics.json</a> · <a href="experiments/exp01_self_filter_zslice_vs_urdf_mesh/after_metrics.json" style="color:var(--accent);">after_metrics.json</a></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- 사건 10 -->
+      <article class="case" id="case-10">
+        <div class="case-header">
+          <h3 class="case-title">사건 10 (Exp 02). 3D 깊이 단차 그래프 분리 · 짐벌 락 없는 TCP 3축 조그/6-DoF HMI · 전수 감사 및 실기 캘리브레이션 도우미</h3>
+          <div><span class="case-id">사건 10 · 현재</span> <span class="case-date">2026-12-27 새벽 · Exp 02 & 실기 프리플라이트 검증 완료</span></div>
+        </div>
+        <div class="blocks">
+          <div class="block">
+            <span class="badge b-problem">문제 인식 (3대 현장 증상 포착 & 전수 감사 요청)</span>
+            <blockquote>"약통을 선택해도 왜 뒤에 큰 게 선택되는 거지? 수동 조그의 회전은 왜 안 되지? WASD나 우클릭 드래그+휠로 TCP 기준 3축 회전이 가능하게 하고, 6-DoF 파지 높이와 각도도 HMI에서 직관적으로 다루자. 실기에서도 인식·동작·HMI·조그가 문제없이 돌아가게 로직 버그 검사와 대화형 캘리브레이션 도우미까지 한 번에 정리하자."</blockquote>
+            <ul>
+              <li><strong>증상 1 (배경 물체 병합)</strong>: 외부 세그멘테이션 미기동 상태에서 로컬 RGB-D 클릭 폴백이 <code>above_2d = (z ≥ floor + 4 mm)</code> 2D 이진 마스크에 <code>cv2.connectedComponents</code>를 적용해, 2D 화면상 맞닿아 보이는 앞쪽 약통(<code>Z=173 mm</code>)과 뒤쪽 스위치 패널(<code>Z=149 mm</code>)을 한 덩어리로 병합.</li>
+              <li><strong>증상 2 (회전 조그 불능 & 짐벌 락)</strong>: HMI 수동 패널과 브리지 간 키 불일치로 회전 조그가 <code>0°</code>로 증발했고, 실행기는 두산 ZYZ 오일러 각에 단순 덧셈을 수행해 수직 자세(<code>ry=180°</code>)에서 특이점(짐벌 락)이 발생.</li>
+              <li><strong>증상 3 (실기 전환 지뢰)</strong>: 5개 패키지 전수 코드 감사 결과 실기 RealSense 기본 해상도(<code>1280×720</code>) 클릭 좌표 미보정, 실기 RT 스트림 비활성 시 외력 차트 정지 등 총 8건의 로직/배선 버그 적발.</li>
+            </ul>
+          </div>
+          <div class="block">
+            <span class="badge b-solution">정석 해결 아키텍처 (작업 A · B · C + 실기 도우미)</span>
+            <ul>
+              <li><strong>작업 A — TCP/Base 회전행렬 조그 & WASD/3D 트랙패드</strong>:
+                <ul>
+                  <li><code>compute_jog_target_pose</code>: <code>R_rg2_new = R_rg2_cur · R_delta</code>(TCP 프레임) 및 <code>R_new = R_delta · R_cur</code>(Base 프레임) 행렬 합성 후 해석적 ZYZ 역변환으로 <strong><code>ry=180°</code> 짐벌 락 완전 제거</strong>(3축 직교성 오차 <code>&lt; 10⁻⁴</code>).</li>
+                  <li>안전 체크박스(Deadman) + 입력창 포커스 가드 + <code>WASD/RF/QE</code> 키보드 + 3D 트랙패드(좌드래그 XY, 우드래그 2축 회전, 마우스 휠 120 ms 디바운스 제3축 회전 + 축 매핑 토글).</li>
+                </ul>
+              </li>
+              <li><strong>작업 B — HMI 6-DoF 반구 다이얼 · 측면 <code>Zg</code> 슬라이더 & <code>1280×720</code> 보정</strong>:
+                <ul>
+                  <li>2D 반구 나침반 다이얼(<code>수직 0° / 사선 35° / 측면 85°</code> 프리셋 + 손가락 회전)과 측면 높이 바(<code>Zg</code>) 내장, <code>/cobot2/grasp_overlay</code>에 3D 접근 화살표 실시간 투영.</li>
+                  <li><code>_canvas_to_raw_uv</code> 도입으로 Gazebo(<code>640×480</code>)와 실기 RealSense(<code>1280×720</code>) 모두 1:1 픽셀 역변환 보장.</li>
+                </ul>
+              </li>
+              <li><strong>작업 C (Exp 02) — 3D 깊이 단차 희소 그래프 연결 성분</strong>:
+                <ul>
+                  <li><code>segment_3d_depth_connected_components</code>: 인접 4-이웃 픽셀 간 3D 유클리드 거리 <code>‖p_base(i) − p_base(j)‖₂ ≤ 14 mm</code>일 때만 간선을 연결하는 <code>scipy.sparse.csgraph</code> 분리기를 초기 클릭과 2스텝 근접 재관측 양쪽에 적용(<code>depth_edge_jump_m</code> 동적 파라미터 지원).</li>
+                </ul>
+              </li>
+              <li><strong>대화형 실기 도우미 (<code>real_hw_assistant</code>) & <code>cobot2_real_app.launch.py</code></strong>:
+                <ul>
+                  <li>6단계 한글 해설 출력 + 무동작 감사(<code>--check-only</code>) + TCP(<code>GripperDA_v2, 222 mm</code>) 교차 검증/등록 + D435i 비접촉 평면 vs 종이 접촉 <code>floor_z_mm</code>/Hand-Eye Z 오차 동시 보정 + <code>/cobot2/tare_ft</code> 영점 및 1 Hz 외력 폴백.</li>
+                </ul>
+              </li>
+            </ul>
+          </div>
+          <div class="block full">
+            <span class="badge b-evidence">전수 감사 발굴 8대 로직·실기 지뢰 해결 요약 & Exp 02 정량 비교표</span>
+            <table>
+              <thead>
+                <tr>
+                  <th>시나리오 (Exp 02)</th>
+                  <th>타깃 순수도 (Purity)</th>
+                  <th>배경 오염율 (Bleed)</th>
+                  <th>중심 XY 오차</th>
+                  <th>추정 폭 (정답)</th>
+                  <th>분리 시간</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>A. 주황 약통 클릭 시 뒤쪽 스위치 패널 겹침</strong><br><small>약통 상면 <code>Z=173 mm</code> vs 스위치 패널 <code>Z=149 mm</code> (사용자 화면 재현)</small></td>
+                  <td><strong style="color:var(--red);">46.45%</strong> → <strong class="status-pass">100.0%</strong></td>
+                  <td><strong style="color:var(--red);">53.55%</strong> → <strong class="status-pass">0.0%</strong></td>
+                  <td><strong style="color:var(--red);">34.71 mm</strong> → <strong class="status-pass">0.13 mm</strong> (267× 개선)</td>
+                  <td><strong style="color:var(--red);">66.4 mm</strong> → <strong class="status-pass">40.8 mm</strong> (44.0 mm)</td>
+                  <td><code>294.47</code> → <code>6.93 ms</code></td>
+                </tr>
+                <tr>
+                  <td><strong>B. 사선 24° 시야 — 앞쪽 노란 컵과 뒤쪽 큰 상자 겹침</strong><br><small>3D 공극 <code>44.5 mm</code>가 존재하나 2D 실루엣이 연속 중첩</small></td>
+                  <td><strong style="color:var(--red);">29.95%</strong> → <strong class="status-pass">100.0%</strong></td>
+                  <td><strong style="color:var(--red);">70.05%</strong> → <strong class="status-pass">0.0%</strong></td>
+                  <td><strong style="color:var(--red);">24.39 mm</strong> → <strong class="status-pass">0.13 mm</strong></td>
+                  <td><strong style="color:var(--red);">120.9 mm</strong> → <strong class="status-pass">50.7 mm</strong> (56.0 mm)</td>
+                  <td><code>4.09</code> → <code>9.42 ms</code></td>
+                </tr>
+                <tr>
+                  <td><strong>C. 길고 낮은 단일 리모컨 (과분할·손실 0% 검증)</strong><br><small>기울어진 단일 물체(<code>44×145 mm</code>) 연속 표면 보존 확인</small></td>
+                  <td><code>100.0%</code> → <strong class="status-pass">100.0%</strong></td>
+                  <td><code>0.0%</code> → <strong class="status-pass">0.0%</strong></td>
+                  <td><code>0.00</code> → <strong class="status-pass">0.00 mm</strong></td>
+                  <td><code>46.6</code> → <code>46.6 mm</code> (44.0 mm)</td>
+                  <td><code>2.85</code> → <code>7.13 ms</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="block full">
+            <span class="badge b-outcome">Exp 02 한글 시각 비교 아카이브 (docs/experiments/exp02_rgbd_3d_depth_edge_segmentation/)</span>
+            <p style="margin:6px 0 10px; color:var(--muted);">
+              상단: 케이스 A 개별 원본 비교(개선 전 스위치 패널 병합 vs 개선 후 약통 단독 분리) · 하단: 시나리오 A/B/C 종합 3D 평면도 비교 슬라이드.
+            </p>
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px;">
+              <img src="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_A_before.png" alt="Exp 02 Case A Before 2D Connected Components" style="width:100%; border-radius:10px; border:1px solid var(--border);" />
+              <img src="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_A_after.png" alt="Exp 02 Case A After 3D Depth-Edge Graph Segmentation" style="width:100%; border-radius:10px; border:1px solid var(--border);" />
+            </div>
+            <img src="experiments/exp02_rgbd_3d_depth_edge_segmentation/comparison_slide.png" alt="Exp 02 Before vs After 3D Depth-Edge Segmentation Comparison Slide" style="width:100%; border-radius:10px; border:1px solid var(--border); margin-bottom:10px;" />
+            <ul>
+              <li><span class="status-pass">PASS</span> pytest 전체 스위트 <strong>55/55 통과</strong> (신규 TCP 3축 짐벌 락 제거 행렬 조그 · 6-DoF 반구 쿼터니언 왕복 &amp; <code>1280×720</code> 스케일 보정 · Exp 02 3개 시나리오 회귀 게이트 · 작업대 깊이 평면 캘리브레이터 · 실시간 ROS 2 Action/Service 통합 검증 포함).</li>
+              <li><span class="status-pass">PASS</span> HMI 위젯 스모크 검증(<code>ManualControlPanel</code> 트랙패드/휠/프레임 토글 + <code>CameraGraspPanel</code> 6-DoF 다이얼/<code>1280×720</code> 역변환) 및 가동 중인 Gazebo 스택 대상 무동작 <code>real_hw_assistant --check-only</code> 전 단계(DDS · M0609 · RG2 · D435i · 7링크 TF · <code>GripperDA_v2 221.4≈222.0 mm</code>) 통과.</li>
+              <li><span class="status-pass">PASS</span> 정적 위생 감사(<code>code_hygiene_guard.py --audit</code>): <code>src/cobot2_*</code> 전체 <strong>탐지 0건</strong>.</li>
+              <li>상세 산출물: <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/report.md" style="color:var(--accent);">report.md</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_A_before.png" style="color:var(--accent);">case_A_before.png</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_A_after.png" style="color:var(--accent);">case_A_after.png</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_B_before.png" style="color:var(--accent);">case_B_before.png</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_B_after.png" style="color:var(--accent);">case_B_after.png</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_C_before.png" style="color:var(--accent);">case_C_before.png</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/case_C_after.png" style="color:var(--accent);">case_C_after.png</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/before_metrics.json" style="color:var(--accent);">before_metrics.json</a> · <a href="experiments/exp02_rgbd_3d_depth_edge_segmentation/after_metrics.json" style="color:var(--accent);">after_metrics.json</a></li>
             </ul>
           </div>
         </div>

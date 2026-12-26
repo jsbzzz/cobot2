@@ -28,13 +28,16 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .bag_recorder import BagRecorder, PROFILE_DEBUG, default_bag_root, make_episode_dir
 from .m0609_arm import (
     M0609Arm,
+    R_LINK6_TO_RG2,
     doosan_pose_to_pos_quat,
     pos_quat_to_doosan_pose,
+    rotation_matrix_to_doosan_zyz,
 )
 from .robot_tasks import (
     ArmStep,
@@ -69,6 +72,51 @@ _PHASE_PROGRESS: Dict[str, float] = {
     "RETREAT": 0.98,
     "RECOVER": 0.95,
 }
+
+
+def compute_jog_target_pose(
+    cur_pose_mm_deg: List[float],
+    delta_xyz_mm: List[float],
+    delta_rpy_deg: List[float],
+    *,
+    frame_id: str = "base_link",
+) -> List[float]:
+    """Compute gimbal-lock-free 6-DoF jog target pose `[x, y, z, rx, ry, rz]` (mm, Doosan ZYZ deg).
+
+    - `frame_id == "tcp"` (or `"rg2"` / `"tool0"`):
+        Translates & rotates in the physical RG2 gripper frame (`+Z` = finger approach direction,
+        `+Y` = finger closing axis, `+X` = orthogonal). Right-multiplies `R_rg2_new = R_rg2 @ R_delta`.
+    - `frame_id == "base_link"` (default):
+        Translates along `base_link` X/Y/Z and rotates around `base_link` X/Y/Z (`R_new = R_delta @ R_cur`).
+    """
+    p_cur = np.asarray(cur_pose_mm_deg[:3], dtype=np.float64)
+    cur_zyz = [float(v) for v in cur_pose_mm_deg[3:6]]
+    d_xyz = np.asarray(delta_xyz_mm[:3], dtype=np.float64)
+    d_rpy = [float(v) for v in delta_rpy_deg[:3]]
+
+    R_cur = Rotation.from_euler("ZYZ", cur_zyz, degrees=True).as_matrix()
+    has_rot = any(abs(v) > 1e-7 for v in d_rpy)
+    R_delta = Rotation.from_euler("xyz", d_rpy, degrees=True).as_matrix() if has_rot else np.eye(3)
+
+    f = (frame_id or "base_link").strip().lower()
+    if f in ("tcp", "rg2", "tool", "tool0", "gripper"):
+        R_rg2 = R_cur @ R_LINK6_TO_RG2
+        p_new = p_cur + (R_rg2 @ d_xyz)
+        if has_rot:
+            R_rg2_new = R_rg2 @ R_delta
+            R_tcp_new = R_rg2_new @ R_LINK6_TO_RG2.T
+            new_zyz = list(rotation_matrix_to_doosan_zyz(R_tcp_new, cur_zyz))
+        else:
+            new_zyz = cur_zyz
+    else:
+        p_new = p_cur + d_xyz
+        if has_rot:
+            R_tcp_new = R_delta @ R_cur
+            new_zyz = list(rotation_matrix_to_doosan_zyz(R_tcp_new, cur_zyz))
+        else:
+            new_zyz = cur_zyz
+
+    return [float(p_new[0]), float(p_new[1]), float(p_new[2]), float(new_zyz[0]), float(new_zyz[1]), float(new_zyz[2])]
 
 
 def grasp_msg_to_target(msg) -> GraspTarget:
@@ -269,6 +317,7 @@ def create_executor_node(
             self._latest_js_deg: Optional[List[float]] = None
             self._cached_idle_pose: Optional[List[float]] = None
             self._last_idle_poll_t: float = 0.0
+            self._ft_soft_bias: List[float] = [0.0, 0.0, 0.0]
 
             self.telemetry_pub = self.create_publisher(ArmTelemetry, "/cobot2/telemetry", 10)
             self.refine_client = self.create_client(
@@ -332,6 +381,9 @@ def create_executor_node(
             )
             self.create_service(
                 Trigger, "/cobot2/reset_tidy_slots", self._srv_reset_tidy_slots, callback_group=self.cb_group
+            )
+            self.create_service(
+                Trigger, "/cobot2/tare_ft", self._srv_tare_ft, callback_group=self.cb_group
             )
 
             tel_hz = max(1.0, float(self.get_parameter("telemetry_hz").value))
@@ -491,6 +543,13 @@ def create_executor_node(
                         self._cached_idle_pose = [float(v) for v in self.arm.get_pose(ref=0, timeout=0.4)[:6]]
                     except Exception:
                         pass
+                    if hasattr(self.arm, "get_diagnostics") and hasattr(self.arm, "get_tool_force"):
+                        rt_hz_map = self.arm.get_diagnostics().get("rt_hz") or {}
+                        if float(rt_hz_map.get("external_tcp_force", 0.0) or 0.0) < 1.0:
+                            try:
+                                self.arm.get_tool_force(ref=0, timeout=0.35)
+                            except Exception:
+                                pass
                 pose = self._cached_idle_pose
 
             if pose is not None:
@@ -512,9 +571,12 @@ def create_executor_node(
             elif hasattr(self.arm, "force"):
                 ft = [float(v) for v in self.arm.force[:3]] + [0.0, 0.0, 0.0]
             if ft is not None:
-                msg.external_wrench.force.x, msg.external_wrench.force.y, msg.external_wrench.force.z = ft[0], ft[1], ft[2]
+                with self._lock:
+                    bx, by, bz = self._ft_soft_bias
+                fx_n, fy_n, fz_n = ft[0] - bx, ft[1] - by, ft[2] - bz
+                msg.external_wrench.force.x, msg.external_wrench.force.y, msg.external_wrench.force.z = fx_n, fy_n, fz_n
                 msg.external_wrench.torque.x, msg.external_wrench.torque.y, msg.external_wrench.torque.z = ft[3], ft[4], ft[5]
-                msg.external_force_norm_n = math.sqrt(ft[0] ** 2 + ft[1] ** 2 + ft[2] ** 2)
+                msg.external_force_norm_n = math.sqrt(fx_n ** 2 + fy_n ** 2 + fz_n ** 2)
 
             try:
                 gw = self.gripper.get_width_mm()
@@ -833,15 +895,15 @@ def create_executor_node(
                     )
                 elif ctype == "jog":
                     cur = self.arm.get_pose(ref=0)
-                    target = [
-                        float(cur[0]) + float(req.delta_xyz_m[0]) * 1000.0,
-                        float(cur[1]) + float(req.delta_xyz_m[1]) * 1000.0,
-                        float(cur[2]) + float(req.delta_xyz_m[2]) * 1000.0,
-                        float(cur[3]) + float(req.delta_rpy_deg[0]),
-                        float(cur[4]) + float(req.delta_rpy_deg[1]),
-                        float(cur[5]) + float(req.delta_rpy_deg[2]),
-                    ]
-                    if not b.contains_xyz(target[0], target[1], target[2]):
+                    d_xyz_mm = [float(v) * 1000.0 for v in req.delta_xyz_m]
+                    d_rpy_deg = [float(v) for v in req.delta_rpy_deg]
+                    target = compute_jog_target_pose(
+                        cur,
+                        d_xyz_mm,
+                        d_rpy_deg,
+                        frame_id=req.frame_id or "base_link",
+                    )
+                    if not bool(req.ignore_bounds) and not b.contains_xyz(target[0], target[1], target[2]):
                         raise ValueError(f"작업 영역 이탈: ({target[0]:.1f}, {target[1]:.1f}, {target[2]:.1f}) mm")
                     self.executor_engine.execute_arm_step(
                         ArmStep(
@@ -872,7 +934,7 @@ def create_executor_node(
                             180.0,
                             float(cur[5]),
                         ]
-                    if not b.contains_xyz(target[0], target[1], target[2]):
+                    if not bool(req.ignore_bounds) and not b.contains_xyz(target[0], target[1], target[2]):
                         raise ValueError(f"작업 영역 이탈: ({target[0]:.1f}, {target[1]:.1f}, {target[2]:.1f}) mm")
                     self.executor_engine.execute_arm_step(
                         ArmStep(
@@ -961,6 +1023,33 @@ def create_executor_node(
             self.executor_engine.tidy_slots.reset()
             resp.success = True
             resp.message = "tidy_tray 슬롯 점유 상태를 초기화했습니다."
+            return resp
+
+        def _srv_tare_ft(self, _req, resp):
+            sim_cli = self.create_client(Trigger, "/sim/tare_ft", callback_group=self.cb_group)
+            if sim_cli.wait_for_service(timeout_sec=0.35):
+                fut = sim_cli.call_async(Trigger.Request())
+                t0 = time.monotonic()
+                while not fut.done() and time.monotonic() - t0 < 1.5:
+                    time.sleep(0.03)
+                if fut.done() and fut.result() is not None:
+                    with self._lock:
+                        self._ft_soft_bias = [0.0, 0.0, 0.0]
+                    resp.success = bool(fut.result().success)
+                    resp.message = str(fut.result().message)
+                    return resp
+            cur_f = [0.0, 0.0, 0.0]
+            try:
+                if hasattr(self.arm, "get_tool_force"):
+                    cur_f = [float(v) for v in self.arm.get_tool_force(ref=0, timeout=0.8)[:3]]
+                elif hasattr(self.arm, "force"):
+                    cur_f = [float(v) for v in self.arm.force[:3]]
+            except Exception:
+                pass
+            with self._lock:
+                self._ft_soft_bias = cur_f
+            resp.success = True
+            resp.message = f"손목 외력 소프트웨어 영점 보정 완료: bias=({cur_f[0]:+.2f}, {cur_f[1]:+.2f}, {cur_f[2]:+.2f}) N"
             return resp
 
     return TaskExecutorNode()

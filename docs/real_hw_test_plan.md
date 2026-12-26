@@ -22,21 +22,9 @@
 
 ### 0.2 브링업 및 RT 토픽 설정 확인
 1. **로봇 펜던트 상태**: 자동 모드(`mode=1`), 대기 상태(`state=1`), TCP **`GripperDA_v2`** 확인
-2. **M0609 RT 토픽 활성화 (Track B용, `mode:=real` 전용)**:
-   - `dsr_controller2.yaml`에서 아래 키를 활성화하면 폴링·로그 스팸 없이 100 Hz 상태 토픽을 받을 수 있습니다 *(참고: `mode:=virtual`에서는 RT 미지원이므로 `false` 유지)*.
-   ```yaml
-   dsr_controller2:
-     ros__parameters:
-       use_rt_topic_pub: true
-       rt_timer_ms: 10
-       rt_topic_keys:
-         - actual_tcp_position
-         - actual_tcp_velocity
-         - actual_joint_position
-         - external_tcp_force
-         - robot_state
-   ```
-3. **브링업 기동 (4060 컴퓨터)**:
+2. **M0609 RT 토픽 활성화 (선택 권장, `mode:=real` 전용)**:
+   - 저장소에 포함된 오버라이드 파일 [`../config/real_hw/dsr_rt_override.yaml`](../config/real_hw/dsr_rt_override.yaml)을 사용하면 원본 브링업 파일을 직접 수정하지 않고 100 Hz 상태·외력 스트림을 켤 수 있습니다 *(참고: RT 토픽이 꺼져 있어도 `task_executor`와 `cobot2_hmi`는 1 Hz `get_tool_force()` 폴백으로 외력 모니터·안전 정지가 정상 동작합니다)*.
+3. **브링업 기동 (터미널 1 — 4060 컴퓨터)**:
    ```bash
    source /opt/ros/jazzy/setup.bash
    source ~/cobot2_ws/install/setup.bash
@@ -44,6 +32,34 @@
      mode:=real host:=<로봇_IP> rt_host:=<RT_IP> camera:=true
    ```
    *(DRCF 3.0+ 제어기는 `rt_host`가 실제 RT 인터페이스 IP와 일치해야 접속됩니다.)*
+
+### 0.3 `cobot2` 실기 코어 노드 기동 & 대화형 프리플라이트/캘리브레이션 도우미 (필수 1순위)
+
+실기 첫 동작 전, **한글 설명이 단계별로 함께 출력되는 대화형 점검·캘리브레이션 도우미(`real_hw_assistant`)**로 통신·TF·TCP(`222 mm`)·작업대 바닥 높이(`floor_z_mm`)·소폭 TCP 조그를 순서대로 확인합니다.
+
+```bash
+# 터미널 2: cobot2 실기 앱 노드(인식 + 태스크 실행기, 가상 스텁 없음) 기동
+cd ~/workspace/cobot2
+source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash && source install/setup.bash
+ros2 launch cobot2_control cobot2_real_app.launch.py record_bag:=true bag_profile:=debug
+
+# 터미널 3-A: [무동작 점검] 로봇을 1 mm도 움직이지 않고 통신·해상도(1280x720)·7링크 TF·TCP(222 mm)·작업대 평면만 즉시 감사
+ros2 run cobot2_control real_hw_assistant --check-only
+
+# 터미널 3-B: [대화형 캘리브레이션] 단계별 설명과 함께 TCP 자동 등록 → 비접촉 깊이 vs 종이 접촉 floor_z_mm 교차 보정 → ±5° 안전 마이크로 조그
+ros2 run cobot2_control real_hw_assistant
+
+# 터미널 4: 운영·디버그 HMI 콘솔 기동 (1280x720 자동 스케일 보정 · TCP 3축 WASD/트랙패드 조그 · 6-DoF 반구 다이얼/Zg 바 내장)
+ros2 run cobot2_hmi cobot2_hmi
+```
+
+| 도우미 단계 | 자동 점검 및 대화형 캘리브레이션 항목 | 실기 위험 방지 효과 |
+| --- | --- | --- |
+| **1단계. 통신·해상도 감사** | DDS 환경, `/dsr01/dsr_controller2/*`, RG2 액션(`/onrobot/gripper_cmd`), D435i `1280×720` RGB-D + `CameraInfo`, RT 스트림 주파수 | 브링업 누락·해상도 불일치·DDS 격리 실수를 동작 전에 즉시 차단 |
+| **2단계. TF · RG2 7링크 확인** | `base_link ← camera_color_optical_frame` Hand-Eye 체인 및 `UrdfMeshSelfFilter`용 RG2 7개 충돌 메쉬 링크 `/tf` 수신 확인 | 2스텝 근접 재관측(`RefineGrasp.srv`) 시 그리퍼 손가락 자기 관측 100% 제거 보장 |
+| **3단계. 활성 TCP `222 mm` 교차 검증** | 제어기 현재 TCP(`GripperDA_v2`) 조회 + `tool0` 대비 끝단 거리(`≈ 222.0 mm`) 대조, 미등록 시 1키 자동 등록 | 플랜지(`Z=0`) 기준 하강으로 인한 작업대 충돌 원천 차단 |
+| **4단계. `floor_z_mm` 깊이+접촉 교차 보정** | ① 관찰 자세에서 D435i 깊이 평면 RANSAC/분위수로 비접촉 `floor_z_depth_mm` 및 테이블 기울기 측정<br>② 종이 한 장 마찰 접촉 시 TCP `Z`(`floor_z_touch_mm`)와 대조하여 **Hand-Eye Z 외참수 오차(`ΔZ`)** 진단 후 런타임 즉시 반영 | 실기 장착 높이 차이 보정 + 첫 파지 전 카메라 Hand-Eye 높이 오차 사전 검수 |
+| **5~6단계. 외력 영점 & `±5°` 마이크로 조그** | `/cobot2/tare_ft` 영점 보정 후 공중 안전 위치에서 TCP 기준 `±5°` 회전(짐벌 락 없는 회전행렬 합성) 및 `±10 mm` 이동 확인, `bag/real_hw_preflight_*.json` 리포트 저장 | `ry=180°` 수직 자세 회전 특이점 부재 확인 및 감사 증적 자동 보존 |
 
 ---
 
