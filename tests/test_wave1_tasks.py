@@ -456,8 +456,8 @@ def test_place_on_object_and_tidy_slots_and_lookout():
     assert r_lo.status == TaskStatus.SUCCEEDED
     assert all(math.isclose(a, b, abs_tol=1.5) for a, b in zip(arm.joints, cfg.lookout_joints_deg))
 
-    # 4) Wave 2/3 예약 항목 NOT_IMPLEMENTED
-    for reserved in ("PUSH_SLIDE", "PRESS", "POUR_TILT", "INSERT"):
+    # 4) Wave 2/3 미구현 예약 항목 NOT_IMPLEMENTED (PRESS/PUSH_SLIDE는 구현 완료)
+    for reserved in ("POUR_TILT", "INSERT"):
         r_ni = ex.run(TaskCommand(task_id=f"ni-{reserved}", action=reserved))
         assert r_ni.status == TaskStatus.NOT_IMPLEMENTED and r_ni.error_code == "NOT_IMPLEMENTED"
 
@@ -939,3 +939,71 @@ def test_pick_auto_unfolds_from_upright_home_pose():
     assert res.status == TaskStatus.SUCCEEDED, res
     assert any(s.label == "pick_unfold_lookout" for s in res.step_history)
     assert any(e.event == "unfold_to_lookout" for e in events)
+
+
+def test_wave2_press_push_slide_and_gazebo_perception_units():
+    """Wave 2 PRESS/PUSH_SLIDE 스킬, Gazebo RG2 물리 스톨 판정, GT-free RGB-D PCA 단위 검증."""
+    from click_grasp_e2e import depth_image_to_meters, estimate_grasp_from_rgbd_click
+    from sim.gazebo.gz_rg2_bridge_node import compute_physical_grip_stall
+
+    cfg = load_zone_config()
+
+    # 1) PRESS: 빈손 닫기(expect_object=False) -> 버튼 상공 -> 외력 접촉 종료 -> 안전 상승
+    arm = _FakeArmBackend()
+    grip = _FakeGripperBackend(virtual_object_mm=None)  # 빈손이어도 expect_object=False라 통과!
+    in_press = [False]
+    p_ticks = [0]
+
+    def _on_press_ev(ev: ExecutionEvent):
+        if ev.event == "press_down":
+            in_press[0] = True
+
+    def _on_press_tick():
+        if in_press[0]:
+            p_ticks[0] += 1
+            if p_ticks[0] == 2:
+                arm.force = np.array([0.0, 0.0, 7.5])  # button touch_force_n=6.0 초과, safety=20 미만
+
+    arm.on_tick = _on_press_tick
+    ex = TaskExecutor(arm, grip, zone_config=cfg, event_callback=_on_press_ev)
+    btn = GraspTarget(name="call_button", base_mm=[270.0, 220.0, 170.0], height_mm=71.0, width_mm=44.0)
+    r_press = ex.run(TaskCommand(task_id="w2-press", action="PRESS", target=btn))
+    assert r_press.status == TaskStatus.SUCCEEDED and r_press.holding_object is False, r_press
+    assert "ForceExceed(z=" in r_press.message, r_press.message
+
+    # 2) PUSH_SLIDE: 납작한 카드(height=6 mm < min_object_height_mm)도 정상 밀기 완료
+    arm2 = _FakeArmBackend()
+    grip2 = _FakeGripperBackend(virtual_object_mm=None)
+    ex2 = TaskExecutor(arm2, grip2, zone_config=cfg)
+    card = GraspTarget(name="flat_card", base_mm=[280.0, -175.0, 105.0], height_mm=6.0, width_mm=75.0)
+    r_push = ex2.run(
+        TaskCommand(
+            task_id="w2-push",
+            action="PUSH_SLIDE",
+            target=card,
+            destination=DestinationSpec(base_pose_mm=[420.0, -175.0, 107.0, 0.0, 180.0, 0.0]),
+        )
+    )
+    assert r_push.status == TaskStatus.SUCCEEDED and r_push.holding_object is False, r_push
+    assert any(s.label == "push_slide_move" for s in r_push.step_history)
+
+    # 3) Gazebo RG2 물리 스톨 기반 GRIP 판정
+    assert compute_physical_grip_stall(0.785, 0.35, closing=True) is True     # 물체 걸림
+    assert compute_physical_grip_stall(0.785, 0.77, closing=True) is False    # 빈손 완전 닫힘
+    assert compute_physical_grip_stall(-0.46, 0.10, closing=False) is False   # 열기 동작
+
+    # 4) GT-free RGB-D 클릭 역투영 + PCA (16UC1 mm & 32FC1 m 둘 다)
+    T_base_cam = np.array([
+        [1.0, 0.0, 0.0, 0.40],
+        [0.0, -1.0, 0.0, 0.00],
+        [0.0, 0.0, -1.0, 0.55],
+        [0.0, 0.0, 0.0, 1.00],
+    ], dtype=np.float64)
+    depth_mm = np.full((480, 640), 451, dtype=np.uint16)
+    yy, xx = np.ogrid[:480, :640]
+    depth_mm[((xx - 320) ** 2 + (yy - 240) ** 2) <= 49 ** 2] = 361
+    gt = estimate_grasp_from_rgbd_click(
+        depth_image_to_meters(depth_mm), 320, 240, (600.0, 600.0, 320.0, 240.0), T_base_cam,
+        floor_z_m=0.099, label="cup",
+    )
+    assert gt.grasp_ok and abs(gt.base_mm[0] - 400.0) < 4.0 and abs(gt.height_mm - 90.0) < 4.0

@@ -452,14 +452,20 @@ LABEL_CONSTRAINT_RULES: Dict[str, Dict[str, Any]] = {
     "glass": {"keep_level": True, "travel_speed_mm_s": 20.0, "grip_force_n": 10.0, "touch_force_n": 6.0},
     "bowl": {"keep_level": True, "travel_speed_mm_s": 25.0, "grip_force_n": 12.0},
     "bottle": {"keep_level": True, "travel_speed_mm_s": 30.0, "grip_force_n": 15.0},
+    "medicine": {"keep_level": True, "travel_speed_mm_s": 25.0, "grip_force_n": 12.0},
     "can": {"keep_level": True, "travel_speed_mm_s": 30.0, "grip_force_n": 12.0},
     "tissue": {"grip_force_n": 8.0, "touch_force_n": 5.0},
     "sponge": {"grip_force_n": 8.0, "touch_force_n": 5.0},
     "snack": {"grip_force_n": 8.0, "touch_force_n": 5.0},
     "paper": {"grip_force_n": 8.0, "touch_force_n": 5.0},
+    "card": {"grip_force_n": 10.0, "touch_force_n": 5.0, "descend_speed_mm_s": 12.0},
     "phone": {"grip_force_n": 10.0, "descend_speed_mm_s": 10.0, "touch_force_n": 6.0},
     "remote": {"grip_force_n": 10.0, "descend_speed_mm_s": 12.0, "touch_force_n": 6.0},
     "glasses": {"grip_force_n": 8.0, "descend_speed_mm_s": 10.0, "touch_force_n": 5.0},
+    "spoon": {"grip_force_n": 12.0, "descend_speed_mm_s": 12.0},
+    "tool": {"grip_force_n": 14.0, "descend_speed_mm_s": 15.0},
+    "button": {"descend_speed_mm_s": 10.0, "touch_force_n": 6.0},
+    "switch": {"descend_speed_mm_s": 10.0, "touch_force_n": 6.0},
 }
 
 
@@ -2977,8 +2983,275 @@ def _skill_return_lookout(executor: TaskExecutor, command: TaskCommand, ctx: _Ru
     return "관찰 자세(lookout) 복귀 완료"
 
 
+def _resolve_target_spot_mm(
+    executor: TaskExecutor, target: GraspTarget, cur_pose: Sequence[float]
+) -> np.ndarray:
+    """`GraspTarget`의 3D 중심 좌표(`base_link` 기준 mm)를 해석합니다 (`base_mm` 또는 `camera_mm`+Hand-Eye)."""
+    if not target.grasp_ok:
+        raise TaskExecutionError(
+            "INVALID_TARGET",
+            f"조작 불가 타깃입니다: {target.reason or 'grasp_ok=False'}",
+        )
+    if target.base_mm is not None:
+        return np.asarray(target.base_mm[:3], dtype=np.float64)
+    if target.camera_mm is not None:
+        he = executor._load_hand_eye()
+        if he is None:
+            raise TaskExecutionError(
+                "CALIBRATION_MISSING",
+                "camera_mm만 주어졌으나 Hand-Eye 행렬(T_gripper2camera.npy)이 없습니다.",
+            )
+        return (pose_matrix(cur_pose) @ he @ np.append(target.camera_mm[:3], 1.0))[:3]
+    raise TaskExecutionError("INVALID_TARGET", "target에 base_mm 또는 camera_mm가 필요합니다.")
+
+
+def _ensure_in_workspace(executor: TaskExecutor, ctx: _RunContext) -> List[float]:
+    """작업 영역 밖(upright home 등)이면 lookout으로 안전 전개한 뒤 현재 포즈를 반환합니다."""
+    cur_pose = executor.arm.get_pose(ref=0)
+    bounds = ctx.constraints.workspace_bounds or executor.zone_config.bounds
+    if not bounds.contains_xy(cur_pose[0], cur_pose[1]) or float(cur_pose[2]) > bounds.max_z_mm:
+        executor._emit_event(
+            ctx,
+            TaskPhase.APPROACH,
+            "unfold_to_lookout",
+            {"from_pose": [round(float(v), 1) for v in cur_pose[:3]]},
+        )
+        ctx.step_history.append(
+            executor.execute_arm_step(
+                ArmStep(
+                    generator=TargetJoints(
+                        executor.zone_config.lookout_joints_deg,
+                        vel_deg_s=ctx.constraints.joint_speed_deg_s,
+                    ),
+                    termination=ReachPose(),
+                    constraints=ctx.constraints,
+                    label="unfold_lookout",
+                ),
+                cancel_event=ctx.cancel_event,
+                recorder=ctx.recorder,
+            )
+        )
+        cur_pose = executor.arm.get_pose(ref=0)
+    return cur_pose
+
+
+def _skill_press(executor: TaskExecutor, command: TaskCommand, ctx: _RunContext) -> str:
+    """`PRESS` (Wave 2): 그리퍼 빈손 닫기(`expect_object=False`) → 버튼 상공 → 외력/깊이 하강 누르기 → 복귀."""
+    if command.target is None:
+        raise TaskExecutionError("INVALID_TARGET", "PRESS 태스크에는 버튼/스위치 target이 필요합니다.")
+
+    executor._emit_event(ctx, TaskPhase.PRECHECK, "plan_press", {"target": command.target.name})
+    cur_pose = _ensure_in_workspace(executor, ctx)
+    spot = _resolve_target_spot_mm(executor, command.target, cur_pose)
+
+    bounds = ctx.constraints.workspace_bounds or executor.zone_config.bounds
+    x, y = float(spot[0]), float(spot[1])
+    # 버튼 상면 Z = spot[2] (없으면 floor_z + height_mm)
+    z_top = max(float(spot[2]), float(executor.zone_config.floor_z_mm) + float(command.target.height_mm))
+    press_depth_mm = 12.0
+    z_press = max(z_top - press_depth_mm, bounds.min_z_mm)
+    z_above = min(z_top + float(ctx.constraints.approach_clearance_mm), bounds.max_z_mm)
+
+    if not bounds.contains_xyz(x, y, z_press):
+        raise TaskExecutionError(
+            "OUT_OF_WORKSPACE",
+            f"PRESS 대상 좌표가 작업 영역 밖입니다: X={x:.1f}, Y={y:.1f}, Z={z_press:.1f}",
+        )
+
+    ori = [float(cur_pose[3]), 180.0, float(cur_pose[5])]
+    above_pose = [x, y, z_above] + ori
+    press_pose = [x, y, z_press] + ori
+    c_move = ctx.constraints.copy_with(keep_level=False)
+
+    # 1) 빈손으로 그리퍼 닫아 누르기 자세 준비 (`expect_object=False`!)
+    executor._emit_event(ctx, TaskPhase.APPROACH, "press_prepare_finger")
+    ctx.step_history.append(
+        executor.execute_grip_step(
+            GripStep(
+                width_mm=0.0,
+                force_n=ctx.constraints.grip_force_n,
+                expect_object=False,
+                label="press_close_finger",
+            ),
+            cancel_event=ctx.cancel_event,
+            recorder=ctx.recorder,
+        )
+    )
+
+    # 2) 버튼 상공 접근
+    executor._emit_event(ctx, TaskPhase.APPROACH, "press_approach", {"spot_mm": [x, y, z_top]})
+    ctx.step_history.append(
+        executor.execute_arm_step(
+            ArmStep(
+                generator=TargetPose(above_pose, vel_mm_s=ctx.constraints.travel_speed_mm_s),
+                termination=ReachPose(),
+                constraints=c_move,
+                label="press_above",
+            ),
+            cancel_event=ctx.cancel_event,
+            recorder=ctx.recorder,
+        )
+    )
+
+    # 3) 저속 하강 누르기 (`ReachPose` OR `ForceExceed("z", touch_force_n)`)
+    executor._emit_event(ctx, TaskPhase.DELIVER, "press_down")
+    press_out = executor.execute_arm_step(
+        ArmStep(
+            generator=TargetPose(press_pose, vel_mm_s=ctx.constraints.descend_speed_mm_s),
+            termination=AnyOf(ReachPose(), ForceExceed("z", ctx.constraints.touch_force_n)),
+            constraints=c_move,
+            label="press_descend",
+        ),
+        cancel_event=ctx.cancel_event,
+        recorder=ctx.recorder,
+    )
+    ctx.step_history.append(press_out)
+
+    # 4) 안전 상승 복귀
+    executor._emit_event(ctx, TaskPhase.RETREAT, "press_retreat")
+    ctx.step_history.append(
+        executor.execute_arm_step(
+            ArmStep(
+                generator=TargetPose(above_pose, vel_mm_s=ctx.constraints.travel_speed_mm_s),
+                termination=ReachPose(),
+                constraints=c_move,
+                label="press_retreat",
+            ),
+            cancel_event=ctx.cancel_event,
+            recorder=ctx.recorder,
+        )
+    )
+    return f"'{command.target.name}' 버튼 누르기 완료 (종료: {press_out.terminated_by})"
+
+
+def _skill_push_slide(executor: TaskExecutor, command: TaskCommand, ctx: _RunContext) -> str:
+    """`PUSH_SLIDE` (Wave 2): 그리퍼 빈손 닫기 → 물체 뒤편 측면 접근 → 목적지로 밀기 → 상승 복귀."""
+    if command.target is None:
+        raise TaskExecutionError("INVALID_TARGET", "PUSH_SLIDE 태스크에는 대상 target이 필요합니다.")
+
+    executor._emit_event(ctx, TaskPhase.PRECHECK, "plan_push_slide", {"target": command.target.name})
+    cur_pose = _ensure_in_workspace(executor, ctx)
+    spot = _resolve_target_spot_mm(executor, command.target, cur_pose)
+
+    bounds = ctx.constraints.workspace_bounds or executor.zone_config.bounds
+    tx, ty = float(spot[0]), float(spot[1])
+
+    # 목적지 결정: destination 지정 시 해당 XY, 미지정 시 +X 방향으로 120 mm 밀기
+    if command.destination.base_pose_mm is not None:
+        dx_goal, dy_goal = float(command.destination.base_pose_mm[0]), float(command.destination.base_pose_mm[1])
+    elif command.destination.zone is not None:
+        zpose = executor._resolve_destination_pose(command.destination, "place_default")
+        dx_goal, dy_goal = float(zpose[0]), float(zpose[1])
+    else:
+        dx_goal = min(bounds.area_x_mm[1] - 20.0, tx + 120.0)
+        dy_goal = ty
+
+    vec = np.array([dx_goal - tx, dy_goal - ty], dtype=np.float64)
+    dist = float(np.linalg.norm(vec))
+    if dist < 10.0:
+        raise TaskExecutionError("INVALID_DESTINATION", "PUSH_SLIDE 이동 거리가 너무 짧습니다 (< 10 mm).")
+    u = vec / dist
+
+    backoff_mm = max(45.0, float(command.target.width_mm) * 0.5 + 25.0)
+    sx = tx - float(u[0]) * backoff_mm
+    sy = ty - float(u[1]) * backoff_mm
+    z_push = max(
+        float(executor.zone_config.floor_z_mm)
+        + max(float(command.target.height_mm) * 0.5, float(executor.zone_config.floor_gap_mm)),
+        bounds.min_z_mm,
+    )
+    z_above = min(z_push + float(ctx.constraints.approach_clearance_mm), bounds.max_z_mm)
+
+    if not bounds.contains_xyz(sx, sy, z_push) or not bounds.contains_xyz(dx_goal, dy_goal, z_push):
+        raise TaskExecutionError(
+            "OUT_OF_WORKSPACE",
+            f"PUSH_SLIDE 시작({sx:.1f},{sy:.1f}) 또는 목표({dx_goal:.1f},{dy_goal:.1f})가 작업 영역 밖입니다.",
+        )
+
+    ori = [float(cur_pose[3]), 180.0, float(cur_pose[5])]
+    start_above = [sx, sy, z_above] + ori
+    start_low = [sx, sy, z_push] + ori
+    end_low = [dx_goal, dy_goal, z_push] + ori
+    end_above = [dx_goal, dy_goal, z_above] + ori
+    c_move = ctx.constraints.copy_with(keep_level=False)
+
+    # 1) 빈손 닫기 (`expect_object=False`)
+    executor._emit_event(ctx, TaskPhase.APPROACH, "push_prepare_finger")
+    ctx.step_history.append(
+        executor.execute_grip_step(
+            GripStep(
+                width_mm=0.0,
+                force_n=ctx.constraints.grip_force_n,
+                expect_object=False,
+                label="push_close_finger",
+            ),
+            cancel_event=ctx.cancel_event,
+            recorder=ctx.recorder,
+        )
+    )
+
+    # 2) 물체 뒤편 상공 접근 → 하강
+    executor._emit_event(ctx, TaskPhase.APPROACH, "push_approach", {"start_xy": [sx, sy]})
+    ctx.step_history.append(
+        executor.execute_arm_step(
+            ArmStep(
+                generator=TargetPose(start_above, vel_mm_s=ctx.constraints.travel_speed_mm_s),
+                termination=ReachPose(),
+                constraints=c_move,
+                label="push_start_above",
+            ),
+            cancel_event=ctx.cancel_event,
+            recorder=ctx.recorder,
+        )
+    )
+    executor._emit_event(ctx, TaskPhase.DESCEND, "push_descend")
+    ctx.step_history.append(
+        executor.execute_arm_step(
+            ArmStep(
+                generator=TargetPose(start_low, vel_mm_s=ctx.constraints.descend_speed_mm_s),
+                termination=ReachPose(),
+                constraints=c_move,
+                label="push_descend",
+            ),
+            cancel_event=ctx.cancel_event,
+            recorder=ctx.recorder,
+        )
+    )
+
+    # 3) 수평 밀기 (`ReachPose` OR 저항 외력 한계)
+    executor._emit_event(ctx, TaskPhase.DELIVER, "push_slide", {"goal_xy": [dx_goal, dy_goal]})
+    push_limit = min(float(ctx.constraints.safety_max_force_n) * 0.75, max(12.0, float(ctx.constraints.touch_force_n) * 1.5))
+    push_out = executor.execute_arm_step(
+        ArmStep(
+            generator=TargetPose(end_low, vel_mm_s=ctx.constraints.descend_speed_mm_s),
+            termination=AnyOf(ReachPose(), ForceExceed("norm", push_limit)),
+            constraints=c_move,
+            label="push_slide_move",
+        ),
+        cancel_event=ctx.cancel_event,
+        recorder=ctx.recorder,
+    )
+    ctx.step_history.append(push_out)
+
+    # 4) 안전 상승 후퇴
+    executor._emit_event(ctx, TaskPhase.RETREAT, "push_retreat")
+    ctx.step_history.append(
+        executor.execute_arm_step(
+            ArmStep(
+                generator=TargetPose(end_above, vel_mm_s=ctx.constraints.travel_speed_mm_s),
+                termination=ReachPose(),
+                constraints=c_move,
+                label="push_retreat",
+            ),
+            cancel_event=ctx.cancel_event,
+            recorder=ctx.recorder,
+        )
+    )
+    return f"'{command.target.name}' 밀기 완료 (종료: {push_out.terminated_by})"
+
+
 def build_default_registry() -> SkillRegistry:
-    """Wave 1 구현 + Wave 2·3 예약 카탈로그가 모두 등록된 기본 `SkillRegistry`."""
+    """Wave 1·2 구현 + Wave 3 예약 카탈로그가 등록된 기본 `SkillRegistry`."""
     reg = SkillRegistry()
     # Wave 1 (1차 구현)
     reg.register("HANDOVER", _skill_handover, wave=1, description="물체를 파지해 사용자에게 하이브리드 전달")
@@ -2993,9 +3266,9 @@ def build_default_registry() -> SkillRegistry:
     reg.register("TIDY", _skill_tidy, wave=1, description="정리 트레이 빈 슬롯에 순차 정리")
     reg.register("RETURN_LOOKOUT", _skill_return_lookout, wave=1, description="관찰 자세 복귀")
 
-    # Wave 2 (확장 예약 — 비파지/준접촉 스킬)
-    reg.register("PUSH_SLIDE", None, wave=2, description="얇거나 파지 불가한 물체 밀기/끌어오기")
-    reg.register("PRESS", None, wave=2, description="버튼·스위치 외력 기반 누르기")
+    # Wave 2 (비파지/준접촉 스킬)
+    reg.register("PUSH_SLIDE", _skill_push_slide, wave=2, description="얇거나 파지 불가한 물체 밀기/끌어오기")
+    reg.register("PRESS", _skill_press, wave=2, description="버튼·스위치 외력 기반 누르기")
     reg.register("POUR_TILT", None, wave=2, description="파지 후 기울여 따르기")
 
     # Wave 3 (학습 정책 교체 예약)
@@ -3164,7 +3437,7 @@ def _self_test() -> None:
     assert math.isclose(grip.last_force_n, 12.0), grip.last_force_n
 
     # 2) Wave 2 미구현 태스크 NOT_IMPLEMENTED 반환 검증
-    res_ni = executor.run(TaskCommand(task_id="st-2", action="PRESS"))
+    res_ni = executor.run(TaskCommand(task_id="st-2", action="POUR_TILT"))
     assert res_ni.status == TaskStatus.NOT_IMPLEMENTED and res_ni.error_code == "NOT_IMPLEMENTED"
 
     print("robot_tasks.py pure self-test OK (HANDOVER keep_level/confirm + NOT_IMPLEMENTED)")
