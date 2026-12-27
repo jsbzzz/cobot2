@@ -16,6 +16,7 @@
 | [`docs/package_structure.md`](docs/package_structure.md) | 팀 4파트 분담, 브랜치·폴더 경계, 고정 데이터 계약 및 패키지화 전략 |
 | [`docs/robot_task_design.md`](docs/robot_task_design.md) | `ArmStep`+`GripStep` 통일 프리미티브, 태스크 카탈로그, Fail-Hold 복구, `rosbag2_py` Raw MCAP 녹화/학습 확장 설계 |
 | [`docs/advanced_manipulation_roadmap.md`](docs/advanced_manipulation_roadmap.md) | Neo4j·온톨로지·3D 씬 그래프, MoveIt 2(통합 URDF/OctoMap), 6DoF 파지, Closed-loop 전환 조사 및 로드맵 |
+| [`docs/multimodal_affordance_learning_roadmap.md`](docs/multimodal_affordance_learning_roadmap.md) | *(비공식 확장 로드맵)* 멀티모달(언어·시선) 상태 매핑 · 부위 어포던스/대체 도구 추론 · 가림 탐색 · IL/RL 단계적 시나리오 초안 |
 | [`docs/simulation_test_guide.md`](docs/simulation_test_guide.md) | 실기 전 3단계 가상 테스트 가이드 (RViz 가상 씬 · Gazebo Harmonic · Isaac Sim 5.1.0) |
 | `src/cobot2_msgs/` | 표준 ROS 2 타입 인터페이스 패키지 (`GraspTarget`/`TaskGoalSpec`/`ArmTelemetry`/`ButtonEvent` msg, `EstimateGrasp`/`RefineGrasp`/`QueryPoint3D` srv, `ExecuteTask`/`ManualMove` action) |
 | `src/cobot2_perception/` | GT-Free RGB-D 6-DoF 파지 추정, 장애물 회랑 간극 계산, 2스텝 근접 재관측(`RefineGrasp.srv`) 및 선택적 `/selected_object` 경계 브리지 |
