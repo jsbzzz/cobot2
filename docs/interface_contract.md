@@ -1,164 +1,120 @@
-# `cobot2_isaac` 인터페이스 계약서 (Interface Contract)
+# `cobot2_isaac` 인터페이스 계약서 (Interface Contract v2)
 
-원본 레포(`upstream`: `run9988969-pixel/cobot2`, 실기 알고리즘·딥러닝 고도화), 내 포크의 시뮬레이션 브랜치(`origin`: `jsbzzz/cobot2` · `feat/isaac-sim`), 그리고 범용 도구 워크스페이스(`common_ros_ws`) 사이의 **역할 경계, ROS 2 토픽/TF 계약, 좌표계·단위 규약**을 정의합니다.
-
----
-
-## 1. 3개 계층 역할 경계 및 승격 원칙
-
-| 계층 / 브랜치 | 책임 범위 | 두어야 할 것 | 두지 말아야 할 것 |
-|---|---|---|---|
-| **`common_ros_ws`** (`main` / `sim/*` / `real/*`) | 프로젝트·로봇 비종속 범용 ROS 2 도구 | `camera_publisher`, `stereo_camera_tools`, `universal_seg_tools`(Stage 1 `seg_node`, Stage 2 `mask_to_3d_node`), 검증된 범용 3D/파지 코어 | 협동2 전용 미션·시나리오, 팀 보정 파일, 실기 IP 하드코딩 |
-| **`upstream/cobot2`** (`run9988969-pixel/cobot2`) | 실기 M0609+RG2+D435i 구현 및 알고리즘·DL 고도화 | `main`, `feat/modular-grasp`, `feat/eye-tracking`, `feat/camera-calibration`, `feat/robot-scan`, 실기 안전 검사·실험 로그 | Isaac Sim 씬/USD, `omni.*` 의존 코드 |
-| **`origin/cobot2` (`feat/isaac-sim`)** *(본 워크스페이스 `cobot2_isaac`)* | 협동2 전용 Isaac Sim 디지털 트윈·평가·합성 데이터 | 작업대/물체 시나리오 YAML, Isaac Sim 로봇/그리퍼 브리지, 가상 시선(`/gaze/ray`), `cobot2`+`common_ros_ws` 조립 Launch, 자동 벤치마크(`eval/`), 데이터 생성(`data_gen/`) | `common_ros_ws`에 이미 안정화된 노드의 무분별한 복제, 대용량 USD/합성 데이터 커밋 |
-
-### 재사용 · 실험 · 승격 규칙 (하이브리드 원칙)
-1. **안정화된 범용 노드**: `common_ros_ws`를 미리 빌드해 두고 `install/setup.bash` 오버레이로 참조한다.
-2. **신규 실험·확장**: `feat/isaac-sim`에서 먼저 빠르게 프로토타이핑하고 검증한다(필요 시 일시적 래핑/확장 허용).
-3. **원본 `upstream/cobot2` PR**: 실기 적용 또는 Sim-to-Real 개선이 준비되면 Isaac Sim 전용 파일을 제외한 **깔끔한 브랜치로 분리**해 `run9988969-pixel/cobot2`에 PR한다(`main`은 `upstream/main` 동기화용으로 깨끗하게 유지).
-4. **`common_ros_ws` 승격(PR / `cherry-pick`)**: 2곳 이상에서 재사용 가치가 확인되고, 로봇/그리퍼/IP 하드코딩이 없으며, Layer 1(ROS 비의존) + 단위 테스트(`colcon test`)를 만족하면 `common_ros_ws/main`으로 승격한다.
+`upstream/feat/robot-tasks-share` (표준 ROS 2 패키지 5종)와 `common_ros_ws` (`tools/isaac_sim`, `universal_seg_tools`, `robot_safety_filter`, `robot_skill_interfaces`, `robot_scenario_manager`, `lerobot_ros2_policy`)를 공식 베이스로 통합한 **Isaac Sim 5.1.0 ↔ `cobot2` 드롭인 인터페이스 계약**입니다.
 
 ---
 
-## 2. 실행 환경 및 프로세스(ABI) 경계
+## 1. 3개 계층 역할 분담 및 재사용 원칙
 
-집 데스크탑(`jsb-Ubuntuu`, RTX 5070 12GB) 기준 검증된 환경입니다.
+| 계층 / 소스 | 공식 자산 | `cobot2_isaac` (`feat/isaac-sim`) 활용 방식 |
+|---|---|---|
+| **`upstream/cobot2`** (`feat/robot-tasks-share`, 머지 완료) | `cobot2_msgs`, `cobot2_perception`, `cobot2_control`, `cobot2_hmi`, `cobot2_sim` | **수정 없이 그대로 실행.** `cobot2_sim`의 `gz_rg2_bridge_node`와 `gz_ft_and_button_bridge`까지 `/sim/*` 토픽을 맞춰 직접 재사용 |
+| **`common_ros_ws`** (`main` `63b6ece` / `sim/m0609` `72e5725`) | `tools/isaac_sim` (USD 빌더 + 양방향 VLA 브리지), `universal_seg_tools`, `robot_safety_filter`, `robot_skill_interfaces`, `robot_scenario_manager`, `lerobot_ros2_policy` | USD 빌드(`build_robot_usd.sh`), 인식(`seg_node`/`mask_to_3d_node`), 관절 안전 필터, VLA/DL 추론 서버를 **오버레이로 참조** |
+| **`cobot2_isaac` 고유 구현** | `sim/` (Isaac Sim 5.1.0 씬·물리·센서), `isaac_dsr_controller_node` (Py 3.12), `eval/`, `data_gen/` | Gazebo 자리만 Isaac Sim으로 교체해 **알고리즘 트랙(`cobot2_control`)**과 **DL/VLA 트랙(`lerobot_ros2_policy`)**을 동일 씬에서 구동 |
 
-| 경계 | 런타임 | Python | NumPy | 비고 |
+### `universal_seg_tools` 오버레이 주의
+- `upstream/feat/robot-tasks-share`에는 `src/universal_seg_tools` 벤더 스냅샷이 포함되어 있으나, 로컬 데스크탑에서는 `common_ros_ws` 최신 버전(3-way `mask_filter`, `track_id`, 런타임 `SetParameters`)을 우선 사용합니다.
+- 빌드 시 `--packages-select cobot2_msgs cobot2_perception cobot2_control cobot2_hmi cobot2_sim`로 선택 빌드하고 `common_ros_ws/install/setup.bash`를 먼저 `source`합니다 (`cobot2_sim`은 `gz_rg2_bridge_node`·`gz_ft_and_button_bridge` 재사용을 위해 포함).
+
+---
+
+## 2. 실행 환경 및 ABI 경계 (Python 3.11 vs 3.12)
+
+| 프로세스 | 런타임 | Python | NumPy | 비고 |
 |---|---|---|---|---|
-| **Isaac Sim 5.1.0** (`~/isaacsim/python.sh`) | `isaacsim.ros2.bridge` (`jazzy/lib`) | **3.11.13** | Isaac 내장 | `omni.*`, `pxr.*` 코드는 여기 안에만 격리 |
-| **ROS 2 Jazzy + ML 노드** (`common_ros_ws/.venv`) | `/opt/ros/jazzy` + `~/venvs/yolo` | **3.12.3** | **`1.26.4` (`<2` 고정)** | `torch 2.15.0+cu132`, `ultralytics 8.4.222` |
+| **Isaac Sim 5.1.0** (`$ISAACSIM_ROOT/python.sh`) | `isaacsim.ros2.bridge` (`jazzy/lib`) | **3.11.13** | Isaac 내장 | `omni.*`, `pxr.*`, `SingleArticulation` 격리 |
+| **ROS 2 Jazzy + `cobot2_*` + `common_ros_ws`** | `/opt/ros/jazzy` + `doosan_ws` + `common_ros_ws` | **3.12.3** | **`1.26.4` (`<2`)** | ML 노드는 터미널에서 venv 활성화 + `PYTHONPATH` 적용 (`common_ros_ws` 표준 규약) |
 
-> **절대 규칙**: Python 3.11(Isaac Sim)과 Python 3.12(ROS 2 Jazzy / `.venv`) ABI가 다르므로, **`omni.*` 모듈을 ROS 2 패키지에 직접 import하지 않고 ROS 2 토픽 / TF2로만 통신**한다.
-
-### 네트워크 / DDS 설정 기준
-| 호스트 | `ROS_DISTRO` | `ROS_DOMAIN_ID` | `RMW_IMPLEMENTATION` |
-|---|---|---|---|
-| 집 데스크탑 (`jsb-Ubuntuu`) | `jazzy` | `122` | `rmw_fastrtps_cpp` |
-| 노트북 (`ThinkBook`) | `jazzy` | `4` | `rmw_cyclonedds_cpp` |
-
-데스크탑 단독 시뮬레이션 시 `ROS_DOMAIN_ID=122`, `rmw_fastrtps_cpp`를 기본값으로 유지한다.
+- **절대 규칙**: `omni.*`를 ROS 2 패키지에 import하지 않고 **ROS 2 토픽/서비스/액션/TF2로만 통신**한다.
+- **USD Stage 오염 금지**: 실행 루프 중 USD `DriveAPI.targetPosition`을 덮어쓰지 않고 `SingleArticulation` + `ArticulationAction`으로 제어한다. `Stop → Play` 시 컨트롤러 명령 버퍼만 플러시한다.
 
 ---
 
-## 3. 3단계 절단점 (Cut Points)과 연동 구조
-
-`common_ros_ws`의 `docs/perception_to_grasp_interface.md` 규약을 그대로 채택해 원하는 지점에서 끊어 붙인다.
+## 3. 2-트랙 통합 아키텍처 (알고리즘 트랙 + VLA/DL 트랙)
 
 ```text
-[Isaac Sim 5.1.0 (Py 3.11): M0609 + RG2 + D435i]
-   ├─ /camera/color/image_raw
-   ├─ /camera/aligned_depth_to_color/image_raw
-   ├─ /camera/color/camera_info
-   ├─ /tf (base_link → ... → tool0 → camera_color_optical_frame)
-   ├─ /clock
-   └─ /dsr01/joint_states (Phase 1 추가)
-         │
-         ▼
-[Stage 1] common_ros_ws: seg_node (YOLOE / FastSAM)
-   ├─ seg/label_map    (Image, 16UC1: 0=배경, 1..N=instance_id)
-   ├─ seg/detections   (Detection2DArray: det.id == instance_id)
-   └─ seg/overlay      (Image, bgr8, 선택)
-         │  ◄── 절단점 A: 시선 (u,v) → label_map[v,u] 선택 / 전체 깊이 역투영 필요 시
-         ▼
-[Stage 2] common_ros_ws: mask_to_3d_node
-   ├─ seg/target_cloud   (PointCloud2, optical frame [m])
-   └─ seg/detections_3d  (Detection3DArray, optical frame [m])
-         │  ◄── 절단점 B: cobot2 파지 알고리즘(pca_2d / GR-ConvNet / measurer / 미래 DL) 연결
-         ▼
-[Stage 3] cobot2_isaac / cobot2 파지 선택 & 실행
-   ├─ /selected_object  (std_msgs/String JSON — cobot2 실기 호환 포맷)
-   ├─ grasp/pose        (PoseStamped, base_link [m] — 표준 확장 포맷)
-   └─ RobotDriver 어댑터 (실기: dsr_msgs2 + RG2 Modbus ↔ Sim: IsaacSimDriver)
+                       ┌────────────────────────────────────────────────────┐
+                       │    Isaac Sim 5.1.0 (Py 3.11, SingleArticulation)   │
+                       │  cobot2_assistive_room (Z=0.099m, 9종 물체, 스위치) │
+                       └──────────┬─────────────────────────────┬───────────┘
+         [공통 센서/TF/조인트]     │                             │ [VLA/DL 트랙]
+   /camera/*, /tf, /clock         │                             │ /vla/camera/*, /vla/joint_*
+   /dsr01/joint_states            │                             │ /vla/sim/control
+   /sim/rg2/joint_states          │                             ▼
+   /sim/wrist_wrench              │              common_ros_ws:
+   /sim/switch_panel/joint_states │                robot_safety_filter
+         │                        │                lerobot_ros2_policy (ExecuteSkill)
+         ▼                        │                robot_scenario_manager (RunScenario)
+  ┌──────────────────────────┐    │
+  │  하위 브리지 (Py 3.12)    │    │
+  │  1. isaac_dsr_controller │◄───┘ (/sim/robot/joint_cmd)
+  │     → /dsr01/dsr_controller2/* (10개 서비스)
+  │     → /rt_topic/* (4개 상태 토픽, 50~100Hz)
+  │  2. gz_rg2_bridge_node   │ (cobot2_sim 그대로 재사용!)
+  │     → /onrobot/gripper_cmd, /onrobot/status (스톨 파지 판정)
+  │  3. gz_ft_and_button     │ (cobot2_sim 그대로 재사용!)
+  │     → /rt_topic/external_tcp_force, /sim/button_events, aligned camera_info
+  └────────────┬─────────────┘
+               ▼ (실기와 100% 동일한 ROS 2 계약)
+  ┌──────────────────────────────────────────────────────────┐
+  │  cobot2_perception (grasp_estimator_node, urdf_self_filter)
+  │  cobot2_control    (task_executor_node, robot_tasks, bag_recorder)
+  │  cobot2_hmi        (PyQt 운영·디버그 HMI 콘솔)
+  └──────────────────────────────────────────────────────────┘
 ```
 
-### `cobot2` 브랜치별 연동 매핑
-| 원본 브랜치 | Isaac Sim에서 제공하는 것 | 재사용하는 로직 |
+---
+
+## 4. `cobot2_control` · `cobot2_perception` 드롭인 하위 계약표 (소스 코드 검증 완료)
+
+Isaac Sim이 아래 4개 표면만 맞추면 **`cobot2_perception`, `cobot2_control`, `cobot2_hmi`, `gz_rg2_bridge_node`, `gz_ft_and_button_bridge`가 수정 없이 그대로 동작**합니다.
+
+### 4.1 센서 · TF · 시뮬레이션 클록 (Isaac Sim → ROS 2)
+| 토픽 | 타입 | Frame ID / 규약 |
 |---|---|---|
-| `feat/modular-grasp` | D435i RGB/Depth/Info, TF, `IsaacSimDriver`(TCP+RG2) | `recognizer`, `measurer`, `grasp_select`, `grconvnet`, `pca_2d` |
-| `feat/robot-scan` | 17자세 스윕 실행, `/dsr01/joint_states`, `/tf`, GT `T_tcp_camera` | `scan_record.py`, `build_map.py` (Open3D TSDF) |
-| `feat/eye-tracking` / `camera-calibration` | 초기엔 가상 시선 `gaze_mock` → 이후 실기 웹캠 UniGaze-B 입력 | 3D 시선 벡터(`gv_eval`) → TSDF/장면 레이캐스팅 |
+| `/camera/color/image_raw` | `sensor_msgs/Image` | `camera_color_optical_frame`, `rgb8`, `640×480` |
+| `/camera/aligned_depth_to_color/image_raw` | `sensor_msgs/Image` | `camera_color_optical_frame`, `32FC1 [m]` (또는 `16UC1 [mm]`) |
+| `/camera/color/camera_info` | `sensor_msgs/CameraInfo` | `camera_color_optical_frame` (`gz_ft_and_button_bridge`가 `/camera/aligned_depth_to_color/camera_info`로 자동 미러링) |
+| `/tf` | `tf2_msgs/TFMessage` | `base_link → link_1..6 → tool0 → camera_color_optical_frame` + `rg2_*` 링크 (`urdf_self_filter` 필수) |
+| `/clock` | `rosgraph_msgs/Clock` | `use_sim_time:=true` 동기화 및 `Stop → Play` 시간 역행 감지 |
+| `/dsr01/joint_states` | `sensor_msgs/JointState` | `joint_1..6` `[rad]` (및 velocity) |
 
----
-
-## 4. 토픽 · TF · 단위 계약표
-
-### 4.1 센서 및 시뮬레이션 상태 (Isaac Sim → ROS 2)
-
-| 토픽 | 메시지 타입 | Frame ID | 단위/인코딩 | 상태 |
-|---|---|---|---|---|
-| `/camera/color/image_raw` | `sensor_msgs/Image` | `camera_color_optical_frame` | `rgb8` (`640×480`) | **검증 완료** (`sim/m0609`) |
-| `/camera/aligned_depth_to_color/image_raw` | `sensor_msgs/Image` | `camera_color_optical_frame` | **`32FC1` `[m]`** *(주의 5.1 참고)* | **검증 완료** (`sim/m0609`) |
-| `/camera/color/camera_info` | `sensor_msgs/CameraInfo` | `camera_color_optical_frame` | D435i 근사 (`~69.4°` HFOV) | **검증 완료** (`sim/m0609`) |
-| `/overview/image_raw` | `sensor_msgs/Image` | `overview_cam` | `rgb8` (`640×480`, 관전/디버그) | **검증 완료** (`sim/m0609`) |
-| `/tf` | `tf2_msgs/TFMessage` | `base_link` 기준 26 frames | `[m]`, quaternion | **검증 완료** (`sim/m0609`) |
-| `/clock` | `rosgraph_msgs/Clock` | - | 시뮬레이션 시각 | **검증 완료** (`sim/m0609`) |
-| `/dsr01/joint_states` | `sensor_msgs/JointState` | `base_link` | `joint_1..6` `[rad]` + RG2 조인트 | Phase 1 추가 예정 |
-
-### 4.2 인식 · 3D 복원 (`common_ros_ws` `universal_seg_tools`)
-
-상대 토픽으로 정의되며 Launch에서 `namespace`와 입력 토픽을 리매핑해 연결한다.
-
-| 방향 | 토픽 | 메시지 타입 | 단위/규약 |
+### 4.2 RG2 물리 그리퍼 브리지 (`gz_rg2_bridge_node` 직접 재사용)
+| 방향 | 토픽 | 타입 | 비고 |
 |---|---|---|---|
-| 입력 | `image` → `/camera/color/image_raw` | `Image` / `CompressedImage` | Sim: `image_transport:=raw`, 실기 Wi-Fi: `compressed` |
-| 입력 | `depth/image_rect_raw` → `/camera/aligned_depth_to_color/image_raw` | `Image` (`16UC1` or `32FC1`) | 내부에서 `[m]` 통일 |
-| 입력 | `depth/camera_info` → `/camera/color/camera_info` | `CameraInfo` | `fx, fy, cx, cy` |
-| 입력(선택) | `seg/target_uv` | `geometry_msgs/PointStamped` | `point.x=u`, `point.y=v` (`point_uv` 모드) |
-| 출력 | `seg/label_map` | `Image` (`16UC1`) | `0`=배경, `1..N`=instance_id |
-| 출력 | `seg/detections` | `vision_msgs/Detection2DArray` | `det.id == instance_id` |
-| 출력 | `seg/target_cloud` | `sensor_msgs/PointCloud2` | `x,y,z`, `camera_color_optical_frame`, **`[m]`** |
-| 출력(선택) | `seg/detections_3d` | `vision_msgs/Detection3DArray` | `camera_color_optical_frame`, **`[m]`** |
+| Isaac → `gz_rg2_bridge` | `/sim/rg2/joint_states` | `sensor_msgs/JointState` | `rg2_finger_joint`, `rg2_right_outer_knuckle_joint` 등 6축 실제 위치/속도 |
+| `gz_rg2_bridge` → Isaac | `/sim/rg2/<joint_name>/cmd_pos` | `std_msgs/Float64` | 6개 mimic 조인트 목표 각도 `[rad]` (`rg2_finger_joint` 등) |
+| `gz_rg2_bridge` → `cobot2_control` | `/onrobot/gripper_cmd`, `/onrobot/sendCommand`, `/onrobot/status`, `/onrobot_joint_states` | `GripperCommand`, `SetCommand`, `OnRobotRGInput`, `JointState` | **이미 구현 완료 — 수정 불필요** (`stall_gap_rad=0.035` 실물리 스톨 파지 판정) |
 
-### 4.3 파지 · 시선 · 로봇 제어 (`cobot2_isaac` 확장 계약)
-
-| 토픽 | 메시지 타입 | 좌표계 / 단위 | 설명 |
+### 4.3 F/T 외력 · 스위치 패널 브리지 (`gz_ft_and_button_bridge` 직접 재사용)
+| 방향 | 토픽 | 타입 | 비고 |
 |---|---|---|---|
-| `/selected_object` | `std_msgs/String` (JSON) | 카메라 `[mm]`, 각도 `[deg]` | `cobot2` 기존 포맷(`name, stamp, visible, camera_mm, height_mm, width_mm, side_mm, angle_deg`) 호환 유지 |
-| `/grasp/pose` | `geometry_msgs/PoseStamped` | `base_link`, **`[m]`** | 표준 파지 포즈 (TCP `+Z` 하향, `doosan_z` 규약) |
-| `/grasp/meta` | `std_msgs/String` (JSON) | `[m]`, `[deg]` | `method, score, width_m, yaw_deg, is_valid, reason` |
-| `/gaze/ray` *(Phase 3)* | `geometry_msgs/PoseStamped` 또는 커스텀 JSON (`origin_m, dir_unit, frame_id, confidence`) | `base_link` 또는 `user_cam_frame`, **`[m]`** | 가상 시선(`gaze_mock`)과 실기 `UniGaze-B`가 공유하는 단일 시선 계약 |
-| `/sim/robot/joint_cmd` *(Phase 1)* | `sensor_msgs/JointState` | `joint_1..6` `[rad]` | Isaac Sim Articulation 드라이브 명령 |
-| `/sim/robot/tcp_cmd` *(Phase 1)* | `geometry_msgs/PoseStamped` | `base_link`, `[m]` | IK 기반 TCP 이동 명령 (`IsaacSimDriver` 내부 사용) |
-| `/sim/gripper/cmd` *(Phase 1)* | `std_msgs/Float32` | 폭 `[m]` (`0.0 ~ 0.110`) | RG2 그리퍼 개폐 명령 (최대 파지 유효 폭 `0.095 m`) |
-| `/sim/gripper/width` *(Phase 1)* | `std_msgs/Float32` | 폭 `[m]` | 현재 RG2 개방 폭 피드백 (파지 성공 판정용) |
-| `/scan_log/marker` *(Phase 2)* | `std_msgs/String` | - | `robot-scan` 스윕 구간 마커(`move_start`, `arrived`, `photo_done`) 호환 |
+| Isaac → `gz_ft_and_button` | `/sim/wrist_wrench` | `geometry_msgs/WrenchStamped` | `tool0` 기준 6축 힘/토크 (`auto_register_tcp:=false`로 실행) |
+| Isaac → `gz_ft_and_button` | `/sim/switch_panel/joint_states` | `sensor_msgs/JointState` | `call_button_joint`, `lamp_switch_joint` 변위 `[m]` (`>= 4 mm` 눌림 감지) |
+| `gz_ft_and_button` → `cobot2_control` | `/rt_topic/external_tcp_force`, `/sim/button_events`, `/sim/tare_ft` | `Float64MultiArray`, `ButtonEvent`, `Trigger` | **이미 구현 완료 — 수정 불필요** |
+
+### 4.4 Doosan M0609 컨트롤러 계약 (`isaac_dsr_controller_node` 구현 대상)
+`m0609_arm.py`가 호출하는 **정확히 10개 `dsr_msgs2` 서비스 + 4개 `/rt_topic/*` 토픽**을 제공합니다(`external_tcp_force`는 4.3에서 제공).
+
+- **서비스 (`/dsr01/dsr_controller2/...`)**:
+  - `motion/move_line` (`MoveLine`), `motion/move_joint` (`MoveJoint`), `motion/move_stop` (`MoveStop`), `motion/check_motion` (`CheckMotion`)
+  - `aux_control/get_current_posx` (`GetCurrentPosx`), `aux_control/get_current_posj` (`GetCurrentPosj`), `aux_control/get_tool_force` (`GetToolForce`)
+  - `tcp/get_current_tcp` (`GetCurrentTcp` → `"GripperDA_v2"`, `TCP Z = 222.0 mm`)
+  - `system/get_robot_mode` (`GetRobotMode` → AUTO=1), `system/get_robot_state` (`GetRobotState` → STANDBY=1 / MOVING=2)
+- **RT 상태 토픽 (`std_msgs/Float64MultiArray`, 50~100 Hz)**:
+  - `/rt_topic/actual_tcp_position` (`[x_mm, y_mm, z_mm, rx_deg, ry_deg, rz_deg]`, Doosan ZYZ Euler)
+  - `/rt_topic/actual_tcp_velocity` (`[vx, vy, vz, wx, wy, wz]`)
+  - `/rt_topic/actual_joint_position` (`[j1..j6]` `[deg]`)
+  - `/rt_topic/robot_state` (`[1.0]` standby / `[2.0]` moving)
+- **하위 Isaac Sim 연결**:
+  - 출력: `/sim/robot/joint_cmd` (`sensor_msgs/JointState`, `joint_1..6` `[rad]`) — 필요 시 `common_ros_ws` `robot_safety_filter` 경유
+  - 입력: `/dsr01/joint_states` (`JointState`)
 
 ---
 
-## 5. Sim ↔ 실기 정합 시 주의사항 (실제 검증 기반)
+## 5. 좌표계 · 작업대 정합 주의사항
 
-1. **Depth 인코딩 및 단위 불일치 (중요)**
-   - 실기 RealSense D435i: `16UC1` (`[mm]`) — `cobot2`의 `measurer.py`는 입력 Depth가 `mm`라고 가정.
-   - Isaac Sim `ROS2CameraHelper(type="depth")`: `32FC1` (`[m]`).
-   - 대응:
-     - `common_ros_ws`의 `mask_to_3d_node`는 `16UC1`/`32FC1` 모두 자동 처리하므로 그대로 사용.
-     - `cobot2`의 `measurer.py` / `live_grasp.py`를 Sim에 직접 연결할 때는 어댑터에서 `32FC1 [m] → float [mm]` 변환 (`* 1000.0`, `nan/inf → 0`)을 반드시 수행.
-2. **압축 토픽 vs Raw 토픽**
-   - `cobot2` `feat/modular-grasp` 기본값은 `USE_COMPRESSED = True` (`/compressed`, `/compressedDepth`).
-   - Isaac Sim ROS 2 Bridge는 raw `Image`를 발행하므로 Sim 실행 시 `USE_COMPRESSED = False` 또는 `image_transport:=raw` 사용.
-3. **손목 카메라(`D435iCam`) 물리 오프셋**
-   - `my_m0609_rg2_camera.urdf.xacro` 임포트 시 반드시 `merge_fixed_joints=False`로 두어 `camera_color_optical_frame` 유지.
-   - `d435.dae` 하우징(`z <= +0.004 m`) 가림 방지를 위해 `camera_color_optical_frame` 기준 `+Z +0.015 m` 전방 오프셋 및 `clippingRange=(0.01, 20.0)` 적용(실측 Depth `0.232 m` vs 기하 높이 `0.233 m` 일치 확인).
-   - `robot-scan` 보정 검증 시 이 `+0.015 m` 오프셋을 포함한 **정확한 GT `T_tcp_camera`**를 기준값으로 기록.
-4. **TCP 좌표축 규약 (`doosan_z`)**
-   - M0609 + RG2 기준: 접근 축 `+Z_tcp` = 월드 `[0, 0, -1]`, 조(jaw) 닫힘 축 `+Y_tcp`, `+X_tcp = Y × Z`.
-   - `pca_2d/grasp_2d_pca.py` 기본값(`tool_convention="doosan_z"`, `max_gripper_open_m=0.095`)과 일치.
-5. **작업대 평면(`floor_z`) 확보 방식**
-   - `mask_to_3d_node`는 객체 점군(`seg/target_cloud`)만 발행하므로, `floor_z`가 필요한 파지 알고리즘은 다음 중 하나를 선택:
-     - (Sim/고정 작업대) `base_link` 기준 알려진 `floor_z` 설정값 사용
-     - (실기 호환/동적 작업대) 전체 깊이맵 역투영(`depth_to_points_3d(mask=None, stride=4)`)으로 `find_table` 수행
-6. **QoS 호환성**
-   - Isaac Sim / RealSense / RViz 간 QoS 불일치를 피하기 위해 `common_ros_ws`의 `use_sensor_qos` 인자를 Launch 설정으로 명시적으로 제어한다.
-
----
-
-## 6. 딥러닝 고도화 대응 플러그인 규약
-
-향후 실기 레포나 시뮬레이션에서 알고리즘(2D PCA, `measurer`)을 딥러닝 모델(GR-ConvNet, Contact-GraspNet, VLA 등)로 교체할 때 상위 노드를 고치지 않기 위해 아래 순수 Python(Layer 1) 인터페이스를 따른다.
-
-- **세그멘테이션**: `universal_seg_tools.backends.base.BaseSegBackend` (`predict(image_bgr) -> List[SegInstance]`) + `register_backend()`
-- **파지 플래너**: `common_ros_ws` 규약과 동일한 `BaseGraspPlanner` (`plan(pts_base | rgbd) -> List[GraspCandidate]`)
-  - 단일 후보(`pca_2d`, `measurer`)와 다중 후보(`GR-ConvNet`, 미래 DL)를 모두 `List[GraspCandidate]`로 통일
-  - `grasp_select` 채점기가 백엔드 종류와 무관하게 최종 파지점을 선택
-- **시선 추정**: `/gaze/ray` 토픽 뒤에 `GazeMock`(Sim) / `UniGaze-B`(실기) / 향후 신규 모델을 교체형으로 배치
+1. **작업대 높이 (`zones.yaml` 정합)**: `src/cobot2_control/config/zones.yaml` 기준 `floor_z_mm = 99.0 mm` (`0.099 m`), `min_z_mm = 95.0 mm`, `lookout_joints_deg = [0, -5, 80, 0, 105, 0]`, `TCP Z = 222.0 mm` (`GripperDA_v2`). Isaac Sim 보조공학 씬의 작업대 윗면도 반드시 **`Z = 0.099 m`**로 맞춘다.
+2. **Doosan ZYZ Euler 규약**: `m0609_arm.py`의 `posx`는 `[x_mm, y_mm, z_mm, A_deg, B_deg, C_deg]` (**intrinsic ZYZ Euler**, `scipy.spatial.transform.Rotation.from_euler("ZYZ", ...)`). `isaac_dsr_controller_node`에서 `M0609Kinematics` 회전 행렬과 정확히 상호 변환한다.
+3. **손목 카메라(`D435iCam`) 오프셋**: `common_ros_ws/tools/isaac_sim` (`sim/m0609/config/m0609_rg2_d435i_usd.yaml`) 기준으로 `+0.015 m` optical Z 오프셋, `merge_fixed_joints=False` 유지.
+4. **외부 노드의 시뮬 상태 반영**: 인식·파지·제어 노드는 시뮬 전용 신호를 모른 채 `/clock` (`use_sim_time:=true`), `/tf`, `/joint_states`, Action 결과로만 동기화한다. `/vla/sim/control`·`/sim/reset`은 평가/데이터 수집 하네스 전용으로 격리한다.

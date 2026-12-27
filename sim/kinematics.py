@@ -110,12 +110,25 @@ class _JointSpec:
 
 
 class M0609Kinematics:
-    """Kinematic chain from base_link -> rg2_base_link -> TCP (+Z_tcp = approach)."""
+    """Kinematic chain from base_link -> end_link -> TCP (+Z_tcp = approach).
 
-    def __init__(self, urdf_path: str | Path, tcp_z_offset_m: float = 0.215):
+    Use end_link="link_6", tcp_z_offset_m=0.222 to match Doosan DRCF GripperDA_v2 TCP
+    (`posx` ZYZ Euler convention used by cobot2_control/m0609_arm.py).
+    Use end_link="rg2_base_link", tcp_z_offset_m=0.215 for direct RG2-aligned doosan_z poses.
+    """
+
+    def __init__(
+        self,
+        urdf_path: str | Path,
+        tcp_z_offset_m: float = 0.215,
+        end_link: str = "rg2_base_link",
+    ):
         self.urdf_path = Path(urdf_path)
         self.tcp_z_offset_m = float(tcp_z_offset_m)
-        self._chain, self._T_rg2_tcp = self._parse_chain(self.urdf_path, self.tcp_z_offset_m)
+        self.end_link = str(end_link)
+        self._chain, self._T_end_tcp = self._parse_chain(
+            self.urdf_path, self.tcp_z_offset_m, self.end_link
+        )
         self._arm_indices = [i for i, j in enumerate(self._chain) if j.joint_type == "revolute"]
         if len(self._arm_indices) != 6:
             raise ValueError(f"Expected 6 revolute arm joints, got {len(self._arm_indices)}")
@@ -123,7 +136,9 @@ class M0609Kinematics:
         self.upper_limits = np.array([self._chain[i].upper for i in self._arm_indices], dtype=np.float64)
 
     @staticmethod
-    def _parse_chain(urdf_path: Path, tcp_z_offset_m: float) -> tuple[list[_JointSpec], np.ndarray]:
+    def _parse_chain(
+        urdf_path: Path, tcp_z_offset_m: float, end_link: str
+    ) -> tuple[list[_JointSpec], np.ndarray]:
         root = ET.parse(urdf_path).getroot()
         by_child: dict[str, tuple[str, _JointSpec]] = {}
         for j in root.findall("joint"):
@@ -149,9 +164,8 @@ class M0609Kinematics:
             )
             by_child[child] = (parent, spec)
 
-        # Walk backwards from rg2_base_link to base_link
         chain: list[_JointSpec] = []
-        cur = "rg2_base_link"
+        cur = end_link
         while cur != "base_link":
             if cur not in by_child:
                 raise RuntimeError(f"Broken URDF chain at link '{cur}' in {urdf_path}")
@@ -160,8 +174,8 @@ class M0609Kinematics:
             cur = parent
         chain.reverse()
 
-        T_rg2_tcp = _make_se3(np.eye(3), np.array([0.0, 0.0, tcp_z_offset_m], dtype=np.float64))
-        return chain, T_rg2_tcp
+        T_end_tcp = _make_se3(np.eye(3), np.array([0.0, 0.0, tcp_z_offset_m], dtype=np.float64))
+        return chain, T_end_tcp
 
     def fk_tcp(self, q_rad: np.ndarray) -> np.ndarray:
         """Return 4x4 SE(3) transform T_base_tcp for 6 arm joint angles [rad]."""
@@ -173,7 +187,7 @@ class M0609Kinematics:
             if spec.joint_type == "revolute":
                 T = T @ _make_se3(_axis_angle_to_rotmat(spec.axis, float(q[qi])), np.zeros(3))
                 qi += 1
-        return T @ self._T_rg2_tcp
+        return T @ self._T_end_tcp
 
     def jacobian_tcp(self, q_rad: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return (T_base_tcp, J_6x6) geometric Jacobian [linear_vel; angular_vel] in base_link."""
@@ -189,7 +203,7 @@ class M0609Kinematics:
                 joint_axes.append(T[:3, :3] @ spec.axis)
                 T = T @ _make_se3(_axis_angle_to_rotmat(spec.axis, float(q[qi])), np.zeros(3))
                 qi += 1
-        T_tcp = T @ self._T_rg2_tcp
+        T_tcp = T @ self._T_end_tcp
         p_tcp = T_tcp[:3, 3]
         J = np.zeros((6, 6), dtype=np.float64)
         for i in range(6):

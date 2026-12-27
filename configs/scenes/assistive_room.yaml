@@ -1,0 +1,180 @@
+# Assistive robotics room scene ported 1:1 from src/cobot2_sim/worlds/cobot2_assistive_room.sdf
+# Aligned with src/cobot2_control/config/zones.yaml (tabletop surface Z = 0.099 m).
+scene:
+  name: assistive_room
+  up_axis: Z
+  meters_per_unit: 1.0
+  robot_pose_preset: lookout
+  floor_z_m: 0.099
+  use_default_tabletop: false
+
+lighting:
+  dome_intensity: 750.0
+  key_intensity: 1400.0
+  key_rotate_xyz_deg: [40.0, 0.0, 30.0]
+
+overview_camera:
+  enabled: true
+  position_m: [1.55, 1.15, 0.98]
+  target_m: [0.40, 0.0, 0.28]
+  width: 640
+  height: 480
+  focal_length_mm: 16.0
+
+# Static architectural & workspace fixtures (exact coordinates from cobot2_assistive_room.sdf)
+static_fixtures:
+  - name: room_floor
+    shape: box
+    size_m: [4.0, 4.0, 0.04]
+    position_m: [0.0, 0.0, -0.62]
+    color_rgb: [0.64, 0.55, 0.46]
+    collider: true
+
+  - name: robot_pedestal
+    shape: box
+    size_m: [0.30, 0.30, 0.60]
+    position_m: [0.0, 0.0, -0.30]
+    color_rgb: [0.30, 0.32, 0.36]
+    collider: true
+
+  - name: room_back_wall
+    shape: box
+    size_m: [0.06, 3.2, 2.1]
+    position_m: [1.35, 0.0, 0.45]
+    color_rgb: [0.90, 0.89, 0.86]
+    collider: false
+
+  # Tabletop top surface Z = 0.084 + 0.015 = 0.099 m (matches zones.yaml floor_z_mm = 99.0)
+  - name: assistive_table
+    shape: box
+    size_m: [0.68, 0.96, 0.030]
+    position_m: [0.48, 0.0, 0.084]
+    color_rgb: [0.80, 0.71, 0.58]
+    collider: true
+
+  - name: tidy_tray
+    shape: box
+    size_m: [0.24, 0.24, 0.006]
+    position_m: [0.410, -0.170, 0.102]
+    color_rgb: [0.36, 0.44, 0.58]
+    collider: true
+
+  - name: coaster_plate
+    shape: cylinder
+    radius_m: 0.065
+    height_m: 0.030
+    position_m: [0.490, 0.285, 0.114]
+    color_rgb: [0.24, 0.65, 0.88]
+    collider: true
+
+  - name: desk_lamp
+    shape: cylinder
+    radius_m: 0.065
+    height_m: 0.030
+    position_m: [0.640, 0.320, 0.114]
+    color_rgb: [0.25, 0.25, 0.28]
+    collider: true
+
+# Spring-loaded physical switch panel (14 mm stroke along -Z, >= 4 mm triggers /sim/button_events)
+switch_panel:
+  enabled: true
+  position_m: [0.255, 0.285, 0.099]
+  housing_size_m: [0.11, 0.17, 0.050]
+  housing_color_rgb: [0.28, 0.30, 0.35]
+  spring_stiffness: 1100.0
+  spring_damping: 12.0
+  stroke_m: 0.014
+  buttons:
+    - joint_name: call_button_joint
+      cap_name: call_button_cap
+      shape: cylinder
+      radius_m: 0.022
+      height_m: 0.022
+      local_pos_m: [0.0, -0.040, 0.060]
+      color_rgb: [0.95, 0.18, 0.18]
+      mass_kg: 0.04
+    - joint_name: lamp_switch_joint
+      cap_name: lamp_switch_cap
+      shape: box
+      size_m: [0.040, 0.040, 0.022]
+      local_pos_m: [0.0, 0.040, 0.060]
+      color_rgb: [0.18, 0.84, 0.34]
+      mass_kg: 0.04
+
+# 9 everyday graspable objects (exact coordinates/sizes from cobot2_assistive_room.sdf)
+objects:
+  - name: mug
+    shape: cylinder
+    radius_m: 0.031
+    height_m: 0.088
+    position_m: [0.365, 0.085, 0.143]
+    yaw_deg: 17.2
+    color_rgb: [0.96, 0.94, 0.90]
+    mass_kg: 0.24
+
+  - name: water_bottle
+    shape: cylinder
+    radius_m: 0.028
+    height_m: 0.120
+    position_m: [0.510, 0.175, 0.159]
+    yaw_deg: 0.0
+    color_rgb: [0.72, 0.90, 0.98]
+    mass_kg: 0.22
+
+  - name: cup
+    shape: cylinder
+    radius_m: 0.029
+    height_m: 0.086
+    position_m: [0.455, -0.045, 0.142]
+    yaw_deg: 0.0
+    color_rgb: [0.98, 0.78, 0.18]
+    mass_kg: 0.15
+
+  - name: remote
+    shape: box
+    size_m: [0.044, 0.135, 0.026]
+    position_m: [0.310, -0.090, 0.112]
+    yaw_deg: -14.3
+    color_rgb: [0.22, 0.22, 0.25]
+    mass_kg: 0.12
+
+  - name: medicine_bottle
+    shape: cylinder
+    radius_m: 0.022
+    height_m: 0.074
+    position_m: [0.295, 0.175, 0.136]
+    yaw_deg: 0.0
+    color_rgb: [0.96, 0.48, 0.12]
+    mass_kg: 0.10
+
+  - name: snack_box
+    shape: box
+    size_m: [0.052, 0.076, 0.064]
+    position_m: [0.555, 0.045, 0.131]
+    yaw_deg: 8.6
+    color_rgb: [0.92, 0.30, 0.24]
+    mass_kg: 0.14
+
+  - name: smartphone
+    shape: box
+    size_m: [0.070, 0.142, 0.016]
+    position_m: [0.460, -0.105, 0.107]
+    yaw_deg: 22.9
+    color_rgb: [0.24, 0.26, 0.30]
+    mass_kg: 0.16
+
+  - name: spoon_tool
+    shape: box
+    size_m: [0.024, 0.160, 0.022]
+    position_m: [0.425, 0.235, 0.110]
+    yaw_deg: 77.3
+    color_rgb: [0.28, 0.72, 0.56]
+    mass_kg: 0.08
+
+  - name: flat_card
+    shape: box
+    size_m: [0.075, 0.110, 0.006]
+    position_m: [0.260, -0.175, 0.102]
+    yaw_deg: 5.7
+    color_rgb: [0.24, 0.62, 0.96]
+    mass_kg: 0.04

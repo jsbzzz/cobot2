@@ -1,22 +1,27 @@
-"""Isaac Sim 5.1.0 tabletop virtual hardware + ROS 2 Jazzy bridge (Doosan M0609 + RG2 + D435i).
+"""Isaac Sim 5.1.0 virtual hardware + ROS 2 Jazzy bridge (Doosan M0609 + RG2 + D435i).
+
+Drop-in hardware contract aligned with `cobot2_sim` (Gazebo) so `gz_rg2_bridge_node`,
+`gz_ft_and_button_bridge`, `cobot2_perception`, `cobot2_control`, and `cobot2_hmi` run
+with ZERO code changes:
+  - Camera/TF/Clock : /camera/color/image_raw, /camera/aligned_depth_to_color/image_raw,
+                      /camera/color/camera_info, /overview/image_raw, /tf, /clock
+  - Arm             : /dsr01/joint_states (pub), /sim/robot/joint_cmd & /sim/robot/tcp_cmd (sub)
+  - RG2 6-axis      : /sim/rg2/joint_states (pub, 50 Hz), /sim/rg2/<joint>/cmd_pos (sub, Float64)
+                      (plus /sim/gripper/cmd & /sim/gripper/width compatibility)
+  - F/T & Switch    : /sim/wrist_wrench (WrenchStamped), /sim/switch_panel/joint_states (JointState)
 
 Design boundaries (Sim-to-Real 3-layer separation):
-  1. USD Stage     : Read-only initial blueprint. Static drive gains (stiffness/damping/maxForce)
-                     are configured ONCE before timeline.play(); target positions are never written
-                     back to USD during the simulation loop.
-  2. PhysX Runtime : Joint control uses SingleArticulation + ArticulationAction tensor writes,
-                     so GUI Stop cleanly rewinds the stage to its pristine initial state.
-  3. Controller    : Timeline Stop -> Play emulates a robot controller reboot (re-initializes the
-                     PhysX articulation view and clears queued command buffers). Task-level FSM
-                     (place-back, return-home, retries) lives strictly in external ROS 2 nodes.
-
-Runs under Isaac Sim Python 3.11 via:
-  ./scripts/run_sim.sh sim/run_tabletop_sim.py --scene configs/scenes/tabletop_default.yaml
+  1. USD Stage     : Read-only initial blueprint. Static drive gains and initial targets are set
+                     ONCE before timeline.play(); runtime never overwrites USD attributes.
+  2. PhysX Runtime : Joint control uses SingleArticulation + ArticulationAction tensor writes.
+  3. Controller    : Timeline Stop -> Play emulates a controller reboot (re-binds PhysX view &
+                     flushes command buffer). Task FSM lives strictly in external ROS 2 nodes.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import math
 import time
@@ -24,13 +29,20 @@ from pathlib import Path
 
 import numpy as np
 
-from sim.kinematics import ARM_JOINTS, M0609Kinematics, rg2_joint_to_width, width_to_rg2_joints
+from sim.kinematics import (
+    ARM_JOINTS,
+    M0609Kinematics,
+    RG2_MIMIC_MAP,
+    rg2_joint_to_width,
+    width_to_rg2_joints,
+)
 from sim.world_builder import build_tabletop_world, load_yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ROBOT_CFG = REPO_ROOT / "configs" / "robot" / "m0609_rg2_d435i.yaml"
-DEFAULT_SCENE_CFG = REPO_ROOT / "configs" / "scenes" / "tabletop_default.yaml"
+DEFAULT_SCENE_CFG = REPO_ROOT / "configs" / "scenes" / "assistive_room.yaml"
 DEFAULT_URDF = REPO_ROOT / "assets" / "m0609_rg2_d435i.urdf"
+RG2_JOINT_NAMES = tuple(RG2_MIMIC_MAP.keys())
 
 
 def parse_args() -> argparse.Namespace:
@@ -60,26 +72,22 @@ def _configure_static_drive_gains(
     stage,
     arm_stiffness: float,
     arm_damping: float,
-    rg2_stiffness: float = 400.0,
-    rg2_damping: float = 40.0,
-    rg2_max_force: float = 50.0,
+    rg2_stiffness: float = 6.0,
+    rg2_damping: float = 1.0,
+    rg2_max_force: float = 0.20,  # 6 mimic joints * 0.20 N*m -> ~14 N grip (safe below 20 N lift threshold, 7x mug weight)
 ) -> None:
-    """Configure static USD angular drive gains ONCE before simulation starts.
-
-    Does NOT write runtime targetPosition back to USD, keeping the stage blueprint clean.
-    """
+    """Configure static USD angular drive gains ONCE before simulation starts."""
     from pxr import UsdPhysics
 
     arm_names = set(ARM_JOINTS)
-    rg2_names = set(width_to_rg2_joints(0.08).keys())
+    rg2_names = set(RG2_JOINT_NAMES)
     for prim in stage.Traverse():
         name = prim.GetName()
+        # Always override arm drive gains from robot config so stiff industrial PD tracking holds < 1 mm under gravity.
         if name in arm_names:
             drive = UsdPhysics.DriveAPI.Get(prim, "angular") or UsdPhysics.DriveAPI.Apply(prim, "angular")
-            if drive.GetStiffnessAttr().Get() in (None, 0.0):
-                drive.CreateStiffnessAttr(float(arm_stiffness))
-            if drive.GetDampingAttr().Get() in (None, 0.0):
-                drive.CreateDampingAttr(float(arm_damping))
+            drive.CreateStiffnessAttr(float(arm_stiffness))
+            drive.CreateDampingAttr(float(arm_damping))
         elif name in rg2_names:
             drive = UsdPhysics.DriveAPI.Get(prim, "angular") or UsdPhysics.DriveAPI.Apply(prim, "angular")
             drive.CreateStiffnessAttr(float(rg2_stiffness))
@@ -125,10 +133,10 @@ def main() -> int:
 
     # Import Isaac Sim's bundled Py 3.11 rclpy after enabling isaacsim.ros2.bridge
     import rclpy
-    from geometry_msgs.msg import PoseStamped
+    from geometry_msgs.msg import PoseStamped, WrenchStamped
     from rclpy.node import Node
     from sensor_msgs.msg import JointState
-    from std_msgs.msg import Float32, String
+    from std_msgs.msg import Float32, Float64, String
 
     usd_ctx = omni.usd.get_context()
     usd_ctx.new_stage()
@@ -138,12 +146,13 @@ def main() -> int:
     simulation_app.update()
 
     # Initial pose values (set once on USD blueprint + used to flush controller buffer on reboot)
-    preset_name = args.pose or scene_cfg["scene"].get("robot_pose_preset", "tabletop_ready")
+    preset_name = args.pose or scene_cfg["scene"].get("robot_pose_preset", "lookout")
     init_pose_deg = dict(robot_cfg["robot"]["poses_deg"][preset_name])
     init_q_rad = np.array([math.radians(init_pose_deg[j]) for j in ARM_JOINTS], dtype=np.float64)
     init_gripper_w = float(robot_cfg["gripper"]["max_open_width_m"])
-    init_rg2_rad = width_to_rg2_joints(init_gripper_w)
-    init_rg2_deg = {k: math.degrees(v) for k, v in init_rg2_rad.items()}
+    init_rg2_map = width_to_rg2_joints(init_gripper_w)
+    init_rg2_q = np.array([init_rg2_map[n] for n in RG2_JOINT_NAMES], dtype=np.float64)
+    init_rg2_deg = {k: math.degrees(v) for k, v in init_rg2_map.items()}
 
     drives = robot_cfg["robot"]["drive_defaults"]
     _configure_static_drive_gains(stage, drives["stiffness"], drives["damping"])
@@ -164,19 +173,23 @@ def main() -> int:
         ("TFPub", "isaacsim.ros2.bridge.ROS2PublishTransformTree"),
         ("JointPub", "isaacsim.ros2.bridge.ROS2PublishJointState"),
     ]
+    # Exact ROS optical frame matching D435iCam's +optical_z_offset_m forward shift
+    optical_z_offset_m = float(cam_cfg.get("optical_z_offset_m", 0.015))
+    cam_optical_frame = "d435i_optical_frame" if abs(optical_z_offset_m) > 1e-6 else cam_cfg["frame_id"]
+
     set_values = [
         ("WristRP.inputs:cameraPrim", [Sdf.Path(world["wrist_cam_path"])]),
         ("WristRP.inputs:width", int(cam_cfg["width"])),
         ("WristRP.inputs:height", int(cam_cfg["height"])),
         ("WristRP.inputs:enabled", True),
         ("RgbHelper.inputs:topicName", topics["rgb"]),
-        ("RgbHelper.inputs:frameId", cam_cfg["frame_id"]),
+        ("RgbHelper.inputs:frameId", cam_optical_frame),
         ("RgbHelper.inputs:type", "rgb"),
         ("DepthHelper.inputs:topicName", topics["depth"]),
-        ("DepthHelper.inputs:frameId", cam_cfg["frame_id"]),
+        ("DepthHelper.inputs:frameId", cam_optical_frame),
         ("DepthHelper.inputs:type", "depth"),
         ("CamInfoHelper.inputs:topicName", topics["camera_info"]),
-        ("CamInfoHelper.inputs:frameId", cam_cfg["frame_id"]),
+        ("CamInfoHelper.inputs:frameId", cam_optical_frame),
         ("TFPub.inputs:targetPrims", [Sdf.Path(world["robot_root_path"])]),
         ("TFPub.inputs:topicName", topics["tf"]),
         ("JointPub.inputs:targetPrim", [Sdf.Path(world["robot_root_path"])]),
@@ -223,7 +236,6 @@ def main() -> int:
         {keys.CREATE_NODES: create_nodes, keys.SET_VALUES: set_values, keys.CONNECT: connect},
     )
 
-    # Lightweight rclpy virtual controller node (no task FSM logic here)
     rclpy.init()
 
     class SimBridgeNode(Node):
@@ -231,45 +243,51 @@ def main() -> int:
             super().__init__("cobot2_isaac_bridge")
             self.arm_target_rad = init_q_rad.copy()
             self.measured_q_rad = init_q_rad.copy()
-            self.measured_rg2_rad = init_rg2_rad["rg2_finger_joint"]
-            self.gripper_target_w = init_gripper_w
-            self.gripper_dirty = False
+            self.rg2_target_rad = init_rg2_q.copy()
+            self.rg2_dirty = False
             self.accept_commands = True
 
+            # Arm commands
             self.create_subscription(JointState, topics["joint_states"], self._on_joint_state, 10)
             self.create_subscription(JointState, topics["sim_joint_cmd"], self._on_joint_cmd, 10)
             self.create_subscription(PoseStamped, topics["sim_tcp_cmd"], self._on_tcp_cmd, 10)
-            self.create_subscription(Float32, topics["sim_gripper_cmd"], self._on_gripper_cmd, 10)
+
+            # RG2 commands: both cobot2_sim/gz_rg2_bridge_node 6-axis Float64 topics AND legacy Float32 width
+            self.create_subscription(Float32, topics["sim_gripper_cmd"], self._on_gripper_width_cmd, 10)
+            for idx, jname in enumerate(RG2_JOINT_NAMES):
+                self.create_subscription(
+                    Float64,
+                    f"/sim/rg2/{jname}/cmd_pos",
+                    lambda msg, i=idx: self._on_rg2_joint_cmd(i, msg),
+                    10,
+                )
+
+            # Outputs consumed by gz_rg2_bridge_node, gz_ft_and_button_bridge, and debug probes
+            self.rg2_js_pub = self.create_publisher(JointState, "/sim/rg2/joint_states", 10)
+            self.wrench_pub = self.create_publisher(WrenchStamped, "/sim/wrist_wrench", 10)
+            self.switch_js_pub = self.create_publisher(JointState, "/sim/switch_panel/joint_states", 10)
             self.width_pub = self.create_publisher(Float32, topics["sim_gripper_width"], 10)
             self.obj_pub = self.create_publisher(String, "/sim/debug/object_poses", 10)
 
         def reset_controller_buffer(self) -> None:
-            """Emulate robot controller reboot on timeline Stop -> Play."""
             self.arm_target_rad = init_q_rad.copy()
             self.measured_q_rad = init_q_rad.copy()
-            self.measured_rg2_rad = init_rg2_rad["rg2_finger_joint"]
-            self.gripper_target_w = init_gripper_w
-            self.gripper_dirty = True
+            self.rg2_target_rad = init_rg2_q.copy()
+            self.rg2_dirty = True
 
         def _on_joint_state(self, msg: JointState):
             by_name = dict(zip(msg.name, msg.position))
             for i, jn in enumerate(ARM_JOINTS):
                 if jn in by_name:
                     self.measured_q_rad[i] = float(by_name[jn])
-            if "rg2_finger_joint" in by_name:
-                self.measured_rg2_rad = float(by_name["rg2_finger_joint"])
 
         def _on_joint_cmd(self, msg: JointState):
             if not self.accept_commands:
                 return
             by_name = dict(zip(msg.name, msg.position))
-            updated = False
             for i, jn in enumerate(ARM_JOINTS):
                 if jn in by_name:
                     self.arm_target_rad[i] = float(by_name[jn])
-                    updated = True
-            if updated:
-                print(f"[CMD] joint_cmd deg={np.round(np.degrees(self.arm_target_rad), 1)}", flush=True)
 
         def _on_tcp_cmd(self, msg: PoseStamped):
             if not self.accept_commands:
@@ -281,51 +299,54 @@ def main() -> int:
             q_sol, pe, re, ok = kin.ik_tcp(p_des, R_des, self.measured_q_rad)
             if ok:
                 self.arm_target_rad = q_sol
-                print(
-                    f"[CMD] tcp_cmd -> pos={np.round(p_des, 3)} OK (err={pe*1000:.2f}mm, {math.degrees(re):.2f}deg)",
-                    flush=True,
-                )
             else:
-                print(
-                    f"[WARN] tcp_cmd IK failed for pos={np.round(p_des, 3)} (err={pe*1000:.1f}mm, {math.degrees(re):.1f}deg)",
-                    flush=True,
-                )
+                print(f"[WARN] tcp_cmd IK failed for pos={np.round(p_des, 3)}", flush=True)
 
-        def _on_gripper_cmd(self, msg: Float32):
+        def _on_gripper_width_cmd(self, msg: Float32):
             if not self.accept_commands:
                 return
-            self.gripper_target_w = float(msg.data)
-            self.gripper_dirty = True
-            print(f"[CMD] gripper_cmd width={self.gripper_target_w*1000:.1f} mm", flush=True)
+            rmap = width_to_rg2_joints(float(msg.data))
+            self.rg2_target_rad = np.array([rmap[n] for n in RG2_JOINT_NAMES], dtype=np.float64)
+            self.rg2_dirty = True
+
+        def _on_rg2_joint_cmd(self, idx: int, msg: Float64):
+            if not self.accept_commands:
+                return
+            self.rg2_target_rad[idx] = float(msg.data)
+            self.rg2_dirty = True
 
     bridge = SimBridgeNode()
     timeline = omni.timeline.get_timeline_interface()
 
-    def init_articulation() -> tuple[SingleArticulation, np.ndarray, list[str], np.ndarray]:
+    def init_articulation():
         """Bind runtime PhysX SingleArticulation handle (must re-run after Stop -> Play)."""
         art = SingleArticulation(prim_path=world["robot_root_path"], name="m0609_rg2")
         art.initialize()
         dof_map = {name: idx for idx, name in enumerate(art.dof_names)}
         arm_indices = np.array([dof_map[j] for j in ARM_JOINTS], dtype=np.int32)
-        rg2_names = list(init_rg2_rad.keys())
-        rg2_indices = np.array([dof_map[j] for j in rg2_names], dtype=np.int32)
-        return art, arm_indices, rg2_names, rg2_indices
+        rg2_indices = np.array([dof_map[j] for j in RG2_JOINT_NAMES], dtype=np.int32)
+        # Look up body index of rg2_base_link (1.0 kg wrist gripper) for clean F/T measurement
+        body_names = list(getattr(art._articulation_view, "body_names", []))
+        if "rg2_base_link" in body_names:
+            wrist_body_idx = body_names.index("rg2_base_link")
+            wrist_frame_id = "rg2_base_link"
+        else:
+            wrist_body_idx = int(dof_map.get("joint_6", arm_indices[-1])) + 1
+            wrist_frame_id = "tool0"
+        return art, arm_indices, rg2_indices, wrist_body_idx, wrist_frame_id
 
-    def apply_initial_physx_state(art, arm_indices, rg2_names, rg2_indices) -> np.ndarray:
-        """Apply pristine startup pose directly to PhysX runtime (leaving USD untouched)."""
-        rg2_q = np.array([init_rg2_rad[n] for n in rg2_names], dtype=np.float64)
+    def apply_initial_physx_state(art, arm_indices, rg2_indices) -> np.ndarray:
         all_idx = np.concatenate([arm_indices, rg2_indices])
-        all_q = np.concatenate([init_q_rad, rg2_q])
+        all_q = np.concatenate([init_q_rad, init_rg2_q])
         art.set_joint_positions(all_q, joint_indices=all_idx)
         art.apply_action(ArticulationAction(joint_positions=all_q, joint_indices=all_idx))
         bridge.reset_controller_buffer()
         return init_q_rad.copy()
 
-    # First Play & PhysX view binding
     timeline.play()
     simulation_app.update()
-    articulation, arm_indices, rg2_names, rg2_indices = init_articulation()
-    cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_names, rg2_indices)
+    articulation, arm_indices, rg2_indices, wrist_body_idx, wrist_frame_id = init_articulation()
+    cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_indices)
 
     for _ in range(90):
         simulation_app.update()
@@ -333,13 +354,15 @@ def main() -> int:
 
     print(
         f"[INFO] SIM_READY scene={scene_cfg['scene']['name']} pose={preset_name} "
-        f"objects={list(world['object_paths'].keys())} control=SingleArticulation",
+        f"floor_z={world['floor_z_m']:.3f}m objects={list(world['object_paths'].keys())} "
+        f"switches={list(world['switch_buttons'].keys())} control=SingleArticulation",
         flush=True,
     )
 
-    max_step_rad = math.radians(1.5)  # Smooth per-tick arm interpolation (~90 deg/s at 60Hz)
+    max_step_rad = math.radians(2.5)  # Allow smooth 50 Hz streamed trajectories without lag
     step_idx = 0
     needs_reinit = False
+    wrench_buf: deque[np.ndarray] = deque(maxlen=7)
     t0 = time.monotonic()
 
     while simulation_app.is_running():
@@ -348,33 +371,29 @@ def main() -> int:
 
         if is_stopped:
             if not needs_reinit:
-                print("[INFO] Timeline STOPPED -> virtual controller powered off (buffer will reset on Play).", flush=True)
+                print("[INFO] Timeline STOPPED -> controller powered off.", flush=True)
                 needs_reinit = True
             bridge.accept_commands = False
-            # Drain any commands sent while stopped so they don't fire on next Play.
             rclpy.spin_once(bridge, timeout_sec=0.0)
             simulation_app.update()
             continue
 
         if is_playing and needs_reinit:
-            # Controller reboot on Stop -> Play: re-bind fresh PhysX view & clear command buffer.
-            print("[INFO] Timeline PLAY after STOP -> re-initializing SingleArticulation & flushing controller buffer.", flush=True)
+            print("[INFO] Timeline PLAY after STOP -> re-initializing SingleArticulation & flushing buffer.", flush=True)
             bridge.accept_commands = False
             simulation_app.update()
-            articulation, arm_indices, rg2_names, rg2_indices = init_articulation()
-            cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_names, rg2_indices)
+            articulation, arm_indices, rg2_indices, wrist_body_idx, wrist_frame_id = init_articulation()
+            cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_indices)
             for _ in range(30):
                 simulation_app.update()
                 rclpy.spin_once(bridge, timeout_sec=0.0)
-            # Clear anything received during warmup too.
             bridge.reset_controller_buffer()
             cmd_q_rad = init_q_rad.copy()
             bridge.accept_commands = True
             needs_reinit = False
-            print("[INFO] SIM_REBOOT_READY (controller buffer clean).", flush=True)
+            print("[INFO] SIM_REBOOT_READY", flush=True)
 
         if not is_playing:
-            # Paused state: keep UI responsive without stepping controller.
             bridge.accept_commands = False
             rclpy.spin_once(bridge, timeout_sec=0.0)
             simulation_app.update()
@@ -383,7 +402,7 @@ def main() -> int:
         bridge.accept_commands = True
         rclpy.spin_once(bridge, timeout_sec=0.0)
 
-        # Smoothly step arm targets via PhysX runtime ArticulationAction (zero USD writes)
+        # Apply arm targets via PhysX runtime ArticulationAction
         delta = bridge.arm_target_rad - cmd_q_rad
         max_d = float(np.max(np.abs(delta)))
         if max_d > 1e-4:
@@ -395,21 +414,70 @@ def main() -> int:
                 ArticulationAction(joint_positions=cmd_q_rad, joint_indices=arm_indices)
             )
 
-        if bridge.gripper_dirty:
-            rg2_map = width_to_rg2_joints(bridge.gripper_target_w)
-            rg2_q = np.array([rg2_map[n] for n in rg2_names], dtype=np.float64)
+        if bridge.rg2_dirty:
             articulation.apply_action(
-                ArticulationAction(joint_positions=rg2_q, joint_indices=rg2_indices)
+                ArticulationAction(joint_positions=bridge.rg2_target_rad, joint_indices=rg2_indices)
             )
-            bridge.gripper_dirty = False
+            bridge.rg2_dirty = False
 
         simulation_app.update()
         step_idx += 1
 
-        if step_idx % 6 == 0:
-            w_msg = Float32()
-            w_msg.data = float(rg2_joint_to_width(bridge.measured_rg2_rad))
-            bridge.width_pub.publish(w_msg)
+        # Sample PhysX wrist reaction force every tick into a 7-tick median buffer to suppress 1-tick solver impulses
+        try:
+            forces = articulation.get_measured_joint_forces()
+            if forces is not None and wrist_body_idx < len(forces):
+                wrench_buf.append(np.asarray(forces[wrist_body_idx][:6], dtype=np.float64))
+        except Exception:
+            pass
+
+        # Publish /sim/rg2/joint_states & /sim/wrist_wrench every 2 ticks
+        if step_idx % 2 == 0:
+            stamp = bridge.get_clock().now().to_msg()
+            rg2_pos = articulation.get_joint_positions(joint_indices=rg2_indices)
+            rg2_vel = articulation.get_joint_velocities(joint_indices=rg2_indices)
+            if rg2_pos is not None:
+                js = JointState()
+                js.header.stamp = stamp
+                js.name = list(RG2_JOINT_NAMES)
+                js.position = [float(v) for v in rg2_pos]
+                js.velocity = [float(v) for v in rg2_vel] if rg2_vel is not None else [0.0] * len(RG2_JOINT_NAMES)
+                bridge.rg2_js_pub.publish(js)
+
+                w_msg = Float32()
+                w_msg.data = float(rg2_joint_to_width(float(rg2_pos[0])))
+                bridge.width_pub.publish(w_msg)
+
+            # Wrist 6-axis wrench from median-filtered PhysX reaction forces on rg2_base_link
+            ws = WrenchStamped()
+            ws.header.stamp = stamp
+            ws.header.frame_id = wrist_frame_id
+            if wrench_buf:
+                f = np.median(np.stack(list(wrench_buf), axis=0), axis=0)
+                ws.wrench.force.x = float(f[0])
+                ws.wrench.force.y = float(f[1])
+                ws.wrench.force.z = float(f[2])
+                ws.wrench.torque.x = float(f[3])
+                ws.wrench.torque.y = float(f[4])
+                ws.wrench.torque.z = float(f[5])
+            bridge.wrench_pub.publish(ws)
+
+        # Publish spring switch panel pressed depths (/sim/switch_panel/joint_states)
+        if step_idx % 3 == 0 and world["switch_buttons"]:
+            xcache = UsdGeom.XformCache()
+            sjs = JointState()
+            sjs.header.stamp = bridge.get_clock().now().to_msg()
+            names, positions = [], []
+            for jname, (cap_path, rest_z) in world["switch_buttons"].items():
+                prim = stage.GetPrimAtPath(cap_path)
+                if prim.IsValid():
+                    cur_z = float(xcache.GetLocalToWorldTransform(prim).ExtractTranslation()[2])
+                    pressed_m = max(0.0, rest_z - cur_z)
+                    names.append(jname)
+                    positions.append(pressed_m)
+            sjs.name = names
+            sjs.position = positions
+            bridge.switch_js_pub.publish(sjs)
 
         if step_idx % 15 == 0 and world["object_paths"]:
             xcache = UsdGeom.XformCache()

@@ -23,8 +23,8 @@ robot:
     - joint_6
 
   drive_defaults:
-    stiffness: 1000.0
-    damping: 100.0
+    stiffness: 12000.0
+    damping: 800.0
 
   # Preset joint angles [deg]
   poses_deg:
@@ -42,6 +42,14 @@ robot:
       joint_3: 90.0
       joint_4: 0.0
       joint_5: 70.0
+      joint_6: 0.0
+    # Matches cobot2_control/config/zones.yaml lookout_joints_deg (TCP Z ~= 297 mm, GripperDA_v2)
+    lookout:
+      joint_1: 0.0
+      joint_2: -5.0
+      joint_3: 80.0
+      joint_4: 0.0
+      joint_5: 105.0
       joint_6: 0.0
     # Tabletop overview pose: TCP at (0.42, 0.0, 0.32) m, wrist cam at z ~= 0.52 m looking straight down
     tabletop_ready:
