@@ -16,28 +16,28 @@
 ```mermaid
 flowchart TD
     subgraph Input["1. 멀티모달 입력 계층"]
-        Speech["음성 ASR (단어별 타임스탬프)<br/>예: '이 컵 저 받침대 위에 올려줘'"]
-        Gaze["시선 추적 모듈 (UniGaze-B)<br/>2D 화면 좌표 / 3D 시선 광선 (1.3°~1.9cm)"]
-        Scene["환경 관측 (D435i RGB-D + TSDF 정적 맵)<br/>3D 객체 인스턴스 · 부위 키포인트"]
-        Tel["로봇 상태 (ArmTelemetry 15~100Hz)<br/>holding_object · active_phase · F/T · RG2 폭"]
+        Speech["음성 ASR (단어별 타임스탬프) · 예: 이 컵 저 받침대 위에 올려줘"]
+        Gaze["시선 추적 모듈 (UniGaze-B) · 2D 화면 좌표 / 3D 시선 광선 (1.3도~1.9cm)"]
+        Scene["환경 관측 (D435i RGB-D + TSDF 정적 맵) · 3D 객체 인스턴스 · 부위 키포인트"]
+        Tel["로봇 상태 (ArmTelemetry 15~100Hz) · holding_object · active_phase · F/T · RG2 폭"]
     end
 
     subgraph Grounding["2. 시공간 상태 매핑 & 어포던스 추론 계층"]
-        Sync["시선-발화 시간 정렬 링버퍼<br/>[t_word - 1.2s, t_word + 0.3s] + Midas Touch 게이트"]
-        Fusion["베이지안 대상 추론 & 상태 조건부 의도 해석<br/>Stage 1: 확률/규칙 ──▶ Stage 2: VLM (MOKA / AffordGrasp)"]
-        Afford["물체×태스크 어포던스 컴파일러<br/>부위 선택(몸통 vs 손잡이) · 6-DoF 접근축 · 순응 강성 · 제약"]
+        Sync["시선-발화 시간 정렬 링버퍼 (t_word - 1.2s ~ +0.3s) + Midas Touch 게이트"]
+        Fusion["베이지안 대상 추론 & 상태 조건부 의도 해석 · Stage 1 확률/규칙 -> Stage 2 VLM"]
+        Afford["물체 x 태스크 어포던스 컴파일러 · 부위 선택(몸통 vs 손잡이) · 6-DoF 접근축 · 순응 강성"]
     end
 
     subgraph Execution["3. 실행 계층 (ArmStep + GripStep 슬롯 교체)"]
-        GenA["Stage 1 Generator<br/>직선 보간(amovel) + MoveIt 2 + 2스텝 재관측"]
-        GenB["Stage 2 Generator<br/>ReKep 키포인트 제약 실시간 최적화 / PBVS 서보"]
-        GenC["Stage 3 Generator<br/>모방학습 정책 (ACT / Diffusion Policy / VLA)"]
-        GenD["Stage 4 Decorator<br/>Residual RL + HIL-SERL (a = a_base + Δa_RL)"]
+        GenA["Stage 1 Generator · 직선 보간(amovel) + MoveIt 2 + 2스텝 재관측"]
+        GenB["Stage 2 Generator · ReKep 키포인트 제약 실시간 최적화 / PBVS 서보"]
+        GenC["Stage 3 Generator · 모방학습 정책 (ACT / Diffusion Policy / VLA)"]
+        GenD["Stage 4 Decorator · Residual RL + HIL-SERL (a = a_base + Δa_RL)"]
     end
 
     subgraph Safety["4. 불변 안전 래퍼 & 데이터 루프"]
-        Guard["하드 안전 게이트 (StopFlags · TaskComplianceCtrl · Fail-Hold)<br/>외력 상한 · 작업 반경 · 특이점 회피 · 파지 유지"]
-        MCAP["Raw MCAP 에피소드 로거 (BagRecorder)<br/>원문 발화 + 시선 광선 + 손목 영상 + 100Hz 외력 + 사람 개입"]
+        Guard["하드 안전 게이트 (StopFlags · TaskComplianceCtrl · Fail-Hold) · 외력 상한 · 작업 반경"]
+        MCAP["Raw MCAP 에피소드 로거 (BagRecorder) · 원문 발화 + 시선 + 손목 영상 + 100Hz 외력 + 개입"]
     end
 
     Speech --> Sync
@@ -53,8 +53,8 @@ flowchart TD
     GenC --> GenD
     GenD --> Guard
     Guard --> MCAP
-    MCAP -. "오프라인 변환 (LeRobot / RL Buffer)" .-> GenC
-    MCAP -. "오프라인/온라인 보상·개입 학습" .-> GenD
+    MCAP -.->|"오프라인 변환 (LeRobot / RL Buffer)"| GenC
+    MCAP -.->|"오프라인/온라인 보상·개입 학습"| GenD
 ```
 
 ---
@@ -207,26 +207,30 @@ $$P(o_i \mid \bar{\mathbf{d}}_k, L_k, S) \propto \underbrace{\exp\!\left(-\frac{
 
 ```mermaid
 flowchart TD
-    Utter["암묵적 발화 + 선택적 시선<br/>예: '목마른데 마실 것 좀 줘' / '종이 자를 것 좀 줘'"]
-    Need["1. 욕구 · 물리 기능 분해 (Functional Decomposition)<br/>Need: 음료 섭취 / 종이 절단·직선 찢기<br/>요구 물성: [액체 용기] / [날(sharp)] 또는 [강체 직선 모서리(straight_rigid_edge)]"]
-    Scan["2. 현재 관측 장면 & 기억 그래프 대조<br/>가시 객체 + 이전 스캔 기억(Object Permanence)"]
-    Rank["3. 기능 × 실행가능성 × 보조안전도 채점 (SayCan + Safety)<br/>Score = S_func × P_can(RG2) × S_safe × P_gaze"]
-    KnowNo{"4. 불확실성 정렬 게이트<br/>(KnowNo 예측 집합 |C(x)|)"}
+    Utter["암묵적 발화 + 선택적 시선 · 예: 목마른데 마실 것 좀 줘 / 종이 자를 것 좀 줘"]
+    Need["1. 욕구 · 물리 기능 분해 (Functional Decomposition) · 요구 물성: 액체 용기 / 날 또는 직선 강체 모서리"]
+    Scan["2. 현재 관측 장면 & 기억 그래프 대조 · 가시 객체 + 이전 스캔 기억 (Object Permanence)"]
+    Rank["3. 기능 x 실행가능성 x 보조안전도 채점 (SayCan + Safety) · Score = S_func * P_can * S_safe * P_gaze"]
+    KnowNo{"4. 불확실성 정렬 게이트 (KnowNo 예측 집합 크기)"}
 
-    Act["단일 안전 후보 확정 (|C|=1)<br/>즉시 실행 (예: 물병 HANDOVER)"]
-    Ask["복수 대안 / 위험 도구 포함 (|C|≥2 또는 칼 포함)<br/>근거 기반 객관식 확인 질문<br/>예: '가위가 없는데 칼을 드릴까요, 대고 찢을 자를 드릴까요?'"]
-    Search["가시 후보 없음 (C = {탐색 필요})<br/>5. 3단계 가림 물체 능동 탐색 (Mechanical Search)"]
+    Act["단일 안전 후보 확정 (후보 1개) · 즉시 실행 (예: 물병 HANDOVER)"]
+    Ask["복수 대안 또는 위험 도구 포함 (후보 2개 이상 / 칼) · 객관식 확인 질문 (칼 vs 자)"]
+    Search["가시 후보 없음 (탐색 필요) · 5. 3단계 가림 물체 능동 탐색 (Mechanical Search)"]
 
-    NBV["Level A: 비접촉 가림 그림자 NBV 탐색 (PEEK_AROUND)<br/>전경 상자 뒤 3D 사각지대로 손목 D435i 측면 이동 관측"]
-    Mech["Level B: 물리적 가림막 제거 (CLEAR_BLOCKER / RoboEXP)<br/>앞을 막은 상자를 임시 구역으로 치우거나 밀어낸 뒤 재관측"]
+    NBV["Level A: 비접촉 가림 그림자 NBV 탐색 (PEEK_AROUND) · 사각지대로 손목 D435i 측면 이동"]
+    Mech["Level B: 물리적 가림막 제거 (CLEAR_BLOCKER / RoboEXP) · 앞 상자 이동 후 재관측"]
 
-    Utter --> Need --> Scan --> Rank --> KnowNo
-    KnowNo -- "|C|=1 & 안전" --> Act
-    KnowNo -- "|C|≥2 또는 위험도구" --> Ask
-    KnowNo -- "현재 시야에 후보 없음" --> Search
+    Utter --> Need
+    Need --> Scan
+    Scan --> Rank
+    Rank --> KnowNo
+    KnowNo -->|"후보 1개 & 안전"| Act
+    KnowNo -->|"후보 2개 이상 또는 위험도구"| Ask
+    KnowNo -->|"현재 시야에 후보 없음"| Search
     Search --> NBV
-    NBV -- "발견 & 진입 가능" --> Act
-    NBV -- "발견했으나 앞 물체가 가로막음" --> Mech --> Act
+    NBV -->|"발견 & 진입 가능"| Act
+    NBV -->|"발견했으나 앞 물체가 가로막음"| Mech
+    Mech --> Act
 ```
 
 ### 7.1 암묵적 의도 해석과 대체 도구 추론 (Functional Affordance & Tool Substitution)
