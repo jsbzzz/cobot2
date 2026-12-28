@@ -32,7 +32,27 @@ def run_hmi(
 
     root = tk.Tk()
     root.title("cobot2 Canonical ROS 2 HMI (Action · Service · Dynamic Params · 2-Step Closed-Loop)")
-    root.geometry("1380x930")
+    sw = max(800, int(root.winfo_screenwidth()))
+    sh = max(600, int(root.winfo_screenheight()))
+    win_w = min(1480, max(960, int(sw * 0.94)))
+    win_h = min(980, max(640, int(sh * 0.88)))
+    root.geometry(f"{win_w}x{win_h}+{max(0, (sw - win_w) // 2)}+{max(0, (sh - win_h) // 4)}")
+    root.minsize(920, 620)
+    is_fs = False
+
+    def _toggle_fs(_event=None) -> None:
+        nonlocal is_fs
+        is_fs = not is_fs
+        root.attributes("-fullscreen", is_fs)
+
+    def _exit_fs(_event=None) -> None:
+        nonlocal is_fs
+        if is_fs:
+            is_fs = False
+            root.attributes("-fullscreen", False)
+
+    root.bind("<F11>", _toggle_fs)
+    root.bind("<Escape>", _exit_fs)
 
     topbar = ttk.Frame(root, padding=(8, 6))
     topbar.pack(fill="x")
@@ -67,9 +87,9 @@ def run_hmi(
     left_col = ttk.Frame(body)
     left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
     cam_panel = CameraGraspPanel(left_col, bridge)
-    cam_panel.pack(fill="x", pady=(0, 6))
+    cam_panel.pack(fill="x", pady=(0, 4))
     force_panel = ForceMonitorPanel(left_col, bridge)
-    force_panel.pack(fill="x")
+    force_panel.pack(fill="both", expand=True)
 
     right_col = ttk.Frame(body)
     right_col.grid(row=0, column=1, sticky="nsew")

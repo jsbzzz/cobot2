@@ -50,7 +50,7 @@ class StructuredLogPanel(ttk.LabelFrame):
 
         self.text = tk.Text(
             text_frame,
-            height=9,
+            height=7,
             bg="#121418",
             fg="#dee2e6",
             insertbackground="#ffffff",
