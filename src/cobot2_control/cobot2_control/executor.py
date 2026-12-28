@@ -1169,6 +1169,25 @@ class TaskExecutor:
                 duration_s=time.monotonic() - started,
                 step_history=ctx.step_history,
             )
+        except ArmCanceled as exc:
+            self._emit_event(
+                ctx,
+                ctx.phase,
+                "task_canceled",
+                {"error_code": "CANCELED", "fail_hold": ctx.holding_object, "message": str(exc)},
+            )
+            return TaskResult(
+                task_id=task_id,
+                action="RECOVER_RELEASE",
+                status=TaskStatus.CANCELED,
+                phase=TaskPhase.RECOVER,
+                holding_object=ctx.holding_object,
+                error_code="CANCELED",
+                message=str(exc),
+                stop_flags=["CANCELED"],
+                duration_s=time.monotonic() - started,
+                step_history=ctx.step_history,
+            )
         except Exception as exc:
             return TaskResult(
                 task_id=task_id,
@@ -1218,6 +1237,26 @@ class TaskExecutor:
                 phase=TaskPhase.RETREAT,
                 holding_object=False,
                 message=f"안전 구역('{zone}')에 물체를 내려놓고 복귀했습니다.",
+                duration_s=time.monotonic() - started,
+                step_history=ctx.step_history,
+            )
+        except ArmCanceled as exc:
+            self._emit_event(
+                ctx,
+                ctx.phase,
+                "task_canceled",
+                {"error_code": "CANCELED", "fail_hold": ctx.holding_object, "message": str(exc)},
+            )
+            return TaskResult(
+                task_id=task_id,
+                action="RECOVER_PLACE_DOWN",
+                status=TaskStatus.CANCELED,
+                phase=ctx.phase,
+                holding_object=ctx.holding_object,
+                error_code="CANCELED",
+                message=str(exc),
+                recovery_hint=self._build_recovery_hint(ctx.phase, ctx.holding_object, "CANCELED"),
+                stop_flags=["CANCELED"],
                 duration_s=time.monotonic() - started,
                 step_history=ctx.step_history,
             )

@@ -741,3 +741,137 @@ def test_live_ros2_actions_services_and_dynamic_params(tmp_path):
         for n in (client_node, exec_node, est_node):
             n.destroy_node()
         rclpy.try_shutdown()
+
+
+def test_direct_emergency_stop_cancels_recover_service_and_action_cleanly():
+    """Verify /cobot2/emergency_stop interrupts both Trigger recovery services and ExecuteTask Actions,
+    preserves Fail-Hold, and leaves zero stale cancel/busy state for Cycle 2."""
+    import rclpy
+    from rclpy.action import ActionClient
+    from rclpy.executors import MultiThreadedExecutor
+    from std_srvs.srv import Trigger
+    from cobot2_msgs.action import ExecuteTask
+    from cobot2_control.task_executor_node import create_executor_node
+
+    class _SlowMoveArm(_FakeArmBackend):
+        """Stays busy until stop() is called so E-stop arrives deterministically mid-motion."""
+
+        def __init__(self):
+            super().__init__()
+            self.pose = [380.0, 40.0, 260.0, 0.0, 180.0, 0.0]
+            self.stop_calls = 0
+            self.hold_busy = True
+
+        def send_move_line(self, target, vel, acc=None, *, rot_vel=20.0, rot_acc=20.0, ref=0, mode=0):
+            self.moving = True
+            if not self.hold_busy:
+                super().send_move_line(target, vel, acc, rot_vel=rot_vel, rot_acc=rot_acc, ref=ref, mode=mode)
+
+        def send_move_joint(self, target_j6, vel=30.0, acc=None, *, mode=0):
+            self.moving = True
+            if not self.hold_busy:
+                super().send_move_joint(target_j6, vel, acc, mode=mode)
+
+        def is_motion_busy(self) -> bool:
+            return bool(self.moving and self.hold_busy)
+
+        def is_joint_motion_busy(self) -> bool:
+            return bool(self.moving and self.hold_busy)
+
+        def get_robot_state(self, timeout: float = 3.0) -> int:
+            return 2 if (self.moving and self.hold_busy) else 1
+
+        def stop(self, stop_mode: int = 2, timeout: float = 3.0) -> None:
+            self.stop_calls += 1
+            self.moving = False
+
+    if not rclpy.ok():
+        rclpy.init()
+
+    arm = _SlowMoveArm()
+    grip = _FakeGripperBackend()
+    grip.width_mm = 48.0
+    grip.grip_detected = True
+
+    exec_node = create_executor_node(
+        arm_override=arm,
+        gripper_override=grip,
+        param_overrides={"environment": "mock", "use_rt_topics": False, "record_bag": False},
+    )
+    exec_node.executor_engine._holding_object = True
+    client_node = rclpy.create_node("test_estop_client")
+    ex = MultiThreadedExecutor(num_threads=6)
+    ex.add_node(exec_node)
+    ex.add_node(client_node)
+    spin_th = threading.Thread(target=ex.spin, daemon=True)
+    spin_th.start()
+
+    try:
+        estop_cli = client_node.create_client(Trigger, "/cobot2/emergency_stop")
+        rec_place_cli = client_node.create_client(Trigger, "/cobot2/recover_place_down")
+        rec_rel_cli = client_node.create_client(Trigger, "/cobot2/recover_release")
+        act_task = ActionClient(client_node, ExecuteTask, "/cobot2/execute_task")
+        assert estop_cli.wait_for_service(timeout_sec=3.0)
+        assert rec_place_cli.wait_for_service(timeout_sec=3.0)
+        assert rec_rel_cli.wait_for_service(timeout_sec=3.0)
+        assert act_task.wait_for_server(timeout_sec=3.0)
+
+        # Cycle 1: Start /cobot2/recover_place_down (Trigger Service), then fire /cobot2/emergency_stop mid-motion
+        rec_fut = rec_place_cli.call_async(Trigger.Request())
+        t0 = time.monotonic()
+        while not arm.moving and time.monotonic() - t0 < 2.0:
+            time.sleep(0.02)
+        assert arm.moving, "recover_place_down should have started arm motion"
+
+        estop_fut = estop_cli.call_async(Trigger.Request())
+        t0 = time.monotonic()
+        while not (estop_fut.done() and rec_fut.done()) and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        assert estop_fut.done() and estop_fut.result().success
+        assert "recover_place_down" in estop_fut.result().message
+        assert rec_fut.done() and not rec_fut.result().success
+        assert arm.stop_calls >= 1
+        # Fail-Hold invariant: object must still be held after mid-recovery E-stop
+        assert exec_node.executor_engine.holding_object is True
+        assert exec_node._busy is False
+
+        # Cycle 2: /cobot2/recover_release must work cleanly after E-stop (no stale cancel_event / AttributeError!)
+        rel_fut = rec_rel_cli.call_async(Trigger.Request())
+        t0 = time.monotonic()
+        while not rel_fut.done() and time.monotonic() - t0 < 3.0:
+            time.sleep(0.02)
+        assert rel_fut.done() and rel_fut.result().success
+        assert exec_node.executor_engine.holding_object is False
+        assert exec_node._busy is False
+
+        # Cycle 3: Direct /cobot2/emergency_stop interrupts an active ExecuteTask Action without cancel_goal_async
+        arm.hold_busy = True
+        goal = ExecuteTask.Goal()
+        goal.goal.task_id = "estop_action_test"
+        goal.goal.action = "RETURN_LOOKOUT"
+        sf = act_task.send_goal_async(goal)
+        t0 = time.monotonic()
+        while not sf.done() and time.monotonic() - t0 < 2.0:
+            time.sleep(0.02)
+        gh = sf.result()
+        assert gh is not None and gh.accepted
+        rf = gh.get_result_async()
+
+        # Wait until send_move_joint actually begins motion, then fire direct /cobot2/emergency_stop
+        t0 = time.monotonic()
+        while not arm.moving and time.monotonic() - t0 < 2.0:
+            time.sleep(0.02)
+        assert arm.moving, "RETURN_LOOKOUT should have started joint motion"
+        estop_fut2 = estop_cli.call_async(Trigger.Request())
+        t0 = time.monotonic()
+        while not (estop_fut2.done() and rf.done()) and time.monotonic() - t0 < 4.0:
+            time.sleep(0.02)
+        assert estop_fut2.done() and estop_fut2.result().success
+        assert rf.done()
+        assert rf.result().result.status == "CANCELED"
+        assert exec_node._busy is False
+    finally:
+        ex.shutdown()
+        for n in (client_node, exec_node):
+            n.destroy_node()
+        rclpy.try_shutdown()

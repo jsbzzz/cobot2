@@ -392,6 +392,9 @@ class TaskExecutorNode(Node):
 
         # Standard Trigger Services (parameterless operations)
         self.create_service(
+            Trigger, "/cobot2/emergency_stop", self._srv_emergency_stop, callback_group=self.cb_group
+        )
+        self.create_service(
             Trigger, "/cobot2/confirm_handover", self._srv_confirm, callback_group=self.cb_group
         )
         self.create_service(
@@ -717,12 +720,21 @@ class TaskExecutorNode(Node):
                 return GoalResponse.REJECT
         return GoalResponse.ACCEPT
 
-    def _task_cancel_cb(self, goal_handle) -> CancelResponse:
+    def _trigger_emergency_stop(self) -> None:
+        """실행 중인 Action/Service 종류와 무관하게 즉시 취소 플래그 설정 + 로봇·그리퍼 정지."""
         self._cancel_event.set()
         try:
             self.arm.stop(stop_mode=2, timeout=1.0)
         except Exception:
             pass
+        try:
+            if hasattr(self.gripper, "cancel"):
+                self.gripper.cancel()
+        except Exception:
+            pass
+
+    def _task_cancel_cb(self, goal_handle) -> CancelResponse:
+        self._trigger_emergency_stop()
         return CancelResponse.ACCEPT
 
     def _execute_task_cb(self, goal_handle):
@@ -832,9 +844,11 @@ class TaskExecutorNode(Node):
 
         if res.status == TaskStatus.SUCCEEDED:
             goal_handle.succeed()
-        elif res.status == TaskStatus.CANCELED or goal_handle.is_cancel_requested:
+        elif goal_handle.is_cancel_requested:
             goal_handle.canceled()
         else:
+            # 직통 /cobot2/emergency_stop 등으로 중단된 경우 goal_handle은 EXECUTING 상태이므로
+            # rcl_action 상태 머신 규칙상 abort()로 닫아야 out.status="CANCELED" 결과가 정상 전달됩니다.
             goal_handle.abort()
         return out
 
@@ -847,11 +861,7 @@ class TaskExecutorNode(Node):
         return GoalResponse.ACCEPT
 
     def _manual_cancel_cb(self, goal_handle) -> CancelResponse:
-        self._cancel_event.set()
-        try:
-            self.arm.stop(stop_mode=2, timeout=1.0)
-        except Exception:
-            pass
+        self._trigger_emergency_stop()
         return CancelResponse.ACCEPT
 
     def _execute_manual_cb(self, goal_handle):
@@ -993,7 +1003,7 @@ class TaskExecutorNode(Node):
             out.success = False
             out.error_code = type(exc).__name__
             out.message = str(exc)
-            if goal_handle.is_cancel_requested or self._cancel_event.is_set():
+            if goal_handle.is_cancel_requested:
                 goal_handle.canceled()
             else:
                 goal_handle.abort()
@@ -1005,6 +1015,18 @@ class TaskExecutorNode(Node):
         return out
 
     # ----- Standard Parameterless Trigger Services -----
+
+    def _srv_emergency_stop(self, _req, resp):
+        with self._lock:
+            was_busy = self._busy
+            active_id = self._active_task_id
+        self._trigger_emergency_stop()
+        resp.success = True
+        if was_busy and active_id:
+            resp.message = f"비상 정지 실행 완료 (중단 대상: {active_id})"
+        else:
+            resp.message = "비상 정지 신호(move_stop + cancel)를 전송했습니다."
+        return resp
 
     def _srv_confirm(self, _req, resp):
         self._confirm_event.set()
@@ -1019,9 +1041,16 @@ class TaskExecutorNode(Node):
                 resp.message = "동작 실행 중에는 복구를 시작할 수 없습니다."
                 return resp
             self._busy = True
+            self._active_task_id = "recover_place_down"
+            self._active_phase = "RECOVER"
+            self._cancel_event.clear()
         try:
             rt_constraints = self._build_runtime_constraints()
-            res = self.executor_engine.recover_place_down(constraints=rt_constraints)
+            res = self.executor_engine.recover_place_down(
+                constraints=rt_constraints,
+                cancel_event=self._cancel_event,
+                recorder=self.event_publisher,
+            )
             resp.success = res.status == TaskStatus.SUCCEEDED
             resp.message = res.message
         except Exception as exc:
@@ -1030,6 +1059,8 @@ class TaskExecutorNode(Node):
         finally:
             with self._lock:
                 self._busy = False
+                self._active_task_id = ""
+                self._active_phase = "IDLE"
         return resp
 
     def _srv_recover_release(self, _req, resp):
@@ -1039,8 +1070,14 @@ class TaskExecutorNode(Node):
                 resp.message = "동작 실행 중에는 즉시 해제를 시작할 수 없습니다."
                 return resp
             self._busy = True
+            self._active_task_id = "recover_release"
+            self._active_phase = "RECOVER"
+            self._cancel_event.clear()
         try:
-            res = self.executor_engine.recover_release_here()
+            res = self.executor_engine.recover_release(
+                cancel_event=self._cancel_event,
+                recorder=self.event_publisher,
+            )
             resp.success = res.status == TaskStatus.SUCCEEDED
             resp.message = res.message
         except Exception as exc:
@@ -1049,6 +1086,8 @@ class TaskExecutorNode(Node):
         finally:
             with self._lock:
                 self._busy = False
+                self._active_task_id = ""
+                self._active_phase = "IDLE"
         return resp
 
     def _srv_reset_tidy_slots(self, _req, resp):

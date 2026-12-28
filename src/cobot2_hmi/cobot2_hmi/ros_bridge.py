@@ -143,6 +143,7 @@ class HmiRosBridge:
         self.srv_set_params = self.node.create_client(
             SetParameters, "/cobot2_task_executor/set_parameters", callback_group=self.cb
         )
+        self.srv_estop = self.node.create_client(Trigger, "/cobot2/emergency_stop", callback_group=self.cb)
         self.srv_confirm = self.node.create_client(Trigger, "/cobot2/confirm_handover", callback_group=self.cb)
         self.srv_recover_place = self.node.create_client(Trigger, "/cobot2/recover_place_down", callback_group=self.cb)
         self.srv_recover_rel = self.node.create_client(Trigger, "/cobot2/recover_release", callback_group=self.cb)
@@ -817,11 +818,26 @@ class HmiRosBridge:
         with self.lock:
             t_gh = self._active_task_gh
             m_gh = self._active_manual_gh
+        # 1) 실행 중인 Action/Service(복구 포함) 종류와 무관하게 직통 비상정지 서비스 호출
+        def _call_estop():
+            if not self.srv_estop.wait_for_service(timeout_sec=1.0):
+                self.log("WARN", "/cobot2/emergency_stop 서비스 응답 없음 (Action Cancel만 시도)")
+                return
+            fut = self.srv_estop.call_async(self._Trigger.Request())
+            t0 = time.monotonic()
+            while not fut.done() and time.monotonic() - t0 < 2.0:
+                time.sleep(0.02)
+            if fut.done() and fut.result() is not None:
+                res = fut.result()
+                self.log("WARN" if res.success else "ERROR", f"비상 정지 응답: {res.message}")
+
+        threading.Thread(target=_call_estop, daemon=True).start()
+        # 2) 추적 중인 Action Goal도 표준 Cancel 요청 전송
         if t_gh is not None:
             t_gh.cancel_goal_async()
         if m_gh is not None:
             m_gh.cancel_goal_async()
-        self.log("WARN", "비상 정지(Action Cancel / Fail-Hold) 요청 전송!")
+        self.log("WARN", "비상 정지(직통 /cobot2/emergency_stop + Action Cancel) 요청 전송!")
 
     def send_confirm(self) -> None:
         self.call_trigger_async(self.srv_confirm, "핸드오버 수령 확인")
