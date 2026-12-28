@@ -72,7 +72,6 @@ SENSOR_QOS_TOPICS = {
     "/camera/color/image_raw",
     "/camera/aligned_depth_to_color/image_raw",
     "/camera/color/camera_info",
-    "/ext_cam/image_raw/compressed",
 }
 
 
@@ -81,19 +80,61 @@ def is_sensor_qos_topic(topic_name: str) -> bool:
     return topic_name in SENSOR_QOS_TOPICS or topic_name.endswith(("/compressed", "/compressedDepth"))
 
 
-def build_ext_cam_extra_topics(enabled: bool, topic_name: str = "/ext_cam/image_raw/compressed") -> Dict[str, str]:
-    """Build optional `extra_topics` entry for an external 3rd-person compressed camera (e.g. Dexin)."""
-    if not enabled:
-        return {}
-    t = (topic_name or "").strip()
-    if not t:
-        return {}
-    msg_type = (
-        "sensor_msgs/msg/CompressedImage"
-        if t.endswith(("/compressed", "/compressedDepth"))
-        else "sensor_msgs/msg/Image"
-    )
-    return {t: msg_type}
+class TaskEventPublisher:
+    """Persistent ROS 2 publisher for `/cobot2/episode_context`, `primitive_cmd`, `task_event`.
+
+    Allows external recorders (`ros2 bag record -s mcap`, `record_cal_bag.py`) to capture
+    task phase & command boundaries without coupling recording or camera config to `TaskExecutorNode`.
+    """
+
+    def __init__(self, node) -> None:
+        from std_msgs.msg import String
+
+        self._String = String
+        self._pubs = {topic: node.create_publisher(String, topic, 20) for topic in INTERNAL_TOPICS}
+
+    def publish_json(self, topic_name: str, payload: Dict[str, Any]) -> None:
+        pub = self._pubs.get(topic_name)
+        if pub is None:
+            return
+        msg = self._String()
+        msg.data = json.dumps(payload, ensure_ascii=False, default=str)
+        try:
+            pub.publish(msg)
+        except Exception:
+            pass
+
+    def record_episode_context(self, context: Dict[str, Any]) -> None:
+        self.publish_json("/cobot2/episode_context", context)
+
+    def record_primitive_cmd(self, cmd: Dict[str, Any]) -> None:
+        self.publish_json("/cobot2/primitive_cmd", cmd)
+
+    def record_task_event(self, event: Dict[str, Any]) -> None:
+        self.publish_json("/cobot2/task_event", event)
+
+
+class _TeeEpisodeRecorder:
+    """Forwards `EpisodeRecorderProtocol` calls to both persistent event publisher and in-process `BagRecorder`."""
+
+    def __init__(self, event_pub: TaskEventPublisher, bag_recorder: "BagRecorder") -> None:
+        self._event_pub = event_pub
+        self._bag_recorder = bag_recorder
+
+    def record_episode_context(self, context: Dict[str, Any]) -> None:
+        self._event_pub.record_episode_context(context)
+        self._bag_recorder.record_episode_context(context)
+
+    def record_primitive_cmd(self, cmd: Dict[str, Any]) -> None:
+        self._event_pub.record_primitive_cmd(cmd)
+        self._bag_recorder.record_primitive_cmd(cmd)
+
+    def record_task_event(self, event: Dict[str, Any]) -> None:
+        self._event_pub.record_task_event(event)
+        self._bag_recorder.record_task_event(event)
+
+    def close(self) -> None:
+        self._bag_recorder.close()
 
 
 def get_profile_topics(

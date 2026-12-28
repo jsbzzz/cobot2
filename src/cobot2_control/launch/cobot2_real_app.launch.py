@@ -36,8 +36,6 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("use_compressed", default_value="true", description="실기 LAN 대역폭 보호: JPEG/PNG compressed 토픽 구독"),
         DeclareLaunchArgument("record_bag", default_value="true", description="Record MCAP episode bags into <ws>/bag/"),
         DeclareLaunchArgument("bag_profile", default_value="debug", description="debug | train"),
-        DeclareLaunchArgument("record_ext_cam", default_value="false", description="외부 3인칭(Dexin) 압축 카메라 토픽 동시 녹화"),
-        DeclareLaunchArgument("ext_cam_topic", default_value="/ext_cam/image_raw/compressed", description="외부 카메라 토픽 이름"),
         DeclareLaunchArgument("start_legacy_bridge", default_value="false", description="Optional /selected_object bridge"),
         DeclareLaunchArgument("rviz_debug", default_value="false", description="Launch self-filter debug RViz2"),
         DeclareLaunchArgument("rviz_config", default_value="config/rviz/self_filter_debug.rviz", description="RViz2 config path"),
@@ -78,8 +76,6 @@ def generate_launch_description() -> LaunchDescription:
             "enable_closed_loop_refine": LaunchConfiguration("enable_closed_loop_refine"),
             "record_bag": LaunchConfiguration("record_bag"),
             "bag_profile": LaunchConfiguration("bag_profile"),
-            "record_ext_cam": LaunchConfiguration("record_ext_cam"),
-            "ext_cam_topic": LaunchConfiguration("ext_cam_topic"),
         }],
         output="screen",
     )
