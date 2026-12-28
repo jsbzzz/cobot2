@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .bag_recorder import BagRecorder, PROFILE_DEBUG, default_bag_root, make_episode_dir
+from .bag_recorder import BagRecorder, PROFILE_DEBUG, build_ext_cam_extra_topics, default_bag_root, make_episode_dir
 from .m0609_arm import (
     M0609Arm,
     R_LINK6_TO_RG2,
@@ -250,6 +250,8 @@ class TaskExecutorNode(Node):
         self.declare_parameter("record_bag", False)
         self.declare_parameter("bag_profile", PROFILE_DEBUG)
         self.declare_parameter("bag_dir", "")
+        self.declare_parameter("record_ext_cam", False)
+        self.declare_parameter("ext_cam_topic", "/ext_cam/image_raw/compressed")
         self.declare_parameter("rg2_probe_timeout_s", 1.0)
         self.declare_parameter("telemetry_hz", 15.0)
         self.declare_parameter("auto_move_lookout", False)
@@ -268,6 +270,8 @@ class TaskExecutorNode(Node):
         self.bag_profile = str(self.get_parameter("bag_profile").value)
         bag_dir_param = str(self.get_parameter("bag_dir").value).strip()
         self.bag_dir = bag_dir_param if bag_dir_param else str(default_bag_root())
+        self.record_ext_cam = bool(self.get_parameter("record_ext_cam").value)
+        self.ext_cam_topic = str(self.get_parameter("ext_cam_topic").value).strip()
         probe_s = float(self.get_parameter("rg2_probe_timeout_s").value)
 
         self.zone_config = load_zone_config(zones_path if zones_path else None)
@@ -779,8 +783,13 @@ class TaskExecutorNode(Node):
         if self.record_bag:
             try:
                 ep_dir = make_episode_dir(self.bag_dir, task_id)
+                extra_topics = build_ext_cam_extra_topics(self.record_ext_cam, self.ext_cam_topic)
                 recorder = BagRecorder(
-                    self, ep_dir, profile=self.bag_profile, callback_group=self.cb_group
+                    self,
+                    ep_dir,
+                    profile=self.bag_profile,
+                    extra_topics=extra_topics or None,
+                    callback_group=self.cb_group,
                 )
                 bag_path = str(ep_dir)
             except Exception as exc:

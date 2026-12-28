@@ -72,7 +72,28 @@ SENSOR_QOS_TOPICS = {
     "/camera/color/image_raw",
     "/camera/aligned_depth_to_color/image_raw",
     "/camera/color/camera_info",
+    "/ext_cam/image_raw/compressed",
 }
+
+
+def is_sensor_qos_topic(topic_name: str) -> bool:
+    """Return True if a topic should be subscribed with `qos_profile_sensor_data`."""
+    return topic_name in SENSOR_QOS_TOPICS or topic_name.endswith(("/compressed", "/compressedDepth"))
+
+
+def build_ext_cam_extra_topics(enabled: bool, topic_name: str = "/ext_cam/image_raw/compressed") -> Dict[str, str]:
+    """Build optional `extra_topics` entry for an external 3rd-person compressed camera (e.g. Dexin)."""
+    if not enabled:
+        return {}
+    t = (topic_name or "").strip()
+    if not t:
+        return {}
+    msg_type = (
+        "sensor_msgs/msg/CompressedImage"
+        if t.endswith(("/compressed", "/compressedDepth"))
+        else "sensor_msgs/msg/Image"
+    )
+    return {t: msg_type}
 
 
 def get_profile_topics(
@@ -227,7 +248,7 @@ class BagRecorder:
                 if self._publish_internal:
                     self._internal_pubs[topic_name] = node.create_publisher(msg_cls, topic_name, 20)
             else:
-                qos = qos_profile_sensor_data if topic_name in SENSOR_QOS_TOPICS else reliable_qos
+                qos = qos_profile_sensor_data if is_sensor_qos_topic(topic_name) else reliable_qos
                 sub = node.create_subscription(
                     msg_cls,
                     topic_name,
