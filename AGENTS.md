@@ -5,6 +5,7 @@ This repository uses standard ROS 2 Jazzy packages under `src/` for Doosan **M06
 ## First Action After `git fetch`
 Before running code or proposing edits, read and brief the user on:
 1. **Environment setup first**: [`docs/team_setup_guide.md`](docs/team_setup_guide.md) (Steps 1–6) and [`docs/user_guide.html`](docs/user_guide.html).
+2. **Architecture & interface contract**: [`docs/interface_contract.md`](docs/interface_contract.md) (canonical `cobot2_msgs` contracts, layer boundaries, legacy JSON adapters, safety transitions).
 2. **Driver fork dependency**: `~/cobot2_ws/src/onrobot-ros2` must track `https://github.com/jsbzzz/onrobot-ros2.git` branch `feat/rg2-status-and-action` (fixes register `268` status bitmask, swapped `ggwd`/`gwdf`, `pymodbus 3.x` `restartPowerCycle`, concurrent goal rejection).
 3. **Mandatory DDS isolation (prevents `DRCF 3014` & `Modbus 502` timeouts)**:
    - Single PC (Gazebo, Mock, or single-PC real hardware): run `source scripts/ros_env.sh local` in every terminal (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, `CYCLONEDDS_URI` unset).

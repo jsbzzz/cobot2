@@ -1,6 +1,7 @@
 # Closed-Loop Orchestrator & Phased Integration Plan
 
-음성(`VoiceProcessing`), 시선·테이블 스캔(`eye_tracking/robot_scan`), 파지 실행(`cobot2_control` · `cobot2_perception`)을 **단일 상위 오케스트레이터(`task_orchestrator_node`)** 위에서 단계적으로 통합·고도화하기 위한 설계 계획서입니다.
+음성(`VoiceProcessing`), 시선·테이블 스캔(`eye_tracking/robot_scan`), 파지 실행(`cobot2_control` · `cobot2_perception`)을 **단일 상위 오케스트레이터(`task_orchestrator_node`)** 위에서 단계적으로 통합·고도화하기 위한 설계 계획서입니다.  
+*(정식 메시지·서비스·액션 명세 및 전 작업자 공통 규약은 [interface_contract.md](interface_contract.md) 참조)*
 
 ---
 
@@ -116,3 +117,19 @@
   4. **패키지·디렉터리 구조**: 통과 — 표준 `ament_python` 레이아웃, `package.xml`/`setup.py`/`setup.cfg`/`CMakeLists.txt` 즉시 동기화, `ros2 pkg executables` 3종 및 런치 인자 4종 스모크 통과.
   5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(향후 정리 메모: `boundary_adapters.py`의 순수 dataclass `SceneObjectData`/`SceneStateData`/`GazeSelectionData`는 실기 통합 전 별도 `models.py`로 분리하면 Core 노드가 어댑터 모듈 이름을 import하지 않아 가독성이 더 개선됨.)*
 - **검증 근거**: `tests/test_orchestrator_stage_a.py` `5/5`, `tests/test_canonical_closed_loop.py` + `tests/test_pick_guards.py` `22/22` (총 `27/27` 통과), `runs/orchestrator_stage_a_verify_20261229.json`.
+
+### Unit 2 — 보수적 시뮬 프로파일 & 실측 스캔 기반 Gazebo 월드 (`cobot2_sim`, `2026-12-29`)
+- **추가·변경 파일**:
+  - `src/cobot2_sim/config/sim_noise_conservative.yaml`: Real-to-Sim 실측 전 보수적 파라미터 단일 원본 (`depth_near=0.28 m`, `σ=5 mm`, `rg2_pad_mu=0.75`, `table_mu=0.28`, `object_mu=0.65`, `ft_noise=0.5 N`, `ft_bias=[0.6,-0.5,0.8] N`, `ft_latency=0.06 s`, 가상 시선 참조값 `1.5° + σ=2.5°`).
+  - `src/cobot2_sim/urdf/m0609_rg2_camera_gz.urdf.xacro`: `depth_near_m`, `depth_noise_stddev`, `rg2_pad_mu` `xacro:arg` 외부화(기본값 `ideal` 유지).
+  - `src/cobot2_sim/cobot2_sim/gz_ft_and_button_bridge.py`: `ft_noise_stddev_n`, `ft_bias_n`, `ft_latency_s` 파라미터 및 FIFO 지연 큐 추가(기본값 `0.0`).
+  - `src/cobot2_sim/cobot2_sim/build_scan_world.py`: `workspace.json`·`live_table_setup.npz`·`live_table_clutter.npz` → Gazebo SDF 1.9 변환기 (`setup.py` `console_scripts` 등록).
+  - `src/cobot2_sim/worlds/cobot2_real_scan_conservative.sdf`: 실측 작업대·뒷벽(`x=0.927 m`)·좌측 서랍·케이블 클러스터 `6`개·일상 물체 `4`종·웹캠 기준 마커 포함 (`table_z=0.0295 m`, `mu=0.28/0.65`).
+  - `src/cobot2_sim/launch/cobot2_gazebo.launch.py`: `sim_profile` (`ideal | conservative`) 및 `floor_z_m` 인자 추가.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — `build_scan_world.py`는 순수 Python/NumPy/OpenCV 오프라인 변환기(`rclpy` 미의존), 노이즈·지연 주입은 `cobot2_sim` 브리지 노드 내부에 국한.
+  2. **프로세스·제어권 경계**: 통과 — 로봇 제어 경로 무변경, 외부 스캔 데이터는 CLI 인자로 주입(하드코딩 경로 `0`건, 바이너리 `.npz` 미커밋).
+  3. **표준 인터페이스 계약**: 통과 — REP-103 SI(`m`, `rad`, `s`, `N`) 준수, `sim_noise_conservative.yaml` 단일 원본으로 `gz_ft_and_button_bridge` 파라미터 로드(타입 불일치 방지).
+  4. **패키지·디렉터리 구조**: 통과 — `src/cobot2_sim/` 표준 `ament_python` 레이아웃, `setup.py` 동기화 완료.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(Gazebo GUI/헤드리스 실제 물리 스모크는 다음 E2E 통합 단계에서 수행 예정.)*
+- **검증 근거**: `colcon build --packages-select cobot2_sim`, `build_scan_world` 생성(모델 `15`종) 및 XML/YAML 계약 검증 (`runs/conservative_sim_world_verify_20261229.json`), 런치 인자 스모크 통과.

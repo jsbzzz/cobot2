@@ -14,6 +14,10 @@
 
   <xacro:arg name="namespace" default="dsr01/gz"/>
   <xacro:arg name="controllers_yaml" default=""/>
+  <!-- 보수적 시뮬레이션 프로파일 외부 파라미터 (기본값은 기존 ideal 유지) -->
+  <xacro:arg name="depth_near_m" default="0.12"/>
+  <xacro:arg name="depth_noise_stddev" default="0.002"/>
+  <xacro:arg name="rg2_pad_mu" default="2.5"/>
 
   <!-- 1) M0609 팔 링크/조인트 (simple=true → 구형 dsr_gazebo 중복 제외) -->
   <xacro:include filename="$(find dsr_description2)/xacro/macro.m0609.white.xacro"/>
@@ -93,14 +97,14 @@
         </clip>
         <depth_camera>
           <clip>
-            <near>0.12</near>
+            <near>$(arg depth_near_m)</near>
             <far>3.5</far>
           </clip>
         </depth_camera>
         <noise>
           <type>gaussian</type>
           <mean>0.0</mean>
-          <stddev>0.002</stddev>
+          <stddev>$(arg depth_noise_stddev)</stddev>
         </noise>
       </camera>
     </sensor>
@@ -173,8 +177,8 @@
       </collision>
     </link>
     <gazebo reference="rg2_${side}_inner_finger">
-      <mu1>2.5</mu1>
-      <mu2>2.5</mu2>
+      <mu1>$(arg rg2_pad_mu)</mu1>
+      <mu2>$(arg rg2_pad_mu)</mu2>
       <kp>1000000.0</kp>
       <kd>10.0</kd>
       <minDepth>0.0005</minDepth>

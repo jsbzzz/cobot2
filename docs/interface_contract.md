@@ -1,0 +1,163 @@
+# cobot2 아키텍처 · 인터페이스 규약서 (`interface_contract.md`)
+
+본 문서는 `cobot2` 저장소의 모든 패키지(`cobot2_msgs`, `cobot2_perception`, `cobot2_control`, `cobot2_orchestrator`, `cobot2_hmi`, `cobot2_sim`) 및 외부 연동 모듈(시선 추적, 음성 인식)이 공통으로 준수하는 **계층 구조·프로세스 경계·정식 ROS 2 인터페이스 규약**입니다.
+
+> [!IMPORTANT]
+> 기존 기록된 기술 부채(`docs/known_issues_and_backlog.md`)는 단계적으로 해소할 수 있으나, 신규 통합 및 기능 추가에서는 본 규약을 벗어나는 **임시 우회로(Shortcut)나 신규 구조 부채를 도입하지 않습니다.**
+
+---
+
+## 1. 시스템 계층 구조 및 단일 제어권
+
+```mermaid
+flowchart LR
+  subgraph External["외부/레거시 입력 (JSON 허용 경계)"]
+    V_EXT["음성 인식 (STT/Vosk)\n/voice/keyword, /voice/text_input"]
+    G_EXT["시선/스캔 (robot_scan, gaze_robot)\n/table/objects, /gaze/confirmed*"]
+  end
+
+  subgraph Adapters["얇은 경계 어댑터 계층"]
+    VG["voice_gateway_node\n(내부 파싱 + CLI 입력 포트)"]
+    GA["gaze_scene_adapter_node\n(JSON -> SI 타입 변환)"]
+  end
+
+  subgraph Core["Core 제어 · 조정 계층 (cobot2_msgs 전용, JSON 없음)"]
+    ORCH["task_orchestrator_node\n(Stage A FSM / 추후 BT)"]
+    PERC["grasp_estimator_node\n(RGB-D 파지점 추정)"]
+    CTRL["task_executor_node\n(M0609/RG2 단일 제어권)"]
+  end
+
+  HMI["cobot2_hmi\n(운영/디버그 GUI)"]
+  HW["로봇/그리퍼 드라이버 또는 cobot2_sim\n(/dsr01/*, /onrobot/*)"]
+
+  V_EXT --> VG
+  G_EXT --> GA
+  VG -->|"/voice/events\n(VoiceEvent)"| ORCH
+  GA -->|"/cobot2/scene_state\n/cobot2/gaze_selection"| ORCH
+  ORCH -->|"/cobot2/estimate_grasp"| PERC
+  ORCH -->|"/cobot2/execute_task"| CTRL
+  HMI -->|"/cobot2/execute_task\n/cobot2/manual_move\n/cobot2/emergency_stop"| CTRL
+  HMI -->|"/cobot2/estimate_grasp"| PERC
+  CTRL --> HW
+```
+
+### 4계층 책임 분리
+| 계층 | 허용 의존성 | 책임 | 금지 사항 |
+| :--- | :--- | :--- | :--- |
+| **순수 Python 도메인** (`voice_parser.py`, `scene_cache.py`, `orchestrator_fsm.py`, `grasp_selector.py` 등) | 표준 라이브러리, NumPy/SciPy/OpenCV | 파싱, 기하 계산, 상태 전이, 안전 판정 | `rclpy`, GUI, `json`(어댑터 제외) |
+| **경계 어댑터** (`boundary_adapters.py`, `gaze_scene_adapter_node.py`) | `rclpy`, `cobot2_msgs`, `json` | 외부 프로토타입 JSON → REP-103 SI 정식 타입 번역 및 비정상 입력 차단 | 태스크 정책, 로봇 이동 명령 |
+| **Core ROS 2 노드** (`task_orchestrator_node`, `grasp_estimator_node`, `task_executor_node`) | `rclpy`, `cobot2_msgs`, 표준 ROS 메시지 | 토픽/서비스/액션 조정, 단일 제어권 집행, 진단 상태 발행 | GUI 위젯 결합, JSON 문자열 파싱, 비표준 IPC |
+| **GUI / 시뮬** (`cobot2_hmi`, `cobot2_sim`) | `rclpy`, `cobot2_msgs`, Tkinter / Gazebo | 시각화·사용자 조작 요청 / 물리·센서 시뮬레이션 | Core 도메인 로직 내장, 하드웨어 드라이버 직결 |
+
+### 금지되는 비표준 결합
+1. 동일 모듈의 복수 브랜치/폴더 중복 복제 (`gaze_robot/` 다중 사본 등)
+2. GUI·음성·시선·사진 처리를 단일 프로세스에 강결합
+3. `/dev/shm/*.npy` 등 임시 파일 폴링 IPC
+4. 사용자 홈 절대경로(`/home/...`), 타 워크스페이스 `.venv` 하드코딩, 셸 `subprocess` 교차 호출
+5. `cobot2_control` 외부에서의 로봇·그리퍼 직접 이동 명령
+
+---
+
+## 2. 단위 · 좌표계 · 파라미터 규약
+
+- **REP-103 SI 단위**: 정식 `cobot2_msgs` 내부의 모든 물리량은 **미터(`m`), 라디안(`rad`), 초(`s`), 뉴턴(`N`)**을 사용합니다.
+  - 레거시 JSON(`mm`, `deg`, `ns`) 변환은 **반드시 경계 어댑터에서만** 수행합니다.
+- **좌표계**:
+  - 기본 월드 좌표계: `base_link`
+  - `GraspTarget.grasp_pose` 방향 규약: `+Z` = 접근 방향(손가락 끝 방향), `+Y` = 그리퍼 닫힘 축, `+X = Y × Z`
+  - Doosan ZYZ 각도(`mm`, `deg`) 변환은 `cobot2_control` 하드웨어 어댑터 경계 내부로 한정합니다.
+- **단일 원본 파라미터 원칙 (`<= 0.0` 의미)**:
+  - `TaskGoalSpec`의 `grip_force_n`, `speed_m_s`, `safety_max_force_n`, `grip_depth_m`가 `0.0` 이하로 전달되면 **`task_executor_node`의 런타임 Dynamic Parameters**를 따릅니다.
+  - 상위 노드(`task_orchestrator_node`, `cobot2_hmi`)는 명시적 오버라이드 의도가 없을 때 숨은 기본값 대신 `0.0`을 전송합니다.
+
+---
+
+## 3. 정식 `cobot2_msgs` 인터페이스 명세
+
+### 3.1 메시지 (Messages)
+| 메시지 | 대표 토픽 | 발행 → 구독 | 핵심 필드 및 의미 |
+| :--- | :--- | :--- | :--- |
+| `VoiceEvent.msg` | `/voice/events` | `voice_gateway_node` → `task_orchestrator_node` | `utterance_id`, `seq`, `kind`(`OBJECT=1`, `COMMAND=2`, `KEYWORD=3`, `END=4`, `CONTROL=5`), `is_deictic`, `role`, `canonical`, `raw_text`, `source` |
+| `SceneObject.msg` | *(내포 타입)* | `SceneState.objects[]` | `id`, `label`, `position_m`, `width_m`, `length_m`, `height_m`, `yaw_rad`, `age_s`, `stale`, `near_cable`, `at_edge` |
+| `SceneState.msg` | `/cobot2/scene_state` | `gaze_scene_adapter_node` → `task_orchestrator_node` | `arm_moving`, `seen_ratio`, `source`, `problem`, `objects[]` |
+| `GazeSelection.msg` | `/cobot2/gaze_selection` | `gaze_scene_adapter_node` → `task_orchestrator_node` | `confirmed`, `object_id`, `label`, `source`, `point_m`, `has_pixel`, `u`, `v`, `image_width`, `image_height`, `in_view`, `arm_moving`, `problem` |
+| `OrchestratorState.msg` | `/cobot2/orchestrator_state` | `task_orchestrator_node` → HMI/모니터 | `state`(`WATCHING_IDLE` / `PRE_CHECK` / `EXECUTING` / `RETRY` / `NEED_OPERATOR`), `active_task_id`, `active_utterance_id`, `last_action`, `last_error_code`, `retry_count`, `scene_object_count`, `has_gaze_selection`, `executor_busy`, `holding_object` |
+| `GraspTarget.msg` | `/cobot2/primary_target` | `grasp_estimator_node` → HMI/실행기 | `grasp_ok`, `name`, `source`, `grasp_pose`, `approach_distance_m`, `width_m`, `height_m`, `clearance_width_m`, `score`, `recommended_force_n` |
+| `TaskGoalSpec.msg` | *(내포 타입)* | `ExecuteTask.Goal` | `task_id`, `action`, `target`, `secondary_target`, `destination_zone`, `destination_pose`, `release_mode`(`hybrid` / `force_pull` / `confirm` / `immediate`), `enable_closed_loop_refine` |
+| `ArmTelemetry.msg` | `/cobot2/telemetry` | `task_executor_node` → HMI/오케스트레이터 | `busy`, `active_task_id`, `active_phase`, `holding_object`, `environment`, `tcp_pose`, `joint_positions_deg`, `external_wrench`, `gripper_width_m`, `telemetry_source`, `rt_hz` |
+| `ButtonEvent.msg` | `/sim/button_event` | `cobot2_sim` → 모니터/테스트 | `name`, `pressed`, `displacement_m` |
+
+### 3.2 서비스 (Services)
+| 서비스 | 이름 | 제공 노드 | 용도 |
+| :--- | :--- | :--- | :--- |
+| `SubmitUtterance.srv` | `/voice/submit_utterance` | `voice_gateway_node` | 마이크 부재 시 문장 주입용 입력 포트 (`text`, `source` → `accepted`, `utterance_id`, `event_count`, `summary`, `message`) |
+| `EstimateGrasp.srv` | `/cobot2/estimate_grasp` | `grasp_estimator_node` | `click` / `drag` / `manual_target` / `remote_seg` / `clear` 기반 6-DoF 파지점 추정 |
+| `RefineGrasp.srv` | `/cobot2/refine_grasp` | `grasp_estimator_node` | 2-Step 근접 재관측 (실기 기본 `enable_closed_loop_refine: false`) |
+| `QueryPoint3D.srv` | `/cobot2/query_point_3d` | `grasp_estimator_node` | 이미지 픽셀 `(u, v)` → `base_link` / 카메라 좌표계 3D 역투영 |
+| `std_srvs/Trigger` | `/cobot2/emergency_stop` | `task_executor_node` | 진행 중인 Action·복구 서비스 종류와 무관한 직통 비상 정지 (Fail-Hold 유지) |
+| `std_srvs/Trigger` | `/cobot2/orchestrator/reset` | `task_orchestrator_node` | `NEED_OPERATOR` → `WATCHING_IDLE` 수동 복귀 및 대기 버퍼 초기화 |
+
+### 3.3 액션 (Actions)
+| 액션 | 이름 | 제공 노드 | 용도 |
+| :--- | :--- | :--- | :--- |
+| `ExecuteTask.action` | `/cobot2/execute_task` | `task_executor_node` | 7개 태스크(`HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `RETURN_LOOKOUT`, `PRESS`, `PUSH_SLIDE`) 실행 |
+| `ManualMove.action` | `/cobot2/manual_move` | `task_executor_node` | `jog`, `move_pose`, `move_above_point`, `move_joints`, `jog_joint`, `move_gripper`, `lookout` 수동 제어 |
+
+---
+
+## 4. 음성 이벤트 모델 설계 근거
+
+1. **파싱 위치는 음성 노드 내부, 출력은 순서 보존 토픽**:
+   - 파싱 로직(`voice_parser.py`)을 원격 서비스로 분리하지 않고 헤드리스 음성 노드(`voice_gateway_node`) 내부에 배치합니다.
+   - 마이크(STT/Vosk), `/voice/text_input`, CLI 입력 서비스(`SubmitUtterance.srv`)는 모두 **동일한 내부 파싱 → `/voice/events` 발행 경로**를 통과합니다.
+   - `SubmitUtterance.srv`는 파싱 서버가 아니라, fire-and-forget 토픽만으로 확인하기 어려운 접수 여부·`utterance_id`·발행 요약을 CLI에 즉시 돌려주기 위한 대체 입력 포트입니다.
+2. **`KIND_OBJECT` + `is_deictic=True` 채택 이유 (`KIND_THIS` 미분리)**:
+   - 지시어(`"이거/그거/저거"`)와 직접 물체명(`"사과/망치"`)은 모두 상위 계층에서 **대상 슬롯(`role="target"`)**을 채웁니다.
+   - 두 경우의 차이는 해석 전략(`is_deictic=True` → 시선 기반 조회, `False` → 씬 라벨 조회) 하나뿐이므로, `KIND_OBJECT` 단일 범주로 통일하면 오케스트레이터·향후 Behavior Tree·로깅 분기가 단순해집니다.
+   - 기존 `/voice/this` 토픽과의 호환성은 `voice_gateway_node` 경계 어댑터에서 번역해 해결합니다.
+3. **`KIND_END.raw_text`에 전체 문장 보존**:
+   - 개별 토큰 이벤트(`OBJECT`, `COMMAND`, `KEYWORD`)의 `raw_text`는 표면 조각을 담고, 문장 종료 마커(`KIND_END`)의 `raw_text`는 **확정된 전체 원문**을 담습니다.
+   - 별도 `full_text` 필드를 늘리지 않고도 MCAP·디버깅 로그 확인 및 Stage B(`Vosk` 스트리밍 → 최종 STT 확정 대조) 확장이 가능합니다.
+4. **세션 제어와 비상 정지 분리**:
+   - `"스톱"` 발화는 `KIND_CONTROL` / `canonical="STOP_LISTEN"`(듣기 종료)으로만 발행하며, 로봇 물리 정지는 반드시 `/cobot2/emergency_stop` 서비스로 분리합니다.
+
+---
+
+## 5. 외부 레거시 JSON 경계 어댑터 규약
+
+| 외부 토픽 (`std_msgs/String` JSON) | 변환 모듈 | 출력 정식 토픽 | 단위 변환 / 주의 |
+| :--- | :--- | :--- | :--- |
+| `/table/objects` | `boundary_adapters.py` | `/cobot2/scene_state` | `x, y, height, size` `mm → m`, `angle` `deg → rad`, `t_ns` `ns → stamp` |
+| `/gaze/confirmed` | `boundary_adapters.py` | `/cobot2/gaze_selection` | `point` 또는 `base_mm` `mm → m`; `selected=false` 무시 |
+| `/gaze/confirmed_pixel` | `boundary_adapters.py` | `/cobot2/gaze_selection` | `point` `mm → m` + `u, v, width, height, in_view, arm_moving`; `arm_moving=true` 시 실행 차단 |
+| `/voice/keyword` | `boundary_adapters.py` | `/voice/events` | `objects[] → KIND_OBJECT`, `destinations[] → KIND_KEYWORD` (옵션 `bridge_legacy_keyword_topic`) |
+
+- **QoS 유의**: `/gaze/confirmed` 발행 측이 `TRANSIENT_LOCAL`을 사용할 경우 `gaze_scene_adapter_node` 또는 `orchestrator_stage_a.launch.py`에 `gaze_transient_local:=true`를 지정합니다. 기본값(`RELIABLE + VOLATILE`)은 `VOLATILE` 발행자와 호환됩니다.
+- **비정상 입력 방어**: 깨진 JSON, `NaN`/`Inf`, 필수 필드 누락 입력은 예외로 노드를 중단시키지 않고 경고 로그 후 폐기합니다.
+
+---
+
+## 6. 안전 · 실패 전이 규약 (Stage A)
+
+| 상황 | `holding_object` | 전이 상태 | 동작 |
+| :--- | :---: | :--- | :--- |
+| `SUCCEEDED` | `false` | `EXECUTING` (`RETURN_LOOKOUT`) → `WATCHING_IDLE` | 후속 복귀 완료 전까지 새 명령 차단 |
+| `GRASP_MISSED` (1회차) | `false` | `RETRY` → `EXECUTING` | 최대 `max_grasp_missed_retries`(기본 `1`)회 자동 재시도 |
+| `GRASP_MISSED` (재시도 초과) | `false` | `NEED_OPERATOR` | 자동 재시도 중단, 수동 확인 대기 |
+| `GRASP_MISSED` | `true` | `NEED_OPERATOR` | 낙하 방지를 위해 **재시도 금지**, Fail-Hold 유지 |
+| `FORCE_EXCEEDED` / `CANCELED` / `ARM_ERROR` | 무관 | `NEED_OPERATOR` | 즉시 중단 및 수동 해제(`/cobot2/orchestrator/reset`) 대기 |
+| `NO_FRESH_GAZE` / `GAZE_ARM_MOVING` | `false` | `WATCHING_IDLE` | 로봇 이동 없이 경고 로그 및 요청 거절 |
+
+---
+
+## 7. 패키지 구조 및 단위 작업 완료 게이트
+
+모든 신규 코드는 `src/<pkg>/` 표준 ROS 2 패키지 구조를 따르며 `package.xml`, `setup.py`/`CMakeLists.txt`, 설정 YAML을 같은 변경에서 동기화합니다.
+
+통합 관련 모든 단위 작업 완료 시 아래 **5대 항목**을 코드·프로세스 기준으로 검토해 보고하고 [closed_loop_orchestrator_plan.md](closed_loop_orchestrator_plan.md)에 기록합니다.
+
+1. **계층 분리**: 순수 Python / 경계 어댑터 / Core ROS 노드 / GUI·시뮬 경계 위반 `0`건
+2. **프로세스·제어권 경계**: 노드 단일 책임(SRP), `cobot2_control` 단일 제어권 유지, 비표준 IPC·하드코딩 경로·셸 호출 `0`건
+3. **표준 인터페이스 계약**: Core 내부 `cobot2_msgs` 정본 사용, JSON 파싱의 경계 외부 누출 `0`건
+4. **패키지·디렉터리 구조**: 표준 레이아웃 준수, 중복 코드·임시 산출물 혼입 `0`건
+5. **신규 기술 부채 (`Zero-New-Debt`)**: `docs/known_issues_and_backlog.md` 대비 신규 구조적 부채 `0`건
