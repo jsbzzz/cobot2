@@ -9,6 +9,8 @@ build/
 install/
 log/
 .venv/
+.env
+.env.*
 *.pt
 *.pth
 *.swp

@@ -150,3 +150,46 @@
   4. **패키지·디렉터리 구조**: 통과 — 검증 스크립트 및 산출물은 모두 미추적 `runs/conservative_gz_e2e/`에 보존.
   5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
 - **검증 근거**: `runs/conservative_gz_e2e/{e2e_summary.json, camera_lookout_rgb.png, camera_gaze_target_mark.png, grasp_overlay.png}`.
+
+### Unit 4 — 2PC 분산 E2E 검증 (원격 GPU 세그멘테이션 + 다회차 물리 시뮬레이션, `2026-12-29`)
+- **실행 구성** (`ROS_DOMAIN_ID=44`, `rmw_fastrtps_cpp`, `SUBNET`):
+  - GPU 추론 호스트(`NVIDIA GeForce RTX 5070`): `universal_seg_tools/seg_rgbd.launch.py` (`backend:=yoloe`, `model_path:=yoloe-11s-seg-pf.pt`, `device:=cuda:0`, `target_select_mode:=point_uv`)
+  - 시뮬레이션·제어 호스트: 헤드리스 Gazebo Harmonic (`sim_profile:=conservative`, `floor_z_m:=0.0295`, `zones_real.yaml`, `perception_mode:=remote_seg`) + `orchestrator_stage_a.launch.py`
+- **실측 결과**:
+  - 원격 추론: 초기 로드 이후 **`7.3 ~ 47.3 ms`/프레임**, `/seg/detections_3d` `20`프레임 및 `/seg/target_cloud` `6,550 pts` 실제 2PC 송수신 확인 (`remote_seg_overlay.png` 마스크 정합 확인)
+  - Cycle 1 (`cup`, `"이거 가져다 줘"`): `[0.3769, 0.0793, 0.0968] m`, `W=61.6 mm` → `HANDOVER`(`hybrid` 수령 확인) → 자동 `RETURN_LOOKOUT` → `WATCHING_IDLE` **성공**
+  - Cycle 2 (`bottle`, `"이거 옮겨줘"`): `[0.4472, -0.0357, 0.1125] m`, `W=41.4 mm` → 인양 중 `FORCE_EXCEEDED`(`delta_n=39.4 N > 20.0 N`, `holding_object=true`) → **재시도 없이 즉시 `NEED_OPERATOR`(Fail-Hold) 전환** 확인
+- **실제 분산 통합에서 발굴된 후속 개선 과제 3건**:
+  1. **비동기 원격 세그 응답 경합**: `grasp_estimator_node`가 `/seg/target_uv`를 비동기로 보내는 동시에 로컬 3D CC 결과를 즉시 반환하므로, 추론·전송 지연 시 `/seg/target_cloud`가 `move_to_pre_grasp` 도중에 늦게 도착 (`cycle2`). → `mode="remote_seg"`에서 요청 ID/타임아웃 기반 동기 대기 또는 실행 중 늦은 결과 폐기 게이트 추가 필요.
+  2. **합성 단순 도형 prompt-free 클래스 오라벨**: `yoloe-11s-seg-pf`가 무텍스처 원통/구를 `'stop light'`, `'traffic light'` 등으로 분류. → 시뮬 평가 시 텍스트 프롬프트(`classes:="cup,bottle,remote,apple"`) 또는 텍스처 자산 적용 검토.
+  3. **원격 depth 타임스탬프 매칭 여유**: `mask_to_3d_node`에서 간헐적으로 `closest dt = 134 ~ 267 ms > max_depth_dt_s(100 ms)` 경고 발생. → 2PC 분산 환경에서는 `max_depth_dt_s`를 `0.25~0.30 s`로 조정하거나 압축 전송 병행 검토.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — GPU 추론 노드와 시뮬·제어·오케스트레이터가 물리 PC 및 프로세스 단위로 완전 분리.
+  2. **프로세스·제어권 경계**: 통과 — `cobot2_control` 단일 제어권 유지, GPU 호스트는 세그 결과 토픽만 발행.
+  3. **표준 인터페이스 계약**: 통과 — 표준 ROS 2 `PointStamped` / `PointCloud2` / `Detection3DArray` 및 `cobot2_msgs` 정식 계약으로 2PC 통신 완료.
+  4. **패키지·디렉터리 구조**: 통과 — 검증 스크립트·산출물은 모두 미추적 `runs/remote_seg_gz_e2e/`에만 저장.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(코드 미변경; 발굴 과제 3건은 후속 개선 항목으로 기록.)*
+- **검증 근거**: `runs/remote_seg_gz_e2e/{summary.json, camera_lookout_rgb.png, remote_seg_overlay.png, grasp_overlay_cycle1_cup_handover.png, grasp_overlay_cycle2_bottle_place.png}`.
+
+### Unit 5 — 정식 `SegmentAtPixel.action` 단발성 원격 세그멘테이션 구현 및 검증 (`2026-12-30`)
+- **목적**: Unit 4에서 확인된 비동기 `/seg/target_uv` ↔ `/seg/target_cloud` 토픽-RPC 응답 경합을 임시 `Event` 패치 없이 정식 ROS 2 Action 계약으로 교체.
+- **구현 내용**:
+  - `cobot2_msgs/action/SegmentAtPixel.action` 추가(`sensor_msgs` 의존성 `CMakeLists.txt`·`package.xml` 동시 반영; `use_latest_frame` 제거, 스냅샷 우선 + 빈 `rgb.data` 시 서버 최신 동기 캐시 폴백).
+  - `cobot2_perception/segment_backends.py`: `rclpy` 비의존 순수 Python 추론 백엔드(`mock` / `sam2` / `yoloe`) 및 `backproject_mask_to_cloud_xyz` 분리.
+  - `cobot2_perception/segment_action_server_node.py`: 독립 Action 서버 노드(`/cobot2/segment_at_pixel`, `ReentrantCallbackGroup` + `_infer_lock` 직렬화로 추론 중 즉시 `Cancel` 수락 및 백엔드 경합 차단).
+  - `cobot2_perception/grasp_estimator_node.py`: 별도 `MutuallyExclusiveCallbackGroup` 기반 `ActionClient` 연동 (`mode="remote_seg"` 및 `perception_mode=remote_seg` 경로에서 스냅샷 전송, 타임아웃 시 `cancel_goal_async()` 호출 및 기존 `primary_target` 미덮어쓰기).
+  - `.gitignore`: `.env`, `.env.*` 추가.
+- **검증 결과** (`ROS_DOMAIN_ID=99`, `LOCALHOST` 격리, `MultiThreadedExecutor(num_threads=6)`, `backend=mock`):
+  - `colcon build --symlink-install --packages-select cobot2_msgs cobot2_perception`: 통과 (`18.1 s`)
+  - `pytest tests/test_segment_action.py tests/test_orchestrator_stage_a.py tests/test_canonical_closed_loop.py tests/test_pick_guards.py -v`: **`32 passed` (`23.11 s`)**
+  - Goal 내 스냅샷 1:1 분할: 피드백 `["ENCODING", "SEGMENTING", "BACKPROJECTING"]`, `1,495 pts`, `median_z_m=0.4`
+  - 빈 `rgb.data` 서버 캐시 폴백: `1,495 pts`
+  - 지연(`2.0 s`) Cancel 및 후속 Goal 격리: `cancel_error_code="CANCELED"`, `cancel_elapsed_s=0.17 s`, 후속 `next_goal_label="after_cancel"`
+  - `GraspEstimatorNode` 종단(`/cobot2/estimate_grasp(mode="remote_seg")`): `source="segment_action:/cobot2/segment_at_pixel"`, `position_m=[0.4, -0.0, 0.15]`, 타임아웃(`1.0 s < 2.0 s`) 후 기존 `primary_target` `"cup"` 보존
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — AST 검사로 `segment_backends.py` 내 `rclpy`·`cobot2_msgs` 미의존 확인; `universal_seg_tools`에 `cobot2_msgs` 의존성 미추가.
+  2. **프로세스·제어권 경계**: 통과 — `segment_action_server_node`는 추론·점군 역투영만 수행하고 로봇/그리퍼 제어권 침범 없음.
+  3. **표준 인터페이스 계약**: 통과 — `mode="remote_seg"`는 정식 `SegmentAtPixel.action`만 경유하며 Goal ID 기반 1:1 정합·취소·피드백 보장.
+  4. **패키지·디렉터리 구조**: 통과 — `cobot2_msgs`·`cobot2_perception` 표준 ROS 2 패키지 내 배치, `CMakeLists.txt`·`package.xml`·`setup.py` 동시 갱신.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(미검증 경계: 실제 RTX 5070 `SAM 2` 추론 + 2PC DDS 전송 지연은 Unit 2에서 검증 예정.)*
+- **검증 근거**: `runs/segment_action_unit1_verify_20261230.json`.
