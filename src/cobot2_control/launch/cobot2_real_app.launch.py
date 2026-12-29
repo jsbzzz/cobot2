@@ -32,7 +32,7 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("floor_z_m", default_value="0.0036", description="D435i depth tabletop Z in base_link [m]"),
         DeclareLaunchArgument("zones_config", default_value=default_zones_real, description="실기 TCP 기준 작업공간/구역 YAML"),
         DeclareLaunchArgument("auto_move_lookout", default_value="false", description="실기 안전을 위해 기본 false (HMI에서 수동 클릭)"),
-        DeclareLaunchArgument("enable_closed_loop_refine", default_value="true", description="2-Step Pre-grasp Look-again"),
+        DeclareLaunchArgument("enable_closed_loop_refine", default_value="false", description="2-Step Pre-grasp Look-again (실기 기본 false)"),
         DeclareLaunchArgument("use_compressed", default_value="true", description="실기 LAN 대역폭 보호: JPEG/PNG compressed 토픽 구독"),
         DeclareLaunchArgument("record_bag", default_value="true", description="Record MCAP episode bags into <ws>/bag/"),
         DeclareLaunchArgument("bag_profile", default_value="debug", description="debug | train"),

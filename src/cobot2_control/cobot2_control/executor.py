@@ -19,7 +19,7 @@ from .m0609_arm import (
     joint_gap,
     pose_gap,
 )
-from .planners import TidySlotManager, apply_keep_level_pose, compute_pick_plan
+from .planners import TidySlotManager, apply_keep_level_pose, compute_minimal_open_width_mm, compute_pick_plan
 from .primitives import (
     AnyOf,
     ArmStep,
@@ -556,18 +556,18 @@ class TaskExecutor:
             cur_grip_w = None
         if cur_grip_w is None or float(cur_grip_w) > transit_w + 5.0:
             self._emit_event(ctx, TaskPhase.APPROACH, "narrow_gripper_transit", {"width_mm": transit_w})
-            ctx.step_history.append(
-                self.execute_grip_step(
-                    GripStep(
-                        width_mm=transit_w,
-                        force_n=ctx.constraints.grip_force_n,
-                        expect_object=None,
-                        label="transit_narrow",
-                    ),
-                    cancel_event=ctx.cancel_event,
-                    recorder=ctx.recorder,
-                )
+            narrow = self.execute_grip_step(
+                GripStep(
+                    width_mm=transit_w,
+                    force_n=ctx.constraints.grip_force_n,
+                    expect_object=None,
+                    label="transit_narrow",
+                ),
+                cancel_event=ctx.cancel_event,
+                recorder=ctx.recorder,
             )
+            ctx.step_history.append(narrow)
+            self._reject_if_gripper_occupied(ctx, narrow, transit_w, cur_grip_w)
 
         # 2) 좁은 폭 상태로 6-DoF Pre-grasp까지 이동 (pick_up -> pick_over -> [DART] -> pick_above)
         self._emit_event(ctx, TaskPhase.APPROACH, "move_to_pre_grasp", {"spot_mm": plan["spot_mm"]})
@@ -592,6 +592,10 @@ class TaskExecutor:
             )
 
         # 3) 2-Step Closed-Loop (`Pre-grasp Look-again`): 근접 RGB-D 재관측 + 재중심화 + 최소 개방 폭 산출
+        # NOTE(backlog): D435i 근거리(<28 cm) 깊이 오차로 실기는 기본 OFF 유지.
+        #   - REFINE_IMPLAUSIBLE 확장 검토(실기 테스트 후 적용): 높이 급증(가림/잔여 물체)은 차단 또는 상승 재확인,
+        #     깊이 결손으로 인한 높이/폭 급감은 초기 Lookout 관측값 폴백 또는 유효 거리(>=30~35 cm) 밖 재관측.
+        #   - TARGET_LOST 확장 검토: 제자리 재촬영 대신 RGB 2D 객체 추적·정렬 또는 유효 거리 밖 재관측 적용.
         if ctx.constraints.enable_closed_loop_refine and self._grasp_refiner is not None:
             # 손목 카메라 진동 안정화 대기 (취소 즉시 반응)
             if ctx.cancel_event is not None and ctx.cancel_event.wait(0.15):
@@ -611,6 +615,7 @@ class TaskExecutor:
                 )
             elif ref.refined_target is not None:
                 cur_pre_pose = self.arm.get_pose(ref=0)
+                first_width_mm = float(command.target.width_mm)
                 command.target = ref.refined_target
                 plan = compute_pick_plan(
                     command.target,
@@ -622,6 +627,15 @@ class TaskExecutor:
                 )
                 if ref.recommended_open_width_mm > 0.0:
                     plan["open_width_mm"] = float(ref.recommended_open_width_mm)
+                if float(command.target.clearance_width_mm) <= 0.0:
+                    # 근접 시야에서는 구형·고곡률 물체 일부만 보여 폭이 과소 추정될 수 있으므로,
+                    # 인접 장애물 회랑 제약이 없으면 초기 측정 폭까지 포괄하도록 개방 폭 하한을 보장합니다.
+                    first_open_mm, _ = compute_minimal_open_width_mm(
+                        first_width_mm,
+                        margin_per_side_mm=float(ctx.constraints.finger_margin_per_side_mm),
+                        max_open_mm=min(MAX_WIDTH_MM, float(self.zone_config.max_grasp_width_mm)),
+                    )
+                    plan["open_width_mm"] = max(float(plan["open_width_mm"]), first_open_mm)
                 ctx.tip_above_table_mm = float(plan["tip_above_table_mm"])
                 self._emit_event(
                     ctx,
@@ -769,6 +783,41 @@ class TaskExecutor:
                 f"알 수 없는 구역명입니다: '{zone_name}' (등록 구역: {sorted(self.zone_config.zones)})",
             )
         return list(self.zone_config.zones[zone_name])
+
+    def _reject_if_gripper_occupied(
+        self,
+        ctx: _RunContext,
+        narrow: StepOutcome,
+        transit_w: float,
+        width_before_mm: Optional[float],
+    ) -> None:
+        """이동용 닫힘 폭까지 닫히지 않으면 실물 그리퍼에 이미 물체가 있으므로 새 파지를 차단합니다.
+
+        - 방금 닫으면서 문 물체(`width_before > got + 2 mm`)는 닫기 전 폭으로 재개방 후 중단.
+        - 원래부터 물고 있던 물체는 공중 낙하를 막기 위해 열지 않고 `holding_object=True`로 동기화 후 중단.
+        """
+        got = narrow.final_width_mm
+        if got is None or not narrow.grip_detected or float(got) <= transit_w + 5.0:
+            return
+        if width_before_mm is not None and float(width_before_mm) > float(got) + 2.0:
+            self.execute_grip_step(
+                GripStep(
+                    width_mm=float(width_before_mm),
+                    force_n=ctx.constraints.grip_force_n,
+                    expect_object=None,
+                    label="transit_undo",
+                ),
+                cancel_event=ctx.cancel_event,
+                recorder=ctx.recorder,
+            )
+        else:
+            ctx.holding_object = True
+            self._holding_object = True
+        raise TaskExecutionError(
+            "GRIPPER_OCCUPIED",
+            f"손가락 사이에 이미 물체가 있습니다 (실측 폭 {float(got):.1f} mm). "
+            "그리퍼 상태를 확인·정리한 뒤 다시 실행하세요.",
+        )
 
     def _execute_place_at_pose(
         self,

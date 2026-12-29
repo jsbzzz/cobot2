@@ -519,6 +519,12 @@ class TaskExecutorNode(Node):
         with self._lock:
             self._active_phase = ev.phase.value
             gh = self._active_goal_handle
+        # HMI/터미널 창을 닫은 뒤에도 ~/.ros/log에서 실행 단계와 실패 원인을 추적할 수 있도록 기록합니다.
+        line = f"[Task {ev.task_id}] {ev.phase.value}/{ev.event} {ev.detail or ''}"
+        if ev.event in ("task_failed", "task_rejected"):
+            self.get_logger().error(line)
+        else:
+            self.get_logger().info(line)
         if gh is not None:
             fb = ExecuteTask.Feedback()
             fb.task_id = ev.task_id

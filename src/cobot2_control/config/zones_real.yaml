@@ -24,7 +24,7 @@ defaults:
   approach_clearance_mm: 120.0
   transit_gripper_width_mm: 20.0
   finger_margin_per_side_mm: 11.0
-  enable_closed_loop_refine: true
+  enable_closed_loop_refine: false  # 실기 D435i 근거리(<28cm) 깊이 오차 방지를 위해 기본 OFF (향후 RGB 추적으로 대체)
   lift_mm: 100.0
   travel_speed_mm_s: 35.0       # 실기 초기 검증용 보수적 이동 속도
   descend_speed_mm_s: 15.0

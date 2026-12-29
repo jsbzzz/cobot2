@@ -33,8 +33,10 @@ def render_grasp_overlay(
     click_uv: Optional[Tuple[int, int]] = None,
     drag_uv: Optional[Tuple[int, int]] = None,
     open_width_m: Optional[float] = None,
+    fingertips_base: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    image_age_s: float = 0.0,
 ) -> np.ndarray:
-    """Draw 6-DoF grasp center, closing axis, RG2 finger pads, and minimal pre-open span onto RGB image."""
+    """Draw 6-DoF grasp center, closing axis, RG2 finger pads, live fingertips, and frozen-stream alert."""
     import cv2
 
     vis = rgb.copy()
@@ -141,4 +143,21 @@ def render_grasp_overlay(
                 vis, f"DEST {secondary.name}", (max(8, s_px[0] - 40), min(vis.shape[0] - 10, s_px[1] + 22)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, (60, 200, 255), 2,
             )
+
+    if fingertips_base is not None and intrinsics is not None and T_cam_base is not None:
+        px = [_project_base_to_px(np.asarray(p, dtype=np.float64), intrinsics, T_cam_base) for p in fingertips_base]
+        if px[0] is not None and px[1] is not None:
+            cv2.line(vis, px[0], px[1], (255, 150, 30), 1, cv2.LINE_AA)
+            for p in px:
+                cv2.circle(vis, p, 7, (255, 150, 30), 2, cv2.LINE_AA)
+            mid = ((px[0][0] + px[1][0]) // 2, (px[0][1] + px[1][1]) // 2)
+            cv2.drawMarker(vis, mid, (255, 150, 30), cv2.MARKER_TILTED_CROSS, 14, 2)
+
+    if image_age_s > 0.7:
+        h_img, w_img = vis.shape[:2]
+        cv2.rectangle(vis, (0, 0), (w_img - 1, h_img - 1), (230, 30, 30), 6)
+        cv2.putText(
+            vis, f"CAMERA FROZEN {image_age_s:.1f}s", (14, h_img - 18),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (230, 30, 30), 2, cv2.LINE_AA,
+        )
     return vis

@@ -174,6 +174,10 @@ class HmiRosBridge:
 
     def log(self, category: str, text: str) -> None:
         self.log_q.put((category.upper(), f"[{time.strftime('%H:%M:%S')}] {text}"))
+        try:  # 창을 닫은 뒤에도 ~/.ros/log 파일에서 전체 HMI 로그를 추적할 수 있도록 기록
+            self.node.get_logger().info(f"[{category.upper()}] {text}")
+        except Exception:
+            pass
 
     def next_id(self, prefix: str = "hmi") -> str:
         self._seq += 1
@@ -863,10 +867,25 @@ class HmiRosBridge:
         with self.lock:
             self.peak_force_n = 0.0
 
+    def fetch_zones_config_path(self, callback: Callable[[str], None], *, timeout_sec: float = 5.0) -> None:
+        """실행 중인 task_executor가 사용하는 zones 설정 파일 경로를 조회합니다 (비차단)."""
+
+        def _worker():
+            if not self.srv_get_params.wait_for_service(timeout_sec=timeout_sec):
+                return
+            fut = self.srv_get_params.call_async(self._GetParameters.Request(names=["zones_config"]))
+            t0 = time.monotonic()
+            while not fut.done() and time.monotonic() - t0 < timeout_sec:
+                time.sleep(0.02)
+            if fut.done() and fut.result() is not None and fut.result().values:
+                callback(str(fut.result().values[0].string_value))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def get_camera_fps(self) -> Tuple[float, float]:
         def _fps(ts: Deque[float]) -> float:
-            if len(ts) < 2:
-                return 0.0
+            if len(ts) < 2 or time.monotonic() - ts[-1] > 1.0:
+                return 0.0  # 영상 수신이 끊기면 이전 FPS를 유지하지 않고 0.0으로 표시
             span = ts[-1] - ts[0]
             return (len(ts) - 1) / span if span > 1e-3 else 0.0
 

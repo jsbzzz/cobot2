@@ -26,6 +26,9 @@ class CameraGraspPanel(ttk.LabelFrame):
         self.bridge = bridge
         self.zone_cfg = load_zone_config()
         self._floor_mm: float = float(self.zone_cfg.floor_z_mm)
+        self._zones_path: Optional[str] = None
+        self._zones_applied: bool = False
+        self._zones_next_fetch: float = 0.0
         self._photo = None
         self._raw_w: int = 640
         self._raw_h: int = 480
@@ -171,6 +174,36 @@ class CameraGraspPanel(ttk.LabelFrame):
 
         self._redraw_6dof_widgets()
 
+    def _sync_floor_from_server(self) -> None:
+        """서버(task_executor)가 사용 중인 zones 파일로 바닥 높이를 동기화합니다 (실기 29.5 mm / Gazebo 99 mm)."""
+        if self._zones_applied:
+            return
+        if self._zones_path is None:
+            now = time.monotonic()
+            if now >= self._zones_next_fetch:
+                self._zones_next_fetch = now + 5.0
+                self.bridge.fetch_zones_config_path(lambda path: setattr(self, "_zones_path", path), timeout_sec=2.0)
+            return
+        self._zones_applied = True
+        if not self._zones_path:
+            return
+        try:
+            cfg = load_zone_config(self._zones_path)
+        except Exception as exc:
+            self.bridge.log("WARN", f"서버 zones 설정 읽기 실패 — 바닥 높이 {self._floor_mm:.1f} mm 유지: {exc}")
+            return
+        self.zone_cfg = cfg
+        self._floor_mm = float(cfg.floor_z_mm)
+        self._redraw_6dof_widgets()
+        self.bridge.log("INFO", f"작업대 바닥 높이를 서버 설정으로 동기화했습니다: {self._floor_mm:.1f} mm")
+
+    def _object_height_mm(self) -> float:
+        """물체 높이(mm). 카메라 기준 상면 Z와 TCP 기준 바닥 Z의 영점 차이를 섞지 않도록 추정 높이를 사용합니다."""
+        try:
+            return max(15.0, float(self.ent_h.get()))
+        except Exception:
+            return 90.0
+
     # ----- Coordinate Mapping (Canvas <-> Raw Camera Resolution e.g. 1280x720 or 640x480) -----
 
     def _clamp_canvas(self, x: int, y: int) -> Tuple[int, int]:
@@ -220,11 +253,7 @@ class CameraGraspPanel(ttk.LabelFrame):
         if ratio is None:
             self.ent_zg.set("")
         else:
-            try:
-                z_top = float(self.ent_z.get())
-            except Exception:
-                z_top = self._floor_mm + 90.0
-            h_obj = max(15.0, z_top - self._floor_mm)
+            h_obj = self._object_height_mm()
             zg = max(self._floor_mm + 8.0, self._floor_mm + h_obj * float(ratio))
             self.ent_zg.set(f"{zg:.1f}")
         self._on_live_6dof_widget_changed()
@@ -291,11 +320,8 @@ class CameraGraspPanel(ttk.LabelFrame):
         top_y, bot_y = 16.0, 90.0
         zc.create_line(8, bot_y, 70, bot_y, fill="#adb5bd", width=2)
         zc.create_text(39, 98, text=f"바닥 {self._floor_mm:.0f}", fill="#868e96", font=("Sans", 7))
-        try:
-            z_top = max(self._floor_mm + 15.0, float(self.ent_z.get()))
-        except Exception:
-            z_top = self._floor_mm + 90.0
-        h_obj = max(15.0, z_top - self._floor_mm)
+        h_obj = self._object_height_mm()
+        z_top = self._floor_mm + h_obj
         zc.create_rectangle(24, top_y, 54, bot_y, fill="#1f4e3d", outline="#3fb950", width=1)
         zc.create_text(39, 8, text=f"상면 {z_top:.0f}", fill="#69db7c", font=("Sans", 7))
 
@@ -489,6 +515,7 @@ class CameraGraspPanel(ttk.LabelFrame):
         self.bridge.log("INFO", "선택된 타깃 및 오버레이를 초기화했습니다.")
 
     def refresh(self) -> None:
+        self._sync_floor_from_server()
         vm = self.view_mode.get()
         with self.bridge.lock:
             if vm == "grasp_overlay":

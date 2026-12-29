@@ -133,7 +133,8 @@ class _FakeGripperBackend:
             raise ArmCanceled("그리퍼 취소")
         self.last_force_n = float(force_n)
         target_w = float(width_mm)
-        if self.virtual_object_mm is not None and target_w < self.virtual_object_mm <= self.width_mm:
+        # 물체는 파지(완전 닫힘) 때만 손가락 사이에 있습니다. 공중 이동용 좁힘(transit_narrow) 때는 비어 있습니다.
+        if self.virtual_object_mm is not None and target_w <= 5.0 and target_w < self.virtual_object_mm <= self.width_mm:
             self.width_mm = self.virtual_object_mm
             self.holding = True
             return GripFeedback(self.width_mm, True, False, True, effort_n=self.last_force_n, source="fake")

@@ -148,6 +148,9 @@ class GraspEstimatorNode(Node):
         self.latest_depth_m: Optional[np.ndarray] = None
         self._latest_depth_comp: Optional[Tuple[bytes, str]] = None
         self._decoded_depth_mono: float = -1.0
+        self._latest_depth_stamp = None
+        self._decoded_depth_stamp = None
+        self._latest_rgb_mono: float = 0.0
         self.latest_depth_mono: float = 0.0
         self.latest_info: Optional[Tuple[float, float, float, float]] = None
         self.latest_cam_frame: str = "camera_color_optical_frame"
@@ -267,10 +270,10 @@ class GraspEstimatorNode(Node):
                 self.publish_sf_debug = bool(p.value)
         return SetParametersResult(successful=True)
 
-    def _lookup_rg2_link_transforms(self) -> Dict[str, np.ndarray]:
+    def _lookup_rg2_link_transforms(self, stamp=None) -> Dict[str, np.ndarray]:
         tfs: Dict[str, np.ndarray] = {}
         for lname in RG2_LINK_NAMES:
-            T = self._lookup_T_base_cam(lname)
+            T = self._lookup_T_base_cam(lname, stamp)
             if T is not None:
                 tfs[lname] = T
         return tfs
@@ -343,10 +346,32 @@ class GraspEstimatorNode(Node):
         pc.data = bytes(buf)
         self.sf_cloud_pub.publish(pc)
 
-    def _lookup_T_base_cam(self, frame_id: str) -> Optional[np.ndarray]:
+    def _stamp_is_usable(self, stamp) -> bool:
+        """멀티 PC 시계 오차가 크면 엉뚱한 과거 자세를 조회하게 되므로 허용 범위(-0.05..0.5s) 내에만 사용."""
+        try:
+            age_s = (self.get_clock().now() - rclpy.time.Time.from_msg(stamp)).nanoseconds * 1e-9
+        except Exception:
+            return False
+        if -0.05 <= age_s <= 0.5:
+            return True
+        self.get_logger().warning(
+            f"깊이 영상 촬영 시각이 현재와 {age_s:+.2f}초 차이 납니다. 최신 TF로 폴백합니다 (시계 동기화 확인).",
+            throttle_duration_sec=5.0,
+        )
+        return False
+
+    def _lookup_T_base_cam(self, frame_id: str, stamp=None) -> Optional[np.ndarray]:
+        """`stamp` 지정 시 촬영 시각 TF 우선 조회, 불가 시 최신 TF 폴백."""
         src = frame_id.strip("/") or "camera_color_optical_frame"
         try:
-            tf = self.tf_buffer.lookup_transform("base_link", src, rclpy.time.Time())
+            tf = None
+            if stamp is not None and (getattr(stamp, "sec", 0) or getattr(stamp, "nanosec", 0)) and self._stamp_is_usable(stamp):
+                try:
+                    tf = self.tf_buffer.lookup_transform("base_link", src, rclpy.time.Time.from_msg(stamp))
+                except Exception:
+                    tf = None
+            if tf is None:
+                tf = self.tf_buffer.lookup_transform("base_link", src, rclpy.time.Time())
             t = tf.transform.translation
             q = tf.transform.rotation
             T = np.eye(4, dtype=np.float64)
@@ -363,15 +388,18 @@ class GraspEstimatorNode(Node):
             return
         with self.lock:
             self.latest_rgb = rgb
+            self._latest_rgb_mono = time.monotonic()
 
     def _on_rgb_compressed(self, msg: CompressedImage) -> None:
         # 30Hz 전 프레임 즉시 디코딩을 피하고 raw 바이트만 보관 -> _tick_overlay(10Hz)에서 지연 디코딩
         if not msg.data:
             return
         raw_bytes = bytes(msg.data)
+        now = time.monotonic()
         with self.lock:
             self._latest_rgb_comp_bytes = raw_bytes
-            self._latest_rgb_comp_mono = time.monotonic()
+            self._latest_rgb_comp_mono = now
+            self._latest_rgb_mono = now
 
     def _get_latest_rgb(self) -> Optional[np.ndarray]:
         with self.lock:
@@ -406,6 +434,8 @@ class GraspEstimatorNode(Node):
             self._latest_depth_comp = None
             self.latest_depth_mono = time.monotonic()
             self._decoded_depth_mono = self.latest_depth_mono
+            self._latest_depth_stamp = msg.header.stamp
+            self._decoded_depth_stamp = msg.header.stamp
             self.depth_cond.notify_all()
 
     def _on_depth_compressed(self, msg: CompressedImage) -> None:
@@ -417,14 +447,17 @@ class GraspEstimatorNode(Node):
         with self.depth_cond:
             self._latest_depth_comp = (raw_bytes, fmt)
             self.latest_depth_mono = time.monotonic()
+            self._latest_depth_stamp = msg.header.stamp
             self.depth_cond.notify_all()
 
-    def _get_latest_depth_m(self) -> Optional[np.ndarray]:
+    def _get_latest_depth_with_stamp(self) -> Tuple[Optional[np.ndarray], Any]:
         with self.lock:
             comp = self._latest_depth_comp
             d_mono = self.latest_depth_mono
             dec_mono = self._decoded_depth_mono
             cached = self.latest_depth_m
+            stamp = self._latest_depth_stamp
+            cached_stamp = self._decoded_depth_stamp
         if comp is not None and d_mono > dec_mono:
             import cv2
 
@@ -441,10 +474,15 @@ class GraspEstimatorNode(Node):
                     with self.lock:
                         self.latest_depth_m = dm
                         self._decoded_depth_mono = d_mono
-                    return dm
+                        self._decoded_depth_stamp = stamp
+                    return dm, stamp
             except Exception:
-                return cached
-        return cached
+                return cached, cached_stamp
+        return cached, cached_stamp
+
+    def _get_latest_depth_m(self) -> Optional[np.ndarray]:
+        dm, _ = self._get_latest_depth_with_stamp()
+        return dm
 
     def _on_info(self, msg: CameraInfo) -> None:
         intr = (float(msg.k[0]), float(msg.k[4]), float(msg.k[2]), float(msg.k[5]))
@@ -722,7 +760,7 @@ class GraspEstimatorNode(Node):
                     return response
             intr = self.latest_info
             cam_frame = self.latest_cam_frame
-        dm = self._get_latest_depth_m()
+        dm, depth_stamp = self._get_latest_depth_with_stamp()
 
         if dm is None or intr is None:
             response.success = False
@@ -730,7 +768,7 @@ class GraspEstimatorNode(Node):
             response.message = "깊이 영상 또는 CameraInfo가 준비되지 않았습니다."
             return response
 
-        T_base_cam = self._lookup_T_base_cam(cam_frame)
+        T_base_cam = self._lookup_T_base_cam(cam_frame, depth_stamp)
         if T_base_cam is None:
             response.success = False
             response.error_code = "TF_UNAVAILABLE"
@@ -738,7 +776,7 @@ class GraspEstimatorNode(Node):
             return response
 
         initial = estimate_from_ros_msg(request.initial_target)
-        link_tfs = self._lookup_rg2_link_transforms()
+        link_tfs = self._lookup_rg2_link_transforms(depth_stamp)
         active_sf = (
             self.urdf_self_filter
             if (self.self_filter_mode == "urdf_mesh" and self.urdf_self_filter is not None and link_tfs)
@@ -766,11 +804,12 @@ class GraspEstimatorNode(Node):
         response.yaw_shift_deg = float(outcome.yaw_shift_deg)
         response.width_delta_m = float(outcome.width_delta_m)
         response.recommended_open_width_m = float(outcome.recommended_open_width_m)
-        if outcome.refined is not None:
+        if outcome.success and outcome.refined is not None:
+            # 실패한 재관측 결과로 기존 클릭 타깃(/cobot2/primary_target)을 덮어쓰지 않음
             msg = self._publish_target(
                 outcome.refined,
                 role="primary",
-                open_width_m=outcome.recommended_open_width_m if outcome.success else None,
+                open_width_m=outcome.recommended_open_width_m,
             )
             response.refined_target = msg
         self.get_logger().info(f"[RefineGrasp] ok={response.success} code={response.error_code} | {response.message}")
@@ -821,6 +860,7 @@ class GraspEstimatorNode(Node):
             c_uv = self.last_click_uv
             d_uv = self.last_drag_uv
             rec_open = self.last_recommended_open_m
+            rgb_age_s = (time.monotonic() - self._latest_rgb_mono) if self._latest_rgb_mono > 0.0 else 0.0
         if rgb is None:
             return
         T_base_cam = self._lookup_T_base_cam(cam_frame)
@@ -833,6 +873,12 @@ class GraspEstimatorNode(Node):
             click_uv=c_uv,
             drag_uv=d_uv,
             open_width_m=rec_open,
+            fingertips_base=(
+                self.urdf_self_filter.fingertip_points_base(self._lookup_rg2_link_transforms())
+                if self.urdf_self_filter is not None
+                else None
+            ),
+            image_age_s=rgb_age_s,
         )
         try:
             now_msg = self.get_clock().now().to_msg()
