@@ -193,3 +193,41 @@
   4. **패키지·디렉터리 구조**: 통과 — `cobot2_msgs`·`cobot2_perception` 표준 ROS 2 패키지 내 배치, `CMakeLists.txt`·`package.xml`·`setup.py` 동시 갱신.
   5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(미검증 경계: 실제 RTX 5070 `SAM 2` 추론 + 2PC DDS 전송 지연은 Unit 2에서 검증 예정.)*
 - **검증 근거**: `runs/segment_action_unit1_verify_20261230.json`.
+
+### Unit 6 — 2PC 실환경 `SAM 2` `SegmentAtPixel.action` 검증 (`2026-12-30`)
+- **실행 구성**: `ROS_DOMAIN_ID=44`, `rmw_fastrtps_cpp`, `SUBNET` (노트북 `192.168.219.108` `wlp2s0` ↔ GPU 호스트 `192.168.219.107` `eno1`, `NVIDIA GeForce RTX 5070`, `sam2.1_s.pt`, `cobot2_isaac/runs/unit2_sam2/run_server.sh`, 입력 `camera_lookout_rgb.png` `640×480`, `cup (411, 227)`, `depth_encoding=16UC1`, `payload=1500.0 KB`)
+- **실측 결과**:
+  - `point_prompt` (워밍업 후 2회차): **`rtt_s=0.180 s`**, 추론(`SEGMENTING → BACKPROJECTING`) **`0.052 s`**, `mask_px=4,771`, `cloud_points=4,096`, `score=0.9` *(1회차 워밍업 `32FC1` 포함 `rtt_s=0.710 s`, 추론 `0.451 s`)*
+  - `auto_mask_nearest`: **`rtt_s=2.025 s`**, 추론 **`1.851 s`**, `mask_px=4,871`, `cloud_points=4,096`, `score=0.9`
+  - **결론**: 동일 마스크 정밀도에서 `point_prompt`가 GPU 추론 **35.6배**, 전체 왕복 **11.3배** 빠름. 기본 `remote_seg_timeout_s=4.0 s` 유지 가능.
+- **실제 분산 환경에서 확인된 후속 과제**:
+  1. GPU 호스트 `FASTRTPS_DEFAULT_PROFILES_FILE`(`/home/jsb/.ros/fastdds_whitelist.xml`)에 구 DHCP IP가 고정되어 `127.0.0.1`에만 바인딩되는 문제 확인(실행 스크립트에서 `unset`으로 격리).
+  2. GPU 호스트 UDP 수신 버퍼 기본값(`net.core.rmem_default=212 KB`)이 대용량 `32FC1` 스냅샷(`2.15 MB`) 연속 전송 시 패킷 드롭을 유발 (`16UC1` `1.5 MB` 전환 후 양쪽 모드 연속 통과). 향후 `1280×720` 실기 스냅샷 대응 시 `sysctl` 버퍼 상향 및/또는 압축 전송 옵션 검토 필요.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — 코어 코드 미변경, 실행 스크립트·프로브 모두 미추적 `runs/`에 격리.
+  2. **프로세스·제어권 경계**: 통과 — GPU 호스트는 `SegmentAtPixel` Action 서버만 기동.
+  3. **표준 인터페이스 계약**: 통과 — 정식 `SegmentAtPixel.action` 2PC 통신 검증 완료.
+  4. **패키지·디렉터리 구조**: 통과 — 산출물 모두 미추적 `runs/unit2_sam2_2pc/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
+- **검증 근거**: `runs/unit2_sam2_2pc/{summary.json, overlay_point_prompt.png, overlay_auto_mask_nearest.png}`.
+
+### Unit 7 — 선택적 마이크 캡처 · VAD · Whisper STT 연동 (`cobot2_orchestrator`, `2026-12-30`)
+- **목적**: 마이크·OpenAI API 키가 없는 환경에서도 기존 CLI(`/voice/submit_utterance`) 경로를 100% 유지하면서, 헤드리스 `voice_gateway_node`에 선택적 실시간 마이크 입력 및 Whisper STT·보조 LLM 정규화 경로를 분리 추가.
+- **구현 내용**:
+  - `cobot2_orchestrator/voice_audio.py`: `rclpy`·`PyQt5`·`subprocess` 비의존 순수 Python 모듈 (`VoiceAudioConfig`, `EnergyVadSegmenter` pre-roll 포함, `OpenAIWhisperTranscriber`, `OpenAILlmNormalizer`, `MicCaptureWorker` 데몬 스레드). `sounddevice`·`openai`는 활성화 시점에만 지연 import.
+  - `cobot2_orchestrator/voice_gateway_node.py`: 기본 비활성(`enable_mic: false`, `enable_llm_fallback: false`) 파라미터 추가. 마이크 전사 결과와 CLI 입력 모두 동일한 `_handle_transcript()`/`parse_utterance()` → `/voice/events` 순서 계약을 공유. LLM 보조 정규화는 규칙 파서에서 `KIND_COMMAND`가 없을 때만 개입하며 출력 문장을 다시 `parse_utterance()`에 통과시켜 이벤트 계약을 우회하지 않음.
+  - `config/orchestrator_stage_a.yaml`: 선택적 마이크·STT·LLM 기본값 명시.
+  - API 키 보안: 환경변수(`OPENAI_API_KEY`) 런타임 조회만 허용하며 코드·YAML·로그·예외·문서 어디에도 키 값을 저장하지 않음.
+- **검증 결과** (`ROS_DOMAIN_ID=99`, `LOCALHOST` 격리):
+  - `colcon build --symlink-install --packages-select cobot2_orchestrator`: 통과 (`2.18 s`)
+  - YAML 스키마 검증(`ros__parameters` 17키): 통과
+  - `pytest tests/test_voice_audio.py tests/test_orchestrator_stage_a.py tests/test_segment_action.py tests/test_canonical_closed_loop.py tests/test_pick_guards.py -v`: **`37 passed` (`23.23 s`)**
+  - `EnergyVadSegmenter`: 무음 무시, 짧은 충격음(`0.1 s < 0.30 s`) 폐기, `pre-roll` 포함 16-bit mono WAV 방출, `reset()` 후 최대 길이(`1.20 s`) 강제 분할 확인
+  - `VoiceGatewayNode`: 기본값에서 `_mic_worker is None`·`_llm_normalizer is None` 확인, `cli_unit3` / `mic_whisper` / `mic_whisper_llm` 3개 입력 경로 모두 동일한 `VoiceEvent` 순서 발행 확인
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — AST 검사로 `voice_audio.py` 내 `rclpy`·`PyQt5`·`subprocess`·하드코딩 경로/키 미포함 확인; GUI 병합 없음.
+  2. **프로세스·제어권 경계**: 통과 — `voice_gateway_node`는 `/voice/events` 발행만 담당하며 로봇/그리퍼 제어권 침범 없음.
+  3. **표준 인터페이스 계약**: 통과 — 마이크/CLI/LLM 보조 모두 동일한 `cobot2_msgs/VoiceEvent` 순서 계약 준수.
+  4. **패키지·디렉터리 구조**: 통과 — `cobot2_orchestrator` 표준 패키지 내 배치, `config/orchestrator_stage_a.yaml` 동기 갱신.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(미검증 경계: 실제 `sounddevice` 마이크 캡처 및 OpenAI Whisper/LLM API 실호출은 `sounddevice` 설치 및 런타임 `OPENAI_API_KEY` 주입 후 별도 확인 필요.)*
+- **검증 근거**: `runs/voice_audio_unit3_verify_20261230.json`.
