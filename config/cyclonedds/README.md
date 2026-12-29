@@ -1,4 +1,14 @@
-# 팀 공용 CycloneDDS 설정 (`cyclonedds.xml`)
+# 팀 공용 CycloneDDS 설정 (`cyclonedds.xml` / `cyclonedds_unicast.xml`)
+
+> **필수 확인 (실기 로봇·그리퍼 단절 방지)**
+> - **단일 PC 실행(실기·Gazebo·Mock)**: CycloneDDS XML 대신 반드시 `source scripts/ros_env.sh local`을 사용하세요 (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, `CYCLONEDDS_URI` 해제).
+> - **멀티 PC 실행(M0609/RG2와 동일 스위치·공유기 사용)**: `AllowMulticast=true`가 켜지면 카메라·RT 멀티캐스트 패킷이 로봇(`192.168.1.100`)·그리퍼(`192.168.1.1`) 포트로 플러딩되어 하트비트 알람(`3014`)과 Modbus(`502`) 타임아웃이 발생합니다. **반드시 [`cyclonedds_unicast.xml`](cyclonedds_unicast.xml)을 `~/.config/cyclonedds/`로 복사해 PC IP만 `<Peers>`에 입력한 뒤 `source scripts/ros_env.sh unicast`로 실행하세요.**
+>   ```bash
+>   # 최초 1회: 실제 PC IP만 쉼표로 입력 (로봇/그리퍼 IP 제외, 127.0.0.1 자동 포함)
+>   ./config/cyclonedds/setup_cyclonedds.sh --unicast --peers <MAIN_PC_IP>,<LAPTOP_IP_1>,<LAPTOP_IP_2>
+>   # 이후 터미널마다:
+>   source scripts/ros_env.sh unicast 4
+>   ```
 
 대용량 이미지·Depth·`PointCloud2` 전송 시 Linux 커널 IP 단편화 재조립 실패(`IpReasmFails`)로 인해 `BEST_EFFORT` 프레임이 통째로 폐기되는 문제를 막기 위한 공용 설정입니다.
 
@@ -12,7 +22,7 @@
 ./setup_cyclonedds.sh
 
 # 비대화형 옵션 실행도 지원
-./setup_cyclonedds.sh --nic <NIC_NAME> --peers <PEER_IP_1>,<PEER_IP_2>
+./setup_cyclonedds.sh --nic enp1s0 --peers 192.168.1.201,192.168.1.204
 ```
 
 ### 방법 2: 레포 없이 바로 복사·붙여넣기
@@ -56,10 +66,10 @@ export ROS_DOMAIN_ID=4
 | `FragmentSize` | `1400B` | 표준 MTU(`1500B`) 이하로 잘라 **커널 IP 단편화를 0건으로 방지** (`IpReasmFails` 차단) |
 | `MaxMessageSize` | `65500B` | 단편화 단위를 CycloneDDS 유저 공간(64 MB 버퍼)에서 재조립 |
 | `SocketReceiveBufferSize` / `Send` | `min="64MB"` | 대용량 RGB/Depth 버스트 시 UDP 소켓 드롭 방지 |
-| `autodetermine` | `true` | 팀원 PC별 NIC 이름(`<NIC_1>`, `<NIC_2>` 등) 차이 없이 공용 사용 |
+| `autodetermine` | `true` | 팀원 PC별 NIC 이름(`enp1s0`, `enp3s0` 등) 차이 없이 공용 사용 |
 
 > **다중 인터페이스 / 라우터 경유 시**
-> - 유선·Wi-Fi가 동시에 켜져 있으면 `<NetworkInterface name="<NIC_NAME>" .../>`처럼 유선 NIC 이름을 명시하는 편이 안전합니다.
+> - 유선·Wi-Fi가 동시에 켜져 있으면 `<NetworkInterface name="enp1s0" .../>`처럼 유선 NIC 이름을 명시하는 편이 안전합니다.
 > - 라우터 너머로 멀티캐스트가 막힐 때만 `<Discovery><Peers><Peer address="..."/></Peers></Discovery>` 주석을 해제하세요.
 
 ## 정상 반영 확인

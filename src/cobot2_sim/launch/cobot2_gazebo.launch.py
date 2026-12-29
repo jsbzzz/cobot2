@@ -62,9 +62,14 @@ def generate_launch_description() -> LaunchDescription:
     default_world = str(sim_share / "worlds" / "cobot2_assistive_room.sdf")
     gz_xacro = str(sim_share / "urdf" / "m0609_rg2_camera_gz.urdf.xacro")
     gz_ctrl_yaml = str(sim_share / "config" / "m0609_gz_controllers.yaml")
+    dsr_gz_override_yaml = str(sim_share / "config" / "dsr_controller2_gz_override.yaml")
+    conservative_yaml = str(sim_share / "config" / "sim_noise_conservative.yaml")
 
     args = [
         DeclareLaunchArgument("world", default_value=default_world, description="Gazebo SDF world file"),
+        DeclareLaunchArgument("sim_profile", default_value="ideal", description="ideal | conservative (worst-case noise/friction/latency)"),
+        DeclareLaunchArgument("floor_z_m", default_value="0.099", description="Table surface Z in base_link (m): 0.099 default, 0.0295 real_scan"),
+        DeclareLaunchArgument("zones_config", default_value="", description="Optional zones YAML path passed to task_executor_node"),
         DeclareLaunchArgument("host", default_value="127.0.0.1", description="DRCF emulator host"),
         DeclareLaunchArgument("rt_host", default_value="127.0.0.1", description="DRCF RT host parameter"),
         DeclareLaunchArgument("headless", default_value="false", description="Run gz sim headless server"),
@@ -93,11 +98,15 @@ def generate_launch_description() -> LaunchDescription:
     ])
     dsr_robot_desc = {"robot_description": ParameterValue(dsr_urdf_cmd, value_type=str)}
 
+    # sim_profile=conservative 시 실기 최악 조건(depth near=0.28m, sigma=5mm, pad mu=0.75) 주입
     gz_urdf_cmd = Command([
         FindExecutable(name="xacro"), " ",
         gz_xacro,
         " namespace:=dsr01/gz",
         " controllers_yaml:=", gz_ctrl_yaml,
+        " depth_near_m:=", PythonExpression(["'0.28' if '", LaunchConfiguration("sim_profile"), "' == 'conservative' else '0.12'"]),
+        " depth_noise_stddev:=", PythonExpression(["'0.005' if '", LaunchConfiguration("sim_profile"), "' == 'conservative' else '0.002'"]),
+        " rg2_pad_mu:=", PythonExpression(["'0.75' if '", LaunchConfiguration("sim_profile"), "' == 'conservative' else '2.5'"]),
     ])
     gz_robot_desc = {"robot_description": ParameterValue(gz_urdf_cmd, value_type=str)}
 
@@ -129,6 +138,7 @@ def generate_launch_description() -> LaunchDescription:
             dsr_robot_desc,
             {"update_rate": 100},
             PathJoinSubstitution([FindPackageShare("dsr_controller2"), "config", "dsr_controller2.yaml"]),
+            dsr_gz_override_yaml,
         ],
         output="log",
     )
@@ -267,16 +277,25 @@ def generate_launch_description() -> LaunchDescription:
         name="gz_rg2_bridge",
         output="screen",
     )
-    gz_ft_bridge = Node(
+    # sim_profile에 따라 이상적(기본) 또는 보수적 YAML 파라미터를 단일 원본으로 로드
+    ft_auto_tcp = PythonExpression([
+        "False if ('", LaunchConfiguration("start_executor"), "' == 'true' and '",
+        LaunchConfiguration("auto_move_lookout"), "' == 'true') else True"
+    ])
+    gz_ft_bridge_ideal = Node(
         package="cobot2_sim",
         executable="gz_ft_and_button_bridge",
         name="gz_ft_and_button_bridge",
-        parameters=[{
-            "auto_register_tcp": PythonExpression([
-                "False if ('", LaunchConfiguration("start_executor"), "' == 'true' and '",
-                LaunchConfiguration("auto_move_lookout"), "' == 'true') else True"
-            ]),
-        }],
+        parameters=[{"auto_register_tcp": ft_auto_tcp}],
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration("sim_profile"), "' != 'conservative'"])),
+        output="screen",
+    )
+    gz_ft_bridge_conservative = Node(
+        package="cobot2_sim",
+        executable="gz_ft_and_button_bridge",
+        name="gz_ft_and_button_bridge",
+        parameters=[conservative_yaml, {"auto_register_tcp": ft_auto_tcp}],
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration("sim_profile"), "' == 'conservative'"])),
         output="screen",
     )
 
@@ -287,7 +306,7 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[{
             "perception_mode": LaunchConfiguration("perception_mode"),
             "self_filter_mode": LaunchConfiguration("self_filter_mode"),
-            "floor_z_m": 0.099,
+            "floor_z_m": LaunchConfiguration("floor_z_m"),
         }],
         condition=IfCondition(LaunchConfiguration("start_estimator")),
         output="screen",
@@ -312,6 +331,7 @@ def generate_launch_description() -> LaunchDescription:
             "rg2_probe_timeout_s": 3.0,
             "auto_move_lookout": LaunchConfiguration("auto_move_lookout"),
             "enable_closed_loop_refine": LaunchConfiguration("enable_closed_loop_refine"),
+            "zones_config": LaunchConfiguration("zones_config"),
             "record_bag": LaunchConfiguration("record_bag"),
             "bag_profile": LaunchConfiguration("bag_profile"),
             "bag_dir": LaunchConfiguration("bag_dir"),
@@ -359,7 +379,8 @@ def generate_launch_description() -> LaunchDescription:
         on_spawn_done,
         ros_gz_bridge,
         gz_rg2_bridge,
-        gz_ft_bridge,
+        gz_ft_bridge_ideal,
+        gz_ft_bridge_conservative,
         on_gz_ctrl_ready,
         rviz_node,
         rviz_node_default,

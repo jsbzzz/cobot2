@@ -21,17 +21,47 @@ Communication channels:
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 import math
 import queue
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from cobot2_control.m0609_arm import doosan_pose_to_pos_quat
 from cobot2_control.robot_tasks import GraspTarget
 from cobot2_control.task_executor_node import grasp_msg_to_target, target_to_grasp_msg
+
+
+@dataclass(frozen=True)
+class Pixel3DResult:
+    """Typed response from `/cobot2/query_point_3d`."""
+
+    ok: bool
+    base_mm: Optional[Tuple[float, float, float]] = None
+    camera_mm: Optional[Tuple[float, float, float]] = None
+
+
+@dataclass(frozen=True)
+class RuntimeParamUpdate:
+    """Typed runtime parameter / constraint bundle for `SetParameters` and `ExecuteTask`.
+
+    Fields left as `None` are omitted from `SetParameters` or sent as `0.0` in `ExecuteTask`
+    so `task_executor_node` keeps its active Dynamic Parameter values as the single source of truth.
+    """
+
+    safety_max_force_n: Optional[float] = None
+    touch_force_n: Optional[float] = None
+    grip_force_n: Optional[float] = None
+    grip_depth_mm: Optional[float] = None
+    travel_speed_mm_s: Optional[float] = None
+    descend_speed_mm_s: Optional[float] = None
+    transit_gripper_width_mm: Optional[float] = None
+    pre_grasp_distance_mm: Optional[float] = None
+    manual_force_guard: Optional[bool] = None
+    enable_closed_loop_refine: Optional[bool] = None
 
 
 class HmiRosBridge:
@@ -43,19 +73,20 @@ class HmiRosBridge:
         rgb_topic: str = "/camera/color/image_raw",
         grasp_overlay_topic: str = "/cobot2/grasp_overlay",
         seg_overlay_topic: str = "/seg/overlay",
+        use_compressed: bool = False,
     ) -> None:
         from cobot2_msgs.action import ExecuteTask, ManualMove
         from cobot2_msgs.msg import ArmTelemetry, ButtonEvent, GraspTarget as GraspTargetMsg
         from cobot2_msgs.srv import EstimateGrasp, QueryPoint3D
         from cv_bridge import CvBridge
         from rcl_interfaces.msg import Parameter as RosParam, ParameterType, ParameterValue
-        from rcl_interfaces.srv import SetParameters
+        from rcl_interfaces.srv import GetParameters, SetParameters
         import rclpy
         from rclpy.action import ActionClient
         from rclpy.callback_groups import ReentrantCallbackGroup
         from rclpy.executors import MultiThreadedExecutor
         from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import CompressedImage, Image
         from std_msgs.msg import Float64MultiArray
         from std_srvs.srv import Trigger
 
@@ -64,6 +95,7 @@ class HmiRosBridge:
         self._ManualMove = ManualMove
         self._EstimateGrasp = EstimateGrasp
         self._QueryPoint3D = QueryPoint3D
+        self._GetParameters = GetParameters
         self._SetParameters = SetParameters
         self._RosParam = RosParam
         self._ParamType = ParameterType
@@ -105,19 +137,30 @@ class HmiRosBridge:
         # Canonical Service Clients
         self.srv_estimate = self.node.create_client(EstimateGrasp, "/cobot2/estimate_grasp", callback_group=self.cb)
         self.srv_query_3d = self.node.create_client(QueryPoint3D, "/cobot2/query_point_3d", callback_group=self.cb)
+        self.srv_get_params = self.node.create_client(
+            GetParameters, "/cobot2_task_executor/get_parameters", callback_group=self.cb
+        )
         self.srv_set_params = self.node.create_client(
             SetParameters, "/cobot2_task_executor/set_parameters", callback_group=self.cb
         )
+        self.srv_estop = self.node.create_client(Trigger, "/cobot2/emergency_stop", callback_group=self.cb)
         self.srv_confirm = self.node.create_client(Trigger, "/cobot2/confirm_handover", callback_group=self.cb)
         self.srv_recover_place = self.node.create_client(Trigger, "/cobot2/recover_place_down", callback_group=self.cb)
         self.srv_recover_rel = self.node.create_client(Trigger, "/cobot2/recover_release", callback_group=self.cb)
         self.srv_reset_tidy = self.node.create_client(Trigger, "/cobot2/reset_tidy_slots", callback_group=self.cb)
         self.srv_tare_ft = self.node.create_client(Trigger, "/cobot2/tare_ft", callback_group=self.cb)
 
-        # Typed Subscriptions
-        self.node.create_subscription(Image, rgb_topic, self._on_rgb, qos_profile_sensor_data, callback_group=self.cb)
-        self.node.create_subscription(Image, grasp_overlay_topic, self._on_grasp_overlay, qos_profile_sensor_data, callback_group=self.cb)
-        self.node.create_subscription(Image, seg_overlay_topic, self._on_seg_overlay, qos_profile_sensor_data, callback_group=self.cb)
+        # Typed Subscriptions (use_compressed=True avoids raw LAN saturation with real HW bringup)
+        if use_compressed:
+            def _to_comp(t: str) -> str:
+                return t if t.endswith("/compressed") else f"{t}/compressed"
+            self.node.create_subscription(CompressedImage, _to_comp(rgb_topic), self._on_rgb_comp, qos_profile_sensor_data, callback_group=self.cb)
+            self.node.create_subscription(CompressedImage, _to_comp(grasp_overlay_topic), self._on_grasp_overlay_comp, qos_profile_sensor_data, callback_group=self.cb)
+            self.node.create_subscription(CompressedImage, _to_comp(seg_overlay_topic), self._on_seg_overlay_comp, qos_profile_sensor_data, callback_group=self.cb)
+        else:
+            self.node.create_subscription(Image, rgb_topic, self._on_rgb, qos_profile_sensor_data, callback_group=self.cb)
+            self.node.create_subscription(Image, grasp_overlay_topic, self._on_grasp_overlay, qos_profile_sensor_data, callback_group=self.cb)
+            self.node.create_subscription(Image, seg_overlay_topic, self._on_seg_overlay, qos_profile_sensor_data, callback_group=self.cb)
         self.node.create_subscription(GraspTargetMsg, "/cobot2/primary_target", self._on_primary_target, 10, callback_group=self.cb)
         self.node.create_subscription(GraspTargetMsg, "/cobot2/secondary_target", self._on_secondary_target, 10, callback_group=self.cb)
         self.node.create_subscription(ArmTelemetry, "/cobot2/telemetry", self._on_telemetry, 10, callback_group=self.cb)
@@ -131,12 +174,62 @@ class HmiRosBridge:
 
     def log(self, category: str, text: str) -> None:
         self.log_q.put((category.upper(), f"[{time.strftime('%H:%M:%S')}] {text}"))
+        try:  # 창을 닫은 뒤에도 ~/.ros/log 파일에서 전체 HMI 로그를 추적할 수 있도록 기록
+            self.node.get_logger().info(f"[{category.upper()}] {text}")
+        except Exception:
+            pass
 
     def next_id(self, prefix: str = "hmi") -> str:
         self._seq += 1
         return f"{prefix}-{int(time.time())}-{self._seq}"
 
     # ----- Typed Callbacks -----
+
+    @staticmethod
+    def _decode_compressed_rgb(msg) -> Optional[np.ndarray]:
+        import cv2
+
+        buf = np.frombuffer(msg.data, dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    def _on_rgb_comp(self, msg) -> None:
+        now = time.monotonic()
+        with self.lock:
+            # 오버레이가 정상 수신 중이면 중복 원본 RGB 디코딩 생략 + 12 Hz 상한 스로틀(CPU 절감)
+            if self._overlay_times and (now - self._overlay_times[-1]) < 0.8:
+                return
+            if self._rgb_times and (now - self._rgb_times[-1]) < 0.08:
+                return
+        rgb = self._decode_compressed_rgb(msg)
+        if rgb is None:
+            return
+        with self.lock:
+            self.latest_rgb = rgb
+            self._rgb_times.append(now)
+
+    def _on_grasp_overlay_comp(self, msg) -> None:
+        now = time.monotonic()
+        with self.lock:
+            if self._overlay_times and (now - self._overlay_times[-1]) < 0.08:
+                return
+        rgb = self._decode_compressed_rgb(msg)
+        if rgb is None:
+            return
+        with self.lock:
+            self.latest_grasp_overlay = rgb
+            self._overlay_times.append(now)
+
+    def _on_seg_overlay_comp(self, msg) -> None:
+        rgb = self._decode_compressed_rgb(msg)
+        if rgb is None:
+            return
+        with self.lock:
+            self.latest_seg_overlay = rgb
 
     def _on_rgb(self, msg) -> None:
         try:
@@ -322,10 +415,10 @@ class HmiRosBridge:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def query_pixel_3d(self, u: int, v: int, callback) -> None:
+    def query_pixel_3d(self, u: int, v: int, callback: Callable[[Pixel3DResult], None]) -> None:
         def _worker():
             if not self.srv_query_3d.wait_for_service(timeout_sec=1.5):
-                callback({"ok": False})
+                callback(Pixel3DResult(ok=False))
                 return
             req = self._QueryPoint3D.Request()
             req.u = int(u)
@@ -338,13 +431,15 @@ class HmiRosBridge:
                 r = fut.result()
                 pb = r.point_base.point
                 pc = r.point_camera.point
-                callback({
-                    "ok": True,
-                    "base_mm": [round(pb.x * 1000.0, 2), round(pb.y * 1000.0, 2), round(pb.z * 1000.0, 2)],
-                    "camera_mm": [round(pc.x * 1000.0, 2), round(pc.y * 1000.0, 2), round(pc.z * 1000.0, 2)],
-                })
+                callback(
+                    Pixel3DResult(
+                        ok=True,
+                        base_mm=(round(pb.x * 1000.0, 2), round(pb.y * 1000.0, 2), round(pb.z * 1000.0, 2)),
+                        camera_mm=(round(pc.x * 1000.0, 2), round(pc.y * 1000.0, 2), round(pc.z * 1000.0, 2)),
+                    )
+                )
             else:
-                callback({"ok": False})
+                callback(Pixel3DResult(ok=False))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -356,9 +451,9 @@ class HmiRosBridge:
         target: Optional[GraspTarget],
         secondary: Optional[GraspTarget],
         destination_zone: str = "",
-        destination_pose_mm: Optional[List[float]] = None,
-        release_mode: str = "force_pull",
-        constraints: Optional[Dict[str, Any]] = None,
+        destination_pose_mm: Optional[Sequence[float]] = None,
+        release_mode: str = "hybrid",
+        constraints: Optional[RuntimeParamUpdate] = None,
         enable_closed_loop_refine: bool = True,
     ) -> None:
         def _worker():
@@ -383,15 +478,15 @@ class HmiRosBridge:
                 spec.has_destination_pose = True
                 spec.destination_pose.header.frame_id = "base_link"
                 spec.destination_pose.header.stamp = now_msg
-                pos_m, quat = doosan_pose_to_pos_quat(destination_pose_mm)
+                pos_m, quat = doosan_pose_to_pos_quat(list(destination_pose_mm))
                 spec.destination_pose.pose.position.x, spec.destination_pose.pose.position.y, spec.destination_pose.pose.position.z = pos_m
                 spec.destination_pose.pose.orientation.x, spec.destination_pose.pose.orientation.y, spec.destination_pose.pose.orientation.z, spec.destination_pose.pose.orientation.w = quat
-            if constraints:
-                spec.grip_force_n = float(constraints.get("grip_force_n", 0.0))
-                spec.speed_m_s = float(constraints.get("travel_speed_mm_s", 0.0)) * 0.001
-                spec.safety_max_force_n = float(constraints.get("safety_max_force_n", 0.0))
-                spec.grip_depth_m = float(constraints.get("grip_depth_mm", 0.0)) * 0.001
-                spec.touch_force_n = float(constraints.get("touch_force_n", 0.0))
+            if constraints is not None:
+                spec.grip_force_n = float(constraints.grip_force_n or 0.0)
+                spec.speed_m_s = float(constraints.travel_speed_mm_s or 0.0) * 0.001
+                spec.safety_max_force_n = float(constraints.safety_max_force_n or 0.0)
+                spec.grip_depth_m = float(constraints.grip_depth_mm or 0.0) * 0.001
+                spec.touch_force_n = float(constraints.touch_force_n or 0.0)
 
             def _on_fb(fb_msg):
                 fb = fb_msg.feedback
@@ -423,17 +518,22 @@ class HmiRosBridge:
         with self.lock:
             return bool(self._manual_in_flight or self._active_manual_gh is not None or self.latest_telemetry.get("busy"))
 
-    def send_manual_command(self, payload: Dict[str, Any], *, drop_if_busy: bool = False) -> None:
-        kind = str(payload.get("kind", "")).lower()
-        if kind == "stop":
-            self.send_stop()
-            return
+    def _dispatch_manual_goal(
+        self,
+        label: str,
+        build_goal: Callable[[Any], None],
+        *,
+        drop_if_busy: bool = False,
+    ) -> None:
+        """Thread-safe dispatcher for `/cobot2/manual_move` with timeout & token-gated lock release."""
         with self.lock:
             if drop_if_busy and (
                 self._manual_in_flight or self._active_manual_gh is not None or self.latest_telemetry.get("busy")
             ):
                 return
             self._manual_in_flight = True
+            my_token = getattr(self, "_manual_token", 0) + 1
+            self._manual_token = my_token
 
         def _worker():
             try:
@@ -441,104 +541,211 @@ class HmiRosBridge:
                     self.log("ERROR", "/cobot2/manual_move 액션 서버가 응답하지 않습니다.")
                     return
                 goal = self._ManualMove.Goal()
-                goal.force_guard = bool(payload.get("force_guard", True))
-                goal.ignore_bounds = bool(payload.get("ignore_bounds", False))
-                goal.frame_id = str(payload.get("frame_id", "base_link"))
-                if kind == "lookout":
-                    goal.command_type = "lookout"
-                elif kind == "jog_pose":
-                    goal.command_type = "jog"
-                    raw_d = payload.get("delta_mm", [0.0, 0.0, 0.0])
-                    goal.delta_xyz_m = [float(raw_d[0]) * 0.001, float(raw_d[1]) * 0.001, float(raw_d[2]) * 0.001]
-                    if "delta_deg" in payload:
-                        drpy = payload["delta_deg"]
-                    elif len(raw_d) >= 6:
-                        drpy = raw_d[3:6]
-                    else:
-                        drpy = [0.0, 0.0, 0.0]
-                    goal.delta_rpy_deg = [float(drpy[0]), float(drpy[1]), float(drpy[2])]
-                    goal.speed_m_s = float(payload.get("speed_mm_s", 35.0)) * 0.001
-                elif kind == "jog_joint":
-                    goal.command_type = "jog_joint"
-                    goal.target_joints_deg = [float(v) for v in payload.get("delta_deg", [0.0] * 6)]
-                elif kind in ("move_pose", "move_above_point"):
-                    goal.command_type = kind
-                    goal.target_pose.header.frame_id = "base_link"
-                    if kind == "move_pose":
-                        p = payload.get("pose_mm", [400.0, 0.0, 300.0, 0.0, 180.0, 0.0])
-                        pos_m, quat = doosan_pose_to_pos_quat(p)
-                        goal.target_pose.pose.position.x, goal.target_pose.pose.position.y, goal.target_pose.pose.position.z = pos_m
-                        goal.target_pose.pose.orientation.x, goal.target_pose.pose.orientation.y, goal.target_pose.pose.orientation.z, goal.target_pose.pose.orientation.w = quat
-                    else:
-                        pt = payload.get("point_mm") or payload.get("base_mm") or [400.0, 0.0, 150.0]
-                        z_off = payload.get("z_offset_mm", payload.get("clearance_mm", 80.0))
-                        goal.target_pose.pose.position.x = float(pt[0]) * 0.001
-                        goal.target_pose.pose.position.y = float(pt[1]) * 0.001
-                        goal.target_pose.pose.position.z = float(pt[2]) * 0.001
-                        goal.above_offset_m = float(z_off) * 0.001
-                    goal.speed_m_s = float(payload.get("speed_mm_s", 35.0)) * 0.001
-                elif kind == "move_gripper":
-                    goal.command_type = "move_gripper"
-                    goal.gripper_width_m = float(payload.get("width_mm", 80.0)) * 0.001
-                    goal.gripper_force_n = float(payload.get("force_n", 15.0))
-                else:
-                    self.log("WARN", f"지원하지 않는 수동 명령: {kind}")
-                    return
+                build_goal(goal)
 
                 send_fut = self.act_manual.send_goal_async(goal)
+                t_send = time.monotonic()
                 while not send_fut.done():
+                    if time.monotonic() - t_send > 5.0:
+                        self.log("WARN", f"[수동:{label}] 액션 수락 응답 시간 초과(5s) — 상태를 해제합니다.")
+                        return
                     time.sleep(0.02)
                 gh = send_fut.result()
                 if gh is None or not gh.accepted:
                     if not drop_if_busy:
-                        self.log("WARN", f"수동 명령({kind}) 거절됨 (동작 중).")
+                        self.log("WARN", f"수동 명령({label}) 거절됨 (동작 중).")
                     return
                 with self.lock:
                     self._active_manual_gh = gh
                 res_fut = gh.get_result_async()
+                t_res = time.monotonic()
                 while not res_fut.done():
+                    if time.monotonic() - t_res > 25.0:
+                        try:
+                            gh.cancel_goal_async()
+                        except Exception:
+                            pass
+                        self.log("WARN", f"[수동:{label}] 완료 응답 시간 초과(25s) — 자동 취소 및 잠금 해제.")
+                        return
                     time.sleep(0.04)
-                with self.lock:
-                    self._active_manual_gh = None
-                res = res_fut.result().result
-                self.log("MANUAL" if res.success else "ERROR", f"[수동:{kind}] {res.message}")
+                res_wrap = res_fut.result()
+                if res_wrap is None or res_wrap.result is None:
+                    self.log("WARN", f"[수동:{label}] 빈 결과 수신")
+                    return
+                res = res_wrap.result
+                self.log("MANUAL" if res.success else "ERROR", f"[수동:{label}] {res.message}")
             finally:
                 with self.lock:
-                    self._manual_in_flight = False
+                    if getattr(self, "_manual_token", 0) == my_token:
+                        self._active_manual_gh = None
+                        self._manual_in_flight = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def send_runtime_config(self, cfg_dict: Dict[str, Any]) -> None:
+    def send_lookout(self, *, force_guard: bool = True, ignore_bounds: bool = False) -> None:
+        def _build(goal) -> None:
+            goal.command_type = "lookout"
+            goal.frame_id = "base_link"
+            goal.force_guard = bool(force_guard)
+            goal.ignore_bounds = bool(ignore_bounds)
+
+        self._dispatch_manual_goal("lookout", _build)
+
+    def send_jog_pose(
+        self,
+        delta_mm: Sequence[float],
+        delta_deg: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        frame_id: str = "base_link",
+        speed_mm_s: Optional[float] = None,
+        force_guard: bool = True,
+        ignore_bounds: bool = False,
+        drop_if_busy: bool = False,
+    ) -> None:
+        # speed_mm_s=None -> 0.0 so task_executor_node Dynamic Parameters stay the single source of truth
+        d_lin = [float(delta_mm[0]) * 0.001, float(delta_mm[1]) * 0.001, float(delta_mm[2]) * 0.001]
+        d_rot = [float(delta_deg[0]), float(delta_deg[1]), float(delta_deg[2])]
+
+        def _build(goal) -> None:
+            goal.command_type = "jog"
+            goal.frame_id = str(frame_id)
+            goal.delta_xyz_m = d_lin
+            goal.delta_rpy_deg = d_rot
+            goal.speed_m_s = float(speed_mm_s) * 0.001 if speed_mm_s is not None else 0.0
+            goal.force_guard = bool(force_guard)
+            goal.ignore_bounds = bool(ignore_bounds)
+
+        self._dispatch_manual_goal("jog_pose", _build, drop_if_busy=drop_if_busy)
+
+    def send_jog_joint(
+        self,
+        delta_deg: Sequence[float],
+        *,
+        joint_speed_deg_s: Optional[float] = None,
+        force_guard: bool = True,
+        ignore_bounds: bool = False,
+        drop_if_busy: bool = False,
+    ) -> None:
+        joints = [float(v) for v in delta_deg[:6]]
+
+        def _build(goal) -> None:
+            goal.command_type = "jog_joint"
+            goal.frame_id = "base_link"
+            goal.target_joints_deg = joints
+            goal.joint_speed_deg_s = float(joint_speed_deg_s) if joint_speed_deg_s is not None else 0.0
+            goal.force_guard = bool(force_guard)
+            goal.ignore_bounds = bool(ignore_bounds)
+
+        self._dispatch_manual_goal("jog_joint", _build, drop_if_busy=drop_if_busy)
+
+    def send_move_pose(
+        self,
+        pose_mm: Sequence[float],
+        *,
+        speed_mm_s: Optional[float] = None,
+        force_guard: bool = True,
+        ignore_bounds: bool = False,
+    ) -> None:
+        pos_m, quat = doosan_pose_to_pos_quat(list(pose_mm))
+
+        def _build(goal) -> None:
+            goal.command_type = "move_pose"
+            goal.frame_id = "base_link"
+            goal.target_pose.header.frame_id = "base_link"
+            goal.target_pose.pose.position.x, goal.target_pose.pose.position.y, goal.target_pose.pose.position.z = pos_m
+            (
+                goal.target_pose.pose.orientation.x,
+                goal.target_pose.pose.orientation.y,
+                goal.target_pose.pose.orientation.z,
+                goal.target_pose.pose.orientation.w,
+            ) = quat
+            goal.speed_m_s = float(speed_mm_s) * 0.001 if speed_mm_s is not None else 0.0
+            goal.force_guard = bool(force_guard)
+            goal.ignore_bounds = bool(ignore_bounds)
+
+        self._dispatch_manual_goal("move_pose", _build)
+
+    def send_move_above_point(
+        self,
+        point_mm: Sequence[float],
+        *,
+        z_offset_mm: float = 80.0,
+        speed_mm_s: Optional[float] = None,
+        force_guard: bool = True,
+        ignore_bounds: bool = False,
+    ) -> None:
+        pt = (float(point_mm[0]) * 0.001, float(point_mm[1]) * 0.001, float(point_mm[2]) * 0.001)
+
+        def _build(goal) -> None:
+            goal.command_type = "move_above_point"
+            goal.frame_id = "base_link"
+            goal.target_pose.header.frame_id = "base_link"
+            goal.target_pose.pose.position.x, goal.target_pose.pose.position.y, goal.target_pose.pose.position.z = pt
+            goal.above_offset_m = float(z_offset_mm) * 0.001
+            goal.speed_m_s = float(speed_mm_s) * 0.001 if speed_mm_s is not None else 0.0
+            goal.force_guard = bool(force_guard)
+            goal.ignore_bounds = bool(ignore_bounds)
+
+        self._dispatch_manual_goal("move_above_point", _build)
+
+    def send_move_gripper(
+        self,
+        width_mm: float,
+        *,
+        force_n: Optional[float] = None,
+        force_guard: bool = True,
+    ) -> None:
+        # force_n=None -> 0.0 so task_executor_node grip_force_n Dynamic Parameter is inherited
+        def _build(goal) -> None:
+            goal.command_type = "move_gripper"
+            goal.frame_id = "base_link"
+            goal.gripper_width_m = float(width_mm) * 0.001
+            goal.gripper_force_n = float(force_n) if force_n is not None else 0.0
+            goal.force_guard = bool(force_guard)
+
+        self._dispatch_manual_goal("move_gripper", _build)
+
+    def send_runtime_config(self, update: RuntimeParamUpdate) -> None:
         """Apply live constraints via canonical ROS 2 `SetParameters` service."""
         def _worker():
             if not self.srv_set_params.wait_for_service(timeout_sec=1.5):
                 self.log("ERROR", "/cobot2_task_executor/set_parameters 서비스가 응답하지 않습니다.")
                 return
             params = []
-            mapping = {
-                "safety_max_force_n": ("safety_max_force_n", 1.0),
-                "grip_force_n": ("grip_force_n", 1.0),
-                "touch_force_n": ("touch_force_n", 1.0),
-                "grip_depth_mm": ("grip_depth_m", 0.001),
-                "travel_speed_mm_s": ("travel_speed_m_s", 0.001),
-                "descend_speed_mm_s": ("descend_speed_m_s", 0.001),
-                "transit_gripper_width_mm": ("transit_gripper_width_m", 0.001),
-                "pre_grasp_distance_mm": ("pre_grasp_distance_m", 0.001),
-            }
-            for k, v in cfg_dict.items():
-                if k in mapping:
-                    pname, scale = mapping[k]
-                    p = self._RosParam()
-                    p.name = pname
-                    p.value = self._ParamValue(type=self._ParamType.PARAMETER_DOUBLE, double_value=float(v) * scale)
-                    params.append(p)
-                    if k == "safety_max_force_n":
-                        self.safety_max_force_n = float(v)
-                elif k in ("manual_force_guard", "enable_closed_loop_refine"):
-                    p = self._RosParam()
-                    p.name = k
-                    p.value = self._ParamValue(type=self._ParamType.PARAMETER_BOOL, bool_value=bool(v))
-                    params.append(p)
+            applied: Dict[str, Any] = {}
+            double_fields = (
+                ("safety_max_force_n", update.safety_max_force_n, "safety_max_force_n", 1.0),
+                ("grip_force_n", update.grip_force_n, "grip_force_n", 1.0),
+                ("touch_force_n", update.touch_force_n, "touch_force_n", 1.0),
+                ("grip_depth_mm", update.grip_depth_mm, "grip_depth_m", 0.001),
+                ("travel_speed_mm_s", update.travel_speed_mm_s, "travel_speed_m_s", 0.001),
+                ("descend_speed_mm_s", update.descend_speed_mm_s, "descend_speed_m_s", 0.001),
+                ("transit_gripper_width_mm", update.transit_gripper_width_mm, "transit_gripper_width_m", 0.001),
+                ("pre_grasp_distance_mm", update.pre_grasp_distance_mm, "pre_grasp_distance_m", 0.001),
+            )
+            for key, val, pname, scale in double_fields:
+                if val is None:
+                    continue
+                p = self._RosParam()
+                p.name = pname
+                p.value = self._ParamValue(type=self._ParamType.PARAMETER_DOUBLE, double_value=float(val) * scale)
+                params.append(p)
+                applied[key] = float(val)
+                if key == "safety_max_force_n":
+                    self.safety_max_force_n = float(val)
+            for key, val in (
+                ("manual_force_guard", update.manual_force_guard),
+                ("enable_closed_loop_refine", update.enable_closed_loop_refine),
+            ):
+                if val is None:
+                    continue
+                p = self._RosParam()
+                p.name = key
+                p.value = self._ParamValue(type=self._ParamType.PARAMETER_BOOL, bool_value=bool(val))
+                params.append(p)
+                applied[key] = bool(val)
+            if not params:
+                return
             req = self._SetParameters.Request(parameters=params)
             fut = self.srv_set_params.call_async(req)
             t0 = time.monotonic()
@@ -546,7 +753,68 @@ class HmiRosBridge:
                 time.sleep(0.02)
             if fut.done() and fut.result() is not None:
                 ok = all(r.successful for r in fut.result().results)
-                self.log("OK" if ok else "ERROR", f"ROS 2 Dynamic Parameters 적용 {'완료' if ok else '일부 실패'}: {cfg_dict}")
+                self.log("OK" if ok else "ERROR", f"ROS 2 Dynamic Parameters 적용 {'완료' if ok else '일부 실패'}: {applied}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def fetch_runtime_config(
+        self,
+        callback: Callable[[Optional[RuntimeParamUpdate]], None],
+        *,
+        timeout_sec: float = 2.0,
+    ) -> None:
+        """Query live Dynamic Parameters from `/cobot2_task_executor/get_parameters` (non-blocking)."""
+        double_specs = (
+            ("safety_max_force_n", "safety_max_force_n", 1.0),
+            ("grip_force_n", "grip_force_n", 1.0),
+            ("touch_force_n", "touch_force_n", 1.0),
+            ("grip_depth_mm", "grip_depth_m", 0.001),
+            ("travel_speed_mm_s", "travel_speed_m_s", 0.001),
+            ("descend_speed_mm_s", "descend_speed_m_s", 0.001),
+            ("transit_gripper_width_mm", "transit_gripper_width_m", 0.001),
+            ("pre_grasp_distance_mm", "pre_grasp_distance_m", 0.001),
+        )
+        bool_specs = (
+            ("manual_force_guard", "manual_force_guard"),
+            ("enable_closed_loop_refine", "enable_closed_loop_refine"),
+        )
+        req_names = [pname for _, pname, _ in double_specs] + [pname for _, pname in bool_specs]
+
+        def _worker():
+            if not self.srv_get_params.wait_for_service(timeout_sec=timeout_sec):
+                callback(None)
+                return
+            req = self._GetParameters.Request(names=req_names)
+            fut = self.srv_get_params.call_async(req)
+            t0 = time.monotonic()
+            while not fut.done() and time.monotonic() - t0 < timeout_sec:
+                time.sleep(0.02)
+            if not fut.done() or fut.result() is None:
+                callback(None)
+                return
+            vals = fut.result().values
+            if len(vals) != len(req_names):
+                callback(None)
+                return
+            kwargs: Dict[str, Any] = {}
+            n_dbl = len(double_specs)
+            for idx, (field_key, _pname, scale) in enumerate(double_specs):
+                pv = vals[idx]
+                if pv.type == self._ParamType.PARAMETER_DOUBLE:
+                    kwargs[field_key] = round(float(pv.double_value) / scale, 1)
+                elif pv.type == self._ParamType.PARAMETER_INTEGER:
+                    kwargs[field_key] = round(float(pv.integer_value) / scale, 1)
+            for idx, (field_key, _pname) in enumerate(bool_specs):
+                pv = vals[n_dbl + idx]
+                if pv.type == self._ParamType.PARAMETER_BOOL:
+                    kwargs[field_key] = bool(pv.bool_value)
+            if not kwargs:
+                callback(None)
+                return
+            upd = RuntimeParamUpdate(**kwargs)
+            if upd.safety_max_force_n is not None:
+                self.safety_max_force_n = float(upd.safety_max_force_n)
+            callback(upd)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -554,11 +822,26 @@ class HmiRosBridge:
         with self.lock:
             t_gh = self._active_task_gh
             m_gh = self._active_manual_gh
+        # 1) 실행 중인 Action/Service(복구 포함) 종류와 무관하게 직통 비상정지 서비스 호출
+        def _call_estop():
+            if not self.srv_estop.wait_for_service(timeout_sec=1.0):
+                self.log("WARN", "/cobot2/emergency_stop 서비스 응답 없음 (Action Cancel만 시도)")
+                return
+            fut = self.srv_estop.call_async(self._Trigger.Request())
+            t0 = time.monotonic()
+            while not fut.done() and time.monotonic() - t0 < 2.0:
+                time.sleep(0.02)
+            if fut.done() and fut.result() is not None:
+                res = fut.result()
+                self.log("WARN" if res.success else "ERROR", f"비상 정지 응답: {res.message}")
+
+        threading.Thread(target=_call_estop, daemon=True).start()
+        # 2) 추적 중인 Action Goal도 표준 Cancel 요청 전송
         if t_gh is not None:
             t_gh.cancel_goal_async()
         if m_gh is not None:
             m_gh.cancel_goal_async()
-        self.log("WARN", "비상 정지(Action Cancel / Fail-Hold) 요청 전송!")
+        self.log("WARN", "비상 정지(직통 /cobot2/emergency_stop + Action Cancel) 요청 전송!")
 
     def send_confirm(self) -> None:
         self.call_trigger_async(self.srv_confirm, "핸드오버 수령 확인")
@@ -584,10 +867,25 @@ class HmiRosBridge:
         with self.lock:
             self.peak_force_n = 0.0
 
+    def fetch_zones_config_path(self, callback: Callable[[str], None], *, timeout_sec: float = 5.0) -> None:
+        """실행 중인 task_executor가 사용하는 zones 설정 파일 경로를 조회합니다 (비차단)."""
+
+        def _worker():
+            if not self.srv_get_params.wait_for_service(timeout_sec=timeout_sec):
+                return
+            fut = self.srv_get_params.call_async(self._GetParameters.Request(names=["zones_config"]))
+            t0 = time.monotonic()
+            while not fut.done() and time.monotonic() - t0 < timeout_sec:
+                time.sleep(0.02)
+            if fut.done() and fut.result() is not None and fut.result().values:
+                callback(str(fut.result().values[0].string_value))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def get_camera_fps(self) -> Tuple[float, float]:
         def _fps(ts: Deque[float]) -> float:
-            if len(ts) < 2:
-                return 0.0
+            if len(ts) < 2 or time.monotonic() - ts[-1] > 1.0:
+                return 0.0  # 영상 수신이 끊기면 이전 FPS를 유지하지 않고 0.0으로 표시
             span = ts[-1] - ts[0]
             return (len(ts) - 1) / span if span > 1e-3 else 0.0
 

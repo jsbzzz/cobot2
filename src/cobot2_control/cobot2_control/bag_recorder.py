@@ -75,6 +75,68 @@ SENSOR_QOS_TOPICS = {
 }
 
 
+def is_sensor_qos_topic(topic_name: str) -> bool:
+    """Return True if a topic should be subscribed with `qos_profile_sensor_data`."""
+    return topic_name in SENSOR_QOS_TOPICS or topic_name.endswith(("/compressed", "/compressedDepth"))
+
+
+class TaskEventPublisher:
+    """Persistent ROS 2 publisher for `/cobot2/episode_context`, `primitive_cmd`, `task_event`.
+
+    Allows external recorders (`ros2 bag record -s mcap`, `record_cal_bag.py`) to capture
+    task phase & command boundaries without coupling recording or camera config to `TaskExecutorNode`.
+    """
+
+    def __init__(self, node) -> None:
+        from std_msgs.msg import String
+
+        self._String = String
+        self._pubs = {topic: node.create_publisher(String, topic, 20) for topic in INTERNAL_TOPICS}
+
+    def publish_json(self, topic_name: str, payload: Dict[str, Any]) -> None:
+        pub = self._pubs.get(topic_name)
+        if pub is None:
+            return
+        msg = self._String()
+        msg.data = json.dumps(payload, ensure_ascii=False, default=str)
+        try:
+            pub.publish(msg)
+        except Exception:
+            pass
+
+    def record_episode_context(self, context: Dict[str, Any]) -> None:
+        self.publish_json("/cobot2/episode_context", context)
+
+    def record_primitive_cmd(self, cmd: Dict[str, Any]) -> None:
+        self.publish_json("/cobot2/primitive_cmd", cmd)
+
+    def record_task_event(self, event: Dict[str, Any]) -> None:
+        self.publish_json("/cobot2/task_event", event)
+
+
+class _TeeEpisodeRecorder:
+    """Forwards `EpisodeRecorderProtocol` calls to both persistent event publisher and in-process `BagRecorder`."""
+
+    def __init__(self, event_pub: TaskEventPublisher, bag_recorder: "BagRecorder") -> None:
+        self._event_pub = event_pub
+        self._bag_recorder = bag_recorder
+
+    def record_episode_context(self, context: Dict[str, Any]) -> None:
+        self._event_pub.record_episode_context(context)
+        self._bag_recorder.record_episode_context(context)
+
+    def record_primitive_cmd(self, cmd: Dict[str, Any]) -> None:
+        self._event_pub.record_primitive_cmd(cmd)
+        self._bag_recorder.record_primitive_cmd(cmd)
+
+    def record_task_event(self, event: Dict[str, Any]) -> None:
+        self._event_pub.record_task_event(event)
+        self._bag_recorder.record_task_event(event)
+
+    def close(self) -> None:
+        self._bag_recorder.close()
+
+
 def get_profile_topics(
     profile: str = PROFILE_DEBUG,
     extra_topics: Optional[Dict[str, str]] = None,
@@ -227,7 +289,7 @@ class BagRecorder:
                 if self._publish_internal:
                     self._internal_pubs[topic_name] = node.create_publisher(msg_cls, topic_name, 20)
             else:
-                qos = qos_profile_sensor_data if topic_name in SENSOR_QOS_TOPICS else reliable_qos
+                qos = qos_profile_sensor_data if is_sensor_qos_topic(topic_name) else reliable_qos
                 sub = node.create_subscription(
                     msg_cls,
                     topic_name,

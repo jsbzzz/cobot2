@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import tkinter as tk
 from tkinter import ttk
 
@@ -20,16 +21,38 @@ def run_hmi(
     rgb_topic: str = "/camera/color/image_raw",
     grasp_overlay_topic: str = "/cobot2/grasp_overlay",
     seg_overlay_topic: str = "/seg/overlay",
+    use_compressed: bool = False,
 ) -> None:
     bridge = HmiRosBridge(
         rgb_topic=rgb_topic,
         grasp_overlay_topic=grasp_overlay_topic,
         seg_overlay_topic=seg_overlay_topic,
+        use_compressed=use_compressed,
     )
 
     root = tk.Tk()
     root.title("cobot2 Canonical ROS 2 HMI (Action · Service · Dynamic Params · 2-Step Closed-Loop)")
-    root.geometry("1380x930")
+    sw = max(800, int(root.winfo_screenwidth()))
+    sh = max(600, int(root.winfo_screenheight()))
+    win_w = min(1480, max(960, int(sw * 0.94)))
+    win_h = min(980, max(640, int(sh * 0.88)))
+    root.geometry(f"{win_w}x{win_h}+{max(0, (sw - win_w) // 2)}+{max(0, (sh - win_h) // 4)}")
+    root.minsize(920, 620)
+    is_fs = False
+
+    def _toggle_fs(_event=None) -> None:
+        nonlocal is_fs
+        is_fs = not is_fs
+        root.attributes("-fullscreen", is_fs)
+
+    def _exit_fs(_event=None) -> None:
+        nonlocal is_fs
+        if is_fs:
+            is_fs = False
+            root.attributes("-fullscreen", False)
+
+    root.bind("<F11>", _toggle_fs)
+    root.bind("<Escape>", _exit_fs)
 
     topbar = ttk.Frame(root, padding=(8, 6))
     topbar.pack(fill="x")
@@ -64,14 +87,15 @@ def run_hmi(
     left_col = ttk.Frame(body)
     left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
     cam_panel = CameraGraspPanel(left_col, bridge)
-    cam_panel.pack(fill="x", pady=(0, 6))
+    cam_panel.pack(fill="x", pady=(0, 4))
     force_panel = ForceMonitorPanel(left_col, bridge)
-    force_panel.pack(fill="x")
+    force_panel.pack(fill="both", expand=True)
 
     right_col = ttk.Frame(body)
     right_col.grid(row=0, column=1, sticky="nsew")
+    # 수동 조그 탭의 RG2 버튼이 눌리지 않도록 탭은 자연 높이를 유지하고, 하단 로그 칸도 최소 높이를 보장합니다.
     right_col.rowconfigure(0, weight=0)
-    right_col.rowconfigure(1, weight=1)
+    right_col.rowconfigure(1, weight=1, minsize=125)
     right_col.columnconfigure(0, weight=1)
 
     nb = ttk.Notebook(right_col)
@@ -87,6 +111,7 @@ def run_hmi(
     def _poll() -> None:
         cam_panel.refresh()
         force_panel.refresh()
+        task_panel.refresh()
         manual_panel.refresh()
         log_panel.refresh()
         with bridge.lock:
@@ -100,7 +125,26 @@ def run_hmi(
             )
         root.after(70, _poll)
 
-    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    closing = False
+
+    def _safe_close() -> None:
+        nonlocal closing
+        if closing:
+            return
+        closing = True
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    def _on_sigint(_signum, _frame) -> None:
+        try:
+            root.after(0, _safe_close)
+        except Exception:
+            _safe_close()
+
+    signal.signal(signal.SIGINT, _on_sigint)
+    root.protocol("WM_DELETE_WINDOW", _safe_close)
     bridge.log(
         "INFO",
         "준비 완료. [관찰자세 (LOOKOUT)] 후 클릭(PCA) 또는 두 손가락 드래그로 타깃을 지정하고 ExecuteTask를 실행하세요.",
@@ -108,6 +152,8 @@ def run_hmi(
     root.after(70, _poll)
     try:
         root.mainloop()
+    except KeyboardInterrupt:
+        _safe_close()
     finally:
         bridge.shutdown()
 
@@ -117,11 +163,13 @@ def main(args=None) -> None:
     parser.add_argument("--rgb-topic", default="/camera/color/image_raw")
     parser.add_argument("--grasp-overlay-topic", default="/cobot2/grasp_overlay")
     parser.add_argument("--seg-overlay-topic", default="/seg/overlay")
+    parser.add_argument("--compressed", action="store_true", help="실기 LAN 대역폭 보호: /compressed JPEG 토픽 구독")
     parsed, _ = parser.parse_known_args(args=args)
     run_hmi(
         rgb_topic=parsed.rgb_topic,
         grasp_overlay_topic=parsed.grasp_overlay_topic,
         seg_overlay_topic=parsed.seg_overlay_topic,
+        use_compressed=bool(parsed.compressed),
     )
 
 

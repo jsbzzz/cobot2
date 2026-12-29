@@ -1,0 +1,152 @@
+# Closed-Loop Orchestrator & Phased Integration Plan
+
+음성(`VoiceProcessing`), 시선·테이블 스캔(`eye_tracking/robot_scan`), 파지 실행(`cobot2_control` · `cobot2_perception`)을 **단일 상위 오케스트레이터(`task_orchestrator_node`)** 위에서 단계적으로 통합·고도화하기 위한 설계 계획서입니다.  
+*(정식 메시지·서비스·액션 명세 및 전 작업자 공통 규약은 [interface_contract.md](interface_contract.md) 참조)*
+
+---
+
+## 1. 아키텍처 원칙
+
+- **하위 실행 계층 무손상 유지**: `cobot2_control/task_executor_node` (`ExecuteTask`, `ManualMove`, `/cobot2/emergency_stop`, Fail-Hold)와 `cobot2_perception/grasp_estimator_node` (`EstimateGrasp`)는 원자적 실행·인식 서버로 유지합니다.
+- **오케스트레이터가 시선·탐색 동작 방식을 결정**: 시선·테이블 인지 모듈이 로봇을 직접 제어하지 않고, 상위 오케스트레이터가 단계별 모드(Stage A → B → C)에 따라 시선/맵 정보를 조회해 `ExecuteTask`로 위임합니다.
+- **경계 어댑터 분리 (임시 격리 → 정식 메시지 수렴)**:
+  - 병렬 개발 중 외부 프로토타입 토픽(`/table/objects`, `/gaze/target`, `/gaze/confirmed` JSON 및 `/voice/command`, `/voice/this`, `/voice/keyword`)은 얇은 어댑터 계층에서 내부 정규 타입으로 변환해 소비합니다. JSON 파싱은 경계 어댑터 바깥(Core 로직)으로 누출하지 않습니다.
+  - 통합 완료 후 `cobot2_msgs` 정식 메시지(`SceneState.msg`, `SceneObject.msg`, `VoiceEvent.msg`, `RunMission.action`)로 직결되면 임시 어댑터는 제거합니다.
+- **음성 노드 내부 파싱 · 토픽 발행 · CLI 입력 포트 분리**:
+  - 파싱 로직(지시어 `this`, 명령 `command`, 키워드 `keyword`)은 원격 서비스로 분리하지 않고 **헤드리스 음성 노드 내부 순수 Python 모듈**에 배치합니다.
+  - 마이크(STT/Vosk) 또는 텍스트 입력이 들어오면 노드 내부에서 순차 파싱해 순서·문장 식별자(`utterance_id`, `seq`, `stamp`, `kind`, `content`)가 보존되는 타입화된 토픽으로 발행합니다. 이를 통해 Stage A(문장 단위)와 Stage B(`Vosk` 단어·토큰 스트리밍)가 동일한 출력 계약으로 호환됩니다.
+  - 마이크 부재 환경에서의 CLI/테스트 주입용 서비스(예: `SubmitUtterance.srv`)는 파싱 서버가 아니라 **음성 노드의 대체 입력 포트**로 동작하며, 요청 문장을 받아 동일한 내부 파싱 → 토픽 발행 경로를 실행하고 접수 여부·`utterance_id`·발행 이벤트 요약만 반환합니다.
+- **외부 브랜치 검역(Quarantine) 및 신규 부채 금지 (`Zero-New-Debt`)**:
+  - 통합 시 아래 비표준 결합은 그대로 이식하지 않고 표준 ROS 2 경계로 분리한 뒤 반영합니다: ① 동일 모듈의 복수 브랜치/폴더 중복 복제(`gaze_robot/` 다중 사본), ② GUI·음성·시선·사진의 단일 프로세스 강결합, ③ `/dev/shm/*.npy` 등 임시 파일 폴링 IPC, ④ 개인 홈·타 워크스페이스 `.venv` 절대경로 하드코딩 및 셸 `subprocess` 교차 호출, ⑤ `cobot2_control` 외부에서의 로봇 직접 이동 명령.
+  - 기존 기술 부채(`docs/known_issues_and_backlog.md`)는 보류할 수 있으나, 통합 과정에서 **신규 구조적 부채나 인터페이스 우회로를 추가하지 않습니다**.
+- **동작 단위 분리 (FSM → BT 무손상 전환 대비)**:
+  - 시선 조회, 파지 실행, 사후 검증, 복구 분기 등 개별 스킬 호출 로직은 ROS 비의존 순수 Python 함수/클래스로 분리해, Stage A/B의 경량 FSM에서 Stage C 이후 Behavior Tree(`py_trees`)로 전환할 때 재작성 비용을 최소화합니다.
+
+---
+
+## 2. 단계별 통합 및 시선·탐색 진화 계획
+
+### Stage A — 초기 맵 스캔 + 명령 후 시선 확정 통합 (우선 구현 · 통합 검증)
+*기존 `eye_tracking/robot_scan` (`live_table.py`, `gaze_live.py`) + `VoiceProcessing` 방식과의 즉시 호환·통합 검증 단계.*
+
+1. **초기 씬 캐시**: 작업대 초기 스캔 결과(`/table/objects`)로 `SceneCache` 초기화.
+2. **명령 수신**: `/voice/command` (`MOVE=1 → PLACE_AT`, `PRESS=2 → PRESS`, `BRING=3 → HANDOVER`) + `/voice/this` (같은 문장 `id`로 지시어 매칭) + `/voice/keyword` (도구·목적지) 수신.
+3. **대상 확정**: 지시어 포함 시 `/gaze/confirmed` (또는 최신 `/gaze/target`)와 매칭해 대상 객체 좌표 확정 → 필요 시 `/cobot2/estimate_grasp` 호출.
+4. **실행 및 복귀**: `ExecuteTask` 호출 (**`enable_closed_loop_refine=False`** 기본) → 완료 후 `RETURN_LOOKOUT`.
+5. **안전 경계**: `GRASP_MISSED`만 `holding_object == False` 조건 하에 최대 1회 재시도 허용; `FORCE_EXCEEDED`, `CANCELED`(비상정지), `ARM_ERROR`, `holding_object == True` 실패는 즉시 `NEED_OPERATOR` (Fail-Hold).
+6. **통합 테스트 방식**: 먼저 격리 도메인(`local 99`)에서 모의 `/table/objects`, `/gaze/confirmed`, `/voice/*` 발행기로 E2E 계약을 검증한 뒤, 실기에서 각 모듈을 함께 기동해 통합 확인.
+
+### Stage B — 음성 토큰 스트리밍 기반 시선 선점 (`Early Latch`)
+*Stage A 파이프라인 위에 지연 시간 개선만 비파괴적으로 추가.*
+
+- **문제**: 문장 단위 STT(1.2 s 무음 + Whisper + LLM)는 발화 종료 후 3~5초가 걸려, 사용자가 *"이거 저기 옮겨줘"* 를 말한 뒤 시선을 읽으면 이미 다른 곳을 보고 있을 가능성이 높음.
+- **설계**:
+  - `VoiceProcessing` 내부의 로컬 `Vosk` 실시간 부분 텍스트(`live_text.py`)에서 `"이거/그거/저거"` 토큰이 감지되는 **즉시** 경량 시선 선점 이벤트(타임스탬프)를 발행.
+  - 오케스트레이터/시선 어댑터는 **그 시점의 시선 후보 스냅샷을 미리 고정(Early Latch)** 해 보관.
+  - 실제 로봇 동작 개시는 부정·정정 문장(`"해머 말고 드라이버"`, `"안 옮겨"`) 오작동 방지를 위해 **문장 확정 후** 수행하되, 대상 좌표는 선점해 둔 시선 스냅샷을 사용.
+
+### Stage C — `WATCHING_IDLE` 동적 델타 갱신 + 사후 검증 + 능동 재탐색
+*정적 맵 기반에서 일상 보조 로봇용 상시 Closed-Loop로 전환.*
+
+- **`WATCHING_IDLE`**: `RETURN_LOOKOUT` 정지 상태(`ArmTelemetry.busy == False`, 이동 종료 후 `0.5 s` 안정화 이후)에서만 `1~2 Hz`로 `live_table` 또는 경량 3D CC를 돌려 **초기 맵 위에 바뀐 물체(`ADDED`/`MOVED`/`REMOVED`)만 델타 갱신**.
+- **`VERIFY_POST_TASK`**: 태스크 완료 후 `LOOKOUT` 복귀 → 신선 1프레임으로 원래 위치 소실·목적지 배치 여부를 사후 판정.
+- **다단 재탐색 (`TARGET_LOST` 확장)**: 근거리 깊이 사각지대 제자리 재촬영 대신 ① `MOVED` 벡터 기반 시야 이동 또는 `LOOKOUT` 복귀 재탐색 → ② 미발견 시 `NEED_OPERATOR`.
+- **근접 하강 폐루프 (`enable_descent_tracking` 진화)**: 깊이 기반 근접 추적 대신 **RGB 2D 객체 추적·정렬**로 하강 중 XY 보정 슬롯 교체 검토.
+
+---
+
+## 3. 제어 구조 선택: FSM → Behavior Tree (`py_trees`) 전환 기준
+
+| 단계 | 채택 구조 | 근거 |
+| :--- | :--- | :--- |
+| **Stage A · Stage B** | **경량 FSM (`orchestrator_fsm.py`)** | 상태 5~6개(`WATCHING_IDLE`, `PRE_CHECK`, `EXECUTING`, `VERIFY_POST_TASK`, `RETRY`, `NEED_OPERATOR`)로 선형 흐름이 명확하고 의존성 0으로 빠른 통합·단위 검증 가능. |
+| **Stage C 진입 (전환 제안 시점)** | **Behavior Tree (`py_trees`)** | 아래 조건 중 **2개 이상**이 동시에 필요해지는 시점에 BT로 이식:<br>1. `EXECUTING` 도중 타깃 이동·시야 가림·음성 정정에 의한 **실시간 선점(Preemption)** 필요<br>2. 실패 시 **3단계 이상 다단 폴백**(예: RGB 재정렬 → 거리 확보 재관측 → LOOKOUT 재탐색 → 사용자 확인)<br>3. `WATCHING_IDLE` 백그라운드 관찰과 대화/확인 브랜치의 **병렬 평가(`Parallel`)** 필요 |
+
+---
+
+## 4. `RefineGrasp` 예외 처리(향후 실험 검증 과제)
+
+깊이 기반 2-Step(`enable_closed_loop_refine`)은 실기에서 기본 `false`로 유지하며, 추후 근접 보정을 재실험할 때 아래 2가지 가설을 실기/시뮬 테스트로 검증합니다.
+
+1. **`REFINE_IMPLAUSIBLE` 이원화 폴백**:
+   - **높이 급증** (예: `+40 mm` 이상): 그리퍼 잔여 물체 또는 손/장애물 가림 가능성이 있으므로 하강 차단 또는 상방 거리 확보 후 재확인.
+   - **높이·폭 급감** (예: 깊이 결손으로 `65 → 4 mm` 또는 `65 → 48 mm`): 근거리 스테레오 왜곡 가능성이 높으므로 **초기 Lookout 관측값으로 폴백**하거나 **D435i 최소 유효 거리(`≥ 30~35 cm`) 밖으로 상승 후 재관측**.
+2. **`TARGET_LOST` 대응**:
+   - `< 28 cm` 하드웨어 깊이 사각지대에서의 제자리 반복 촬영은 효과가 제한적이므로, **RGB 2D 객체 추적·정렬** 또는 **유효 거리 밖 재관측**으로 대체.
+
+---
+
+## 5. 보수적 시뮬레이션 노이즈 · 오차 · 지연 프로파일 (Real-to-Sim 실측 전)
+
+실기 M0609 + RG2 + D435i 캘리브레이션 데이터가 확보되기 전까지는 이상값(`noise=0`, `latency=0`) 대신 아래 보수적(Worst-Case) 파라미터 프로파일을 설정 파일로 주입해 통합 내성을 검증합니다. 실측 데이터 확보 후 피팅 값으로 교체합니다.
+
+| 축 | 현재 Gazebo 기본값 | 보수적 시뮬 권장 범위 | 검증 목적 |
+| :--- | :--- | :--- | :--- |
+| **D435i Depth** | `near=0.12 m`, `σ=2 mm`, 결측 0% | `near=0.28 m` 컷오프, `σ=4~5 mm`, 경계 드롭아웃 `3~5%`, Hand-Eye 오차 `±4 mm / ±1.5°` | 근거리 사각지대·스테레오 블리드·외삽 오차 내성 |
+| **손목 F/T** | 노이즈 `0 N`, 바이어스 `0 N` | 가우시안 `σ=0.5 N` + 저주파 바이어스 `±1.2 N` | `touch_force_n` / `pull_threshold_n` 오탐·미탐 방지 |
+| **접촉 마찰** | 테이블 `0.45`, 물체 `1.4~1.6`, 패드 `2.5` | 테이블–물체 `μ=0.22~0.35`, 패드–물체 `μ=0.55~0.85` | 미끄러짐·파지 슬립(`GRASP_MISSED`) 재시도 검증 |
+| **지연 (Latency)** | `0 ms` | 제어/RT `50~100 ms`, 원격 세그/SAM 2 `1.0~3.0 s` | 타임아웃·촬영 시각 TF 매칭·동시 명령 경합 검증 |
+| **시선 오차** | 없음 | 정적 편향 `1.5°` + 지터 `σ=2.5°` | 후보군 모호성 판정 및 재확인 분기 검증 |
+
+---
+
+## 6. 단위 작업 완료 시 의무 `[아키텍처·구조 검토 보고]` 게이트
+
+통합 관련 모든 단위 작업 종료 시 아래 5개 항목을 실제 코드·프로세스·디렉터리 기준으로 점검해 보고 및 기록합니다.
+
+1. **계층 분리**: 순수 Python 도메인 로직 / ROS 2 노드 어댑터 / GUI(`cobot2_hmi`) / 시뮬레이션(`cobot2_sim`) 간 경계 위반 0건
+2. **프로세스·제어권 경계**: 노드 단일 책임(SRP), 로봇·그리퍼 `cobot2_control` 단일 제어권 유지, 비표준 IPC·하드코딩 경로·셸 호출 결합 0건
+3. **표준 인터페이스 계약**: Core 내부 `cobot2_msgs` 타입 정본 사용, 외부 JSON 문자열 파싱이 경계 어댑터 외부로 누출되지 않음
+4. **패키지·디렉터리 구조**: `src/<pkg>/` 표준 ROS 2 레이아웃 준수, 중복 코드·임시 산출물 혼입 0건, `package.xml`/`setup.py`/설정 파일 동기화 완료
+5. **신규 기술 부채 0건 (`Zero-New-Debt`)**: `docs/known_issues_and_backlog.md` 대비 신규 구조적 부채·임시 우회로 추가 없음 확인
+
+---
+
+## 7. 단위 작업 아키텍처 검토 기록
+
+### Unit 1 — Stage A 골격 (`cobot2_msgs` 확장 + `cobot2_orchestrator`, `2026-12-29`)
+- **추가 인터페이스 (`cobot2_msgs`)**: `VoiceEvent.msg`, `SceneObject.msg`, `SceneState.msg`, `GazeSelection.msg`, `OrchestratorState.msg`, `SubmitUtterance.srv` (전체 REP-103 SI 단위: `m`, `rad`, `s`).
+- **추가 패키지 (`src/cobot2_orchestrator/`)**:
+  - 순수 Python 계층 (`rclpy` 미의존): `voice_parser.py`, `boundary_adapters.py`, `scene_cache.py`, `orchestrator_fsm.py`
+  - ROS 2 노드 계층 (3개 독립 프로세스): `voice_gateway_node`, `gaze_scene_adapter_node`, `task_orchestrator_node`
+  - 배선: `config/orchestrator_stage_a.yaml`, `launch/orchestrator_stage_a.launch.py`, `tests/test_orchestrator_stage_a.py`
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — 순수 Python 4모듈 `rclpy` import `0`건 (`test_architecture_layer_separation_and_zero_shortcuts` AST 정적 검증).
+  2. **프로세스·제어권 경계**: 통과 — 3개 독립 노드 분리, `task_orchestrator_node`는 `/cobot2/execute_task` 및 `/cobot2/emergency_stop`만 경유(로봇 직접 제어 `0`건), `/dev/shm`·`subprocess`·`/home/`·`co_op_2_ws` 패턴 `0`건. `task_orchestrator_node`는 역할별 `MutuallyExclusiveCallbackGroup` 3분리 + 전용 워커 스레드(`threading.Event` 대기, 콜백 내 `time.sleep` 없음).
+  3. **표준 인터페이스 계약**: 통과 — `task_orchestrator_node.py` `json` import `0`건; 외부 JSON(`/table/objects`, `/gaze/confirmed`, `/gaze/confirmed_pixel`, `/voice/keyword`) 파싱은 `boundary_adapters.py`에만 격리. 수치 제약은 `0.0` 전달로 `task_executor_node` Dynamic Parameter 단일 원본 보존.
+  4. **패키지·디렉터리 구조**: 통과 — 표준 `ament_python` 레이아웃, `package.xml`/`setup.py`/`setup.cfg`/`CMakeLists.txt` 즉시 동기화, `ros2 pkg executables` 3종 및 런치 인자 4종 스모크 통과.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(향후 정리 메모: `boundary_adapters.py`의 순수 dataclass `SceneObjectData`/`SceneStateData`/`GazeSelectionData`는 실기 통합 전 별도 `models.py`로 분리하면 Core 노드가 어댑터 모듈 이름을 import하지 않아 가독성이 더 개선됨.)*
+- **검증 근거**: `tests/test_orchestrator_stage_a.py` `5/5`, `tests/test_canonical_closed_loop.py` + `tests/test_pick_guards.py` `22/22` (총 `27/27` 통과), `runs/orchestrator_stage_a_verify_20261229.json`.
+
+### Unit 2 — 보수적 시뮬 프로파일 & 실측 스캔 기반 Gazebo 월드 (`cobot2_sim`, `2026-12-29`)
+- **추가·변경 파일**:
+  - `src/cobot2_sim/config/sim_noise_conservative.yaml`: Real-to-Sim 실측 전 보수적 파라미터 단일 원본 (`depth_near=0.28 m`, `σ=5 mm`, `rg2_pad_mu=0.75`, `table_mu=0.28`, `object_mu=0.65`, `ft_noise=0.5 N`, `ft_bias=[0.6,-0.5,0.8] N`, `ft_latency=0.06 s`, 가상 시선 참조값 `1.5° + σ=2.5°`).
+  - `src/cobot2_sim/urdf/m0609_rg2_camera_gz.urdf.xacro`: `depth_near_m`, `depth_noise_stddev`, `rg2_pad_mu` `xacro:arg` 외부화(기본값 `ideal` 유지).
+  - `src/cobot2_sim/cobot2_sim/gz_ft_and_button_bridge.py`: `ft_noise_stddev_n`, `ft_bias_n`, `ft_latency_s` 파라미터 및 FIFO 지연 큐 추가(기본값 `0.0`).
+  - `src/cobot2_sim/cobot2_sim/build_scan_world.py`: `workspace.json`·`live_table_setup.npz`·`live_table_clutter.npz` → Gazebo SDF 1.9 변환기 (`setup.py` `console_scripts` 등록).
+  - `src/cobot2_sim/worlds/cobot2_real_scan_conservative.sdf`: 실측 작업대·뒷벽(`x=0.927 m`)·좌측 서랍·케이블 클러스터 `6`개·일상 물체 `4`종·웹캠 기준 마커 포함 (`table_z=0.0295 m`, `mu=0.28/0.65`).
+  - `src/cobot2_sim/launch/cobot2_gazebo.launch.py`: `sim_profile` (`ideal | conservative`) 및 `floor_z_m` 인자 추가.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — `build_scan_world.py`는 순수 Python/NumPy/OpenCV 오프라인 변환기(`rclpy` 미의존), 노이즈·지연 주입은 `cobot2_sim` 브리지 노드 내부에 국한.
+  2. **프로세스·제어권 경계**: 통과 — 로봇 제어 경로 무변경, 외부 스캔 데이터는 CLI 인자로 주입(하드코딩 경로 `0`건, 바이너리 `.npz` 미커밋).
+  3. **표준 인터페이스 계약**: 통과 — REP-103 SI(`m`, `rad`, `s`, `N`) 준수, `sim_noise_conservative.yaml` 단일 원본으로 `gz_ft_and_button_bridge` 파라미터 로드(타입 불일치 방지).
+  4. **패키지·디렉터리 구조**: 통과 — `src/cobot2_sim/` 표준 `ament_python` 레이아웃, `setup.py` 동기화 완료.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(Gazebo GUI/헤드리스 실제 물리 스모크는 다음 E2E 통합 단계에서 수행 예정.)*
+- **검증 근거**: `colcon build --packages-select cobot2_sim`, `build_scan_world` 생성(모델 `15`종) 및 XML/YAML 계약 검증 (`runs/conservative_sim_world_verify_20261229.json`), 런치 인자 스모크 통과.
+
+### Unit 3 — 보수적 Gazebo 실물리 + Stage A 오케스트레이터 풀 E2E 관통 (`2026-12-29`)
+- **추가 배선**: `src/cobot2_sim/launch/cobot2_gazebo.launch.py`에 `zones_config` 인자 전달 추가(`zones_real.yaml`과 `cobot2_real_scan_conservative.sdf`의 `floor_z=0.0295 m` 정합 확보).
+- **실행 구성**: 헤드리스 Gazebo Harmonic (`sim_profile:=conservative`, `floor_z_m:=0.0295`, `enable_closed_loop_refine:=false`, `zones_real.yaml`, `cobot2_real_scan_conservative.sdf`) + `orchestrator_stage_a.launch.py`.
+- **실측 결과**:
+  - 보수적 F/T 실측(`400`샘플): `mean=[0.618, -0.518, 0.787] N`, `std=[0.524, 0.492, 0.495] N` (YAML 설정과 정합)
+  - GT 미사용 RGB 검출 `cup` 픽셀 `(411, 227)` → `/gaze/confirmed_pixel` → `gaze_scene_adapter_node` → `task_orchestrator_node`
+  - `/voice/submit_utterance` (`"이거 가져다 줘"`) → `object(this):THIS -> command:HANDOVER -> end:END`
+  - `grasp_estimator_node`(`rgbd_click_3d_cc_antipodal`): `[0.3771, 0.0792, 0.0968] m` (`cup` 중심 대비 XY 오차 `3.0 mm`), `W=62.3 mm`, `open=84.3 mm`
+  - `task_executor_node`: `close_gripper(15.0 N)` → `lift_object(holding_object=true)` → `move_to_handover([480, 0, 340])` → `await_handover_release(hybrid)` → `/cobot2/confirm_handover`(`ExternalSignal(user_confirm)`) → `task_succeeded` → 자동 `RETURN_LOOKOUT` → `WATCHING_IDLE` 복귀
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — `gz_sim`·`grasp_estimator`·`task_executor`·`voice_gateway`·`gaze_scene_adapter`·`task_orchestrator` 완전 분리 기동.
+  2. **프로세스·제어권 경계**: 통과 — `cobot2_control` 단일 제어권 유지, 오케스트레이터는 `/cobot2/execute_task`만 경유.
+  3. **표준 인터페이스 계약**: 통과 — `zones_config` YAML 단일 원본 정합, `cobot2_msgs` 정식 타입 경유 E2E 관통.
+  4. **패키지·디렉터리 구조**: 통과 — 검증 스크립트 및 산출물은 모두 미추적 `runs/conservative_gz_e2e/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
+- **검증 근거**: `runs/conservative_gz_e2e/{e2e_summary.json, camera_lookout_rgb.png, camera_gaze_target_mark.png, grasp_overlay.png}`.

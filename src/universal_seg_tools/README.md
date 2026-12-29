@@ -78,7 +78,7 @@ ML 의존성(`torch`, `ultralytics`, `opencv-python`)은 시스템 Python을 건
 ## 빌드
 
 ```bash
-cd <YOUR_ROS2_WS>
+cd ~/workspace/common_ros_ws
 source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install --packages-select universal_seg_tools
 source install/setup.bash

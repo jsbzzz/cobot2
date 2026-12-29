@@ -49,6 +49,10 @@ def main() -> None:
             self.declare_parameter("auto_register_tcp", True)
             self.declare_parameter("tcp_name", "GripperDA_v2")
             self.declare_parameter("tcp_z_mm", 222.0)
+            # 보수적 시뮬 프로파일용 F/T 노이즈 · 잔류 바이어스 · 출력 지연 파라미터 (기본값 0 = 이상적)
+            self.declare_parameter("ft_noise_stddev_n", 0.0)
+            self.declare_parameter("ft_bias_n", [0.0, 0.0, 0.0])
+            self.declare_parameter("ft_latency_s", 0.0)
 
             self.alpha = float(self.get_parameter("ema_alpha").value)
             self.median_window = max(1, int(self.get_parameter("median_window").value))
@@ -58,6 +62,15 @@ def main() -> None:
             self.auto_register_tcp = bool(self.get_parameter("auto_register_tcp").value)
             self.tcp_name = str(self.get_parameter("tcp_name").value)
             self.tcp_z_mm = float(self.get_parameter("tcp_z_mm").value)
+            self.ft_noise_stddev_n = max(0.0, float(self.get_parameter("ft_noise_stddev_n").value))
+            bias_param = list(self.get_parameter("ft_bias_n").value or [0.0, 0.0, 0.0])
+            self.ft_bias_n = np.array(
+                [float(bias_param[i]) if i < len(bias_param) else 0.0 for i in range(3)],
+                dtype=np.float64,
+            )
+            self.ft_latency_s = max(0.0, float(self.get_parameter("ft_latency_s").value))
+            self._rng = np.random.default_rng()
+            self._delay_q: Deque[tuple[float, List[float]]] = deque()
             self._start_t = time.monotonic()
 
             self.lock = threading.Lock()
@@ -243,16 +256,33 @@ def main() -> None:
                     self._ema_force = filtered6
                 else:
                     self._ema_force = self.alpha * filtered6 + (1.0 - self.alpha) * self._ema_force
-                out = self._ema_force.tolist()
+                out_vec = self._ema_force.copy()
+                # 영점 보정 이후에도 잔류 바이어스·측정 노이즈가 남는 실기 최악 조건 모사
+                if self._bias is not None:
+                    out_vec[:3] += self.ft_bias_n
+                    if self.ft_noise_stddev_n > 0.0:
+                        out_vec[:3] += self._rng.normal(0.0, self.ft_noise_stddev_n, size=3)
+                out = out_vec.tolist()
 
-            out_msg = Float64MultiArray()
-            out_msg.data = out
-            self.ft_pub.publish(out_msg)
+                now_mono = time.monotonic()
+                if self.ft_latency_s > 0.0:
+                    self._delay_q.append((now_mono, out))
+                    publish_out: Optional[List[float]] = None
+                    while self._delay_q and (now_mono - self._delay_q[0][0]) >= self.ft_latency_s:
+                        _, publish_out = self._delay_q.popleft()
+                else:
+                    publish_out = out
+
+            if publish_out is not None:
+                out_msg = Float64MultiArray()
+                out_msg.data = publish_out
+                self.ft_pub.publish(out_msg)
 
         def _cb_tare(self, _req, res):
             with self.lock:
                 self._tare_buf.clear()
                 self._med_buf.clear()
+                self._delay_q.clear()
                 self._bias = None
                 self._ema_force = None
                 self._start_t = 0.0  # 수동 영점 요청 시 즉시 재수집

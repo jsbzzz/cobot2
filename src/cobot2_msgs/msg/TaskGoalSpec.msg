@@ -7,7 +7,7 @@ cobot2_msgs/GraspTarget secondary_target
 string destination_zone
 bool has_destination_pose
 geometry_msgs/PoseStamped destination_pose
-string release_mode               # force_pull | confirm | immediate
+string release_mode               # hybrid | force_pull | confirm | immediate
 float64 grip_force_n              # <= 0 uses runtime/zone default
 float64 speed_m_s                 # <= 0 uses runtime/zone default
 float64 safety_max_force_n        # <= 0 uses runtime/zone default
