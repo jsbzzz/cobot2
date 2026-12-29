@@ -1,0 +1,30 @@
+# Stage A Orchestrator & Boundary Adapter Configuration
+# All physical dimensions use REP-103 SI units (meters, radians, seconds).
+
+voice_gateway_node:
+  ros__parameters:
+    bridge_legacy_keyword_topic: true
+    legacy_keyword_topic: "/voice/keyword"
+    text_input_topic: "/voice/text_input"
+    events_topic: "/voice/events"
+
+gaze_scene_adapter_node:
+  ros__parameters:
+    table_objects_topic: "/table/objects"
+    gaze_confirmed_topic: "/gaze/confirmed"
+    gaze_confirmed_pixel_topic: "/gaze/confirmed_pixel"
+    gaze_transient_local: false
+    scene_out_topic: "/cobot2/scene_state"
+    gaze_out_topic: "/cobot2/gaze_selection"
+
+task_orchestrator_node:
+  ros__parameters:
+    enable_closed_loop_refine: false
+    max_grasp_missed_retries: 1
+    max_gaze_age_s: 30.0
+    max_scene_age_s: 15.0
+    auto_return_lookout: true
+    default_destination_zone: "place_default"
+    default_release_mode: "hybrid"
+    grasp_service_timeout_s: 8.0
+    task_timeout_s: 60.0
