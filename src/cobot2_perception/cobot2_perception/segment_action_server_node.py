@@ -90,8 +90,8 @@ def _mask_to_mono8_msg(mask_u8: np.ndarray, header) -> Image:
 class SegmentActionServerNode(Node):
     """단발성 원격 세그멘테이션 정식 Action 서버."""
 
-    def __init__(self) -> None:
-        super().__init__("segment_action_server_node")
+    def __init__(self, *, parameter_overrides=None) -> None:
+        super().__init__("segment_action_server_node", parameter_overrides=parameter_overrides)
 
         self.declare_parameter("backend", "mock")
         self.declare_parameter("model_path", "")
@@ -99,6 +99,8 @@ class SegmentActionServerNode(Node):
         self.declare_parameter("conf", 0.25)
         self.declare_parameter("mock_delay_s", 0.0)
         self.declare_parameter("action_name", "/cobot2/segment_at_pixel")
+        # 2PC Wi-Fi 환경에서 무압축 카메라 상시 유입으로 Action RTT가 폭증하지 않도록 기본 비활성(스냅샷 전용)
+        self.declare_parameter("subscribe_latest_topics", False)
         self.declare_parameter("rgb_topic", "/camera/color/image_raw")
         self.declare_parameter("depth_topic", "/camera/aligned_depth_to_color/image_raw")
         self.declare_parameter("camera_info_topic", "/camera/color/camera_info")
@@ -136,15 +138,17 @@ class SegmentActionServerNode(Node):
         # 추론 백엔드(GPU 등)는 동시 실행 경합을 막기 위해 직렬화하되 취소 콜백은 차단하지 않음
         self._infer_lock = threading.Lock()
 
-        self.create_subscription(
-            Image, str(self.get_parameter("rgb_topic").value), self._on_rgb, qos_profile_sensor_data, callback_group=self._cb_sub
-        )
-        self.create_subscription(
-            Image, str(self.get_parameter("depth_topic").value), self._on_depth, qos_profile_sensor_data, callback_group=self._cb_sub
-        )
-        self.create_subscription(
-            CameraInfo, str(self.get_parameter("camera_info_topic").value), self._on_info, qos_profile_sensor_data, callback_group=self._cb_sub
-        )
+        self._subscribe_latest = bool(self.get_parameter("subscribe_latest_topics").value)
+        if self._subscribe_latest:
+            self.create_subscription(
+                Image, str(self.get_parameter("rgb_topic").value), self._on_rgb, qos_profile_sensor_data, callback_group=self._cb_sub
+            )
+            self.create_subscription(
+                Image, str(self.get_parameter("depth_topic").value), self._on_depth, qos_profile_sensor_data, callback_group=self._cb_sub
+            )
+            self.create_subscription(
+                CameraInfo, str(self.get_parameter("camera_info_topic").value), self._on_info, qos_profile_sensor_data, callback_group=self._cb_sub
+            )
 
         self._server = ActionServer(
             self,
@@ -156,7 +160,8 @@ class SegmentActionServerNode(Node):
             callback_group=self._cb_act,
         )
         self.get_logger().info(
-            f"SegmentActionServerNode ready | action={action_name} | backend={backend_name} | device={device}"
+            f"SegmentActionServerNode ready | action={action_name} | backend={backend_name} "
+            f"| device={device} | latest_sub={'ON' if self._subscribe_latest else 'OFF (스냅샷 전용)'}"
         )
 
     def _on_rgb(self, msg: Image) -> None:

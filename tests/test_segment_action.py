@@ -178,8 +178,24 @@ def test_live_segment_action_and_grasp_estimator_integration():
     spin_thread = None
 
     try:
-        server = SegmentActionServerNode()
-        server.set_parameters([Parameter("backend", Parameter.Type.STRING, "mock")])
+        # 기본값(subscribe_latest_topics=False)에서 카메라 상시 구독이 생성되지 않는지 검증
+        default_srv = SegmentActionServerNode(
+            parameter_overrides=[Parameter("action_name", Parameter.Type.STRING, "/cobot2/segment_default_check")]
+        )
+        assert default_srv._subscribe_latest is False
+        sub_topics_default = {sub.topic_name for sub in default_srv.subscriptions}
+        assert "/camera/color/image_raw" not in sub_topics_default
+        assert "/camera/aligned_depth_to_color/image_raw" not in sub_topics_default
+        assert "/camera/color/camera_info" not in sub_topics_default
+        default_srv.destroy_node()
+
+        # 빈 rgb.data 캐시 폴백 테스트용으로 subscribe_latest_topics=True 명시 활성화
+        server = SegmentActionServerNode(
+            parameter_overrides=[
+                Parameter("backend", Parameter.Type.STRING, "mock"),
+                Parameter("subscribe_latest_topics", Parameter.Type.BOOL, True),
+            ]
+        )
 
         est_node = GraspEstimatorNode()
         est_node.set_parameters([
@@ -373,6 +389,10 @@ def test_live_segment_action_and_grasp_estimator_integration():
             "timeout_preserved_label": est_node.primary_target.name,
         }
 
+        report["tests"]["default_latest_sub_disabled"] = {
+            "passed": True,
+            "subscribe_latest_topics_default": False,
+        }
         ARTIFACT_PATH.parent.mkdir(parents=True, exist_ok=True)
         ARTIFACT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     finally:

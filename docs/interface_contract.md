@@ -110,7 +110,7 @@ flowchart LR
 기존 `grasp_estimator_node` ↔ `universal_seg_tools` 사이의 `/seg/target_uv` ↔ `/seg/target_cloud` 비동기 토픽 쌍은 `request_id`가 없어 지연 도착 경합이 발생합니다. 이를 대체하기 위해 정식 `SegmentAtPixel.action`을 채택했으며, 별도의 `use_latest_frame` 플래그 없이 **스냅샷 우선(Snapshot-First)** 규칙으로 단순화했습니다.
 
 - **기본 원칙 (`rgb.data` 포함)**: 요청자(`grasp_estimator_node` 등)가 클릭/시선 확정 시점의 정확한 `(rgb, depth, camera_info)` 스냅샷을 Goal에 담아 전달합니다. 로봇이 이동 중이거나 호스트 간 시계 오차가 존재하더라도 `(u, v)`와 픽셀·점군의 1:1 정합이 보장됩니다.
-- **폴백 규칙 (`rgb.data` 비어 있음)**: CLI 수동 호출 등 요청자가 스냅샷을 생략한 경우에만 서버가 구독 중인 최신 동기 RGB-D 캐시를 사용합니다.
+- **폴백 규칙 (`rgb.data` 비어 있음)**: CLI 수동 호출 등 요청자가 스냅샷을 생략한 경우에만 서버가 구독 중인 최신 동기 RGB-D 캐시를 사용합니다. 단, 2PC Wi-Fi 환경에서 무압축 카메라 스트림의 상시 유입으로 Action 전송 지연이 폭증하는 것을 막기 위해 `segment_action_server_node`의 **`subscribe_latest_topics` 파라미터 기본값은 `false`(스냅샷 전용)**이며, 캐시 폴백이 필요할 때만 `true`로 켭니다.
 - **동시성 및 취소 보장**: `SegmentActionServerNode`는 `ReentrantCallbackGroup`을 사용해 추론 도중에도 `cancel_callback`을 즉시 처리하며, 내부 추론 백엔드는 `_infer_lock`으로 직렬화해 GPU 경합을 차단합니다. 클라이언트(`grasp_estimator_node`)는 타임아웃 시 `cancel_goal_async()`를 보내고 기존 `primary_target`을 덮어쓰지 않습니다.
 
 ```text
