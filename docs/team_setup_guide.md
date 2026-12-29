@@ -1,13 +1,14 @@
 # cobot2 전체 환경 세팅 & 단계별 검증 가이드 (팀원 공유용)
 
-> **필독 — 먼저 환경 설정부터 완료하고 최신 변경 사항을 확인하세요 (2026-12-28 기준)**
-> - **공유 브랜치**: `origin/feat/robot-tasks-share` (`cobot2`) + `https://github.com/jsbzzz/onrobot-ros2.git` (`feat/rg2-status-and-action`)
+> **필독 — 먼저 환경 설정부터 완료하고 최신 기준선(`main`)을 확인하세요 (2026-12-29 기준)**
+> - **공식 통합 기준 브랜치**: `origin/main` (`cobot2`) + `https://github.com/jsbzzz/onrobot-ros2.git` (`feat/rg2-status-and-action`). *(구 스냅샷 `feat/robot-tasks-share`는 더 이상 갱신하지 않습니다.)*
+> - **신규 개발 인터페이스 원칙**: 모든 신규·후속 개발은 임시 JSON 어댑터가 아닌 **`cobot2_msgs` 정식 인터페이스([`docs/interface_contract.md`](interface_contract.md))**를 직접 사용합니다.
 > - **네트워크 격리 필수**: 단일 PC는 `source scripts/ros_env.sh local`, M0609/RG2와 같은 스위치·공유기를 쓰는 멀티 PC는 [`config/cyclonedds/cyclonedds_unicast.xml`](../config/cyclonedds/cyclonedds_unicast.xml) 설정 후 `source scripts/ros_env.sh unicast`를 먼저 적용해야 `DRCF 3014`·`Modbus 502` 단절을 막을 수 있습니다.
-> - **최근 주요 업데이트 요약 (2026-12-26~28)**:
->   - **패키지 구조 정리**: `cobot2_msgs` / `cobot2_perception` / `cobot2_control` / `cobot2_hmi` / `cobot2_sim` / `universal_seg_tools` 표준 ROS 2 패키지화 *(내부 모듈 세분화 및 타 파트 인터페이스 최종 합의는 후속 진행 예정)*
->   - **RG2 드라이버 포크 & M0609 제어 안정화**: 상태 비트마스크(`268`)·폭 레지스터·`pymodbus 3.x` 재기동·동시 Goal 거절 수정, RT `50 Hz`, 빈손 닫힘 미끄러짐(`GRASP_MISSED`), `PUSH_SLIDE` 수직 정렬·중심 오프셋, `safe_drop` Z 하향, `zones_real.yaml` 분리
->   - **파지 알고리즘(`local_antipodal`)**: `distanceTransform` 기반 내부 능선 + 국소 단면·회랑 회피(실기 5케이스 MAE `19.12 → 4.16 mm`), 물리 반경 2-존 자가-테두리/블리드 필터(`inner 3.0 mm` / `bleed 5.5 mm & z_p90 <= +26 mm`)
->   - **HMI 개선**: `--compressed` 지연 디코딩·`12 Hz` 스로틀, 타입 전용 브리지 메서드(`send_jog_pose`, `send_move_gripper` 등), 행별 `[적용]`·`[변경분 적용 (N건)]`·시작 시 `GetParameters` 자동 동기화, `base_link` 기본 조그, `Ctrl+C` 깔끔 종료
+> - **최근 주요 업데이트 요약 (2026-12-26~29)**:
+>   - **패키지 구조 & Stage A 오케스트레이터**: `cobot2_msgs` / `cobot2_perception` / `cobot2_control` / `cobot2_orchestrator` / `cobot2_hmi` / `cobot2_sim` / `universal_seg_tools` 표준 ROS 2 패키지화, 정식 인터페이스 규약서(`docs/interface_contract.md`) 수립
+>   - **RG2 드라이버 포크 & M0609 제어 안정화**: 상태 비트마스크(`268`)·폭 레지스터·`pymodbus 3.x` 재기동·동시 Goal 거절 수정, RT `50 Hz`, 빈손 닫힘 미끄러짐(`GRASP_MISSED`), `GRIPPER_OCCUPIED` 교차 검증, 직통 `/cobot2/emergency_stop`, `Constraints.copy_with()` 필드 누락 수정, `HANDOVER` `hybrid` 모드 기본화, `zones_real.yaml` 분리
+>   - **파지 알고리즘(`local_antipodal`)**: `distanceTransform` 기반 내부 능선 + 국소 단면·회랑 회피(실기 5케이스 MAE `19.12 → 4.16 mm`), 물리 반경 2-존 자가-테두리/블리드 필터(`inner 3.0 mm` / `bleed 5.5 mm & z_p90 <= +26 mm`), 촬영 시각(`depth_stamp`) TF 조회
+>   - **HMI & 시뮬레이션**: `--compressed` 지연 디코딩·`12 Hz` 스로틀, 타입 전용 브리지 메서드, 행별 `[적용]`·`[변경분 적용]`·`GetParameters` 자동 동기화, 반응형 레이아웃 및 RG2 버튼 눌림 수정, worst-case 노이즈/마찰/지연 Gazebo 프로파일(`sim_profile:=conservative`) 추가
 
 두산 **M0609** + OnRobot **RG2** (`feat/rg2-status-and-action` 포크) + RealSense **D435i** 환경에서 `cobot2` 인식·제어·HMI 스택을 처음부터 세팅하고 **각 단계마다 완료 여부를 직접 검증**할 수 있는 절차입니다.
 
@@ -49,11 +50,11 @@ git remote add fork https://github.com/jsbzzz/onrobot-ros2.git 2>/dev/null || tr
 git fetch fork
 git checkout -B feat/rg2-status-and-action fork/feat/rg2-status-and-action
 
-# 2) cobot2 저장소 최신화 (팀 공유 브랜치: feat/robot-tasks-share)
+# 2) cobot2 저장소 최신화 (공식 통합 기준 브랜치: main)
 cd ~/workspace/cobot2
 git fetch origin
-git checkout feat/robot-tasks-share
-git pull --ff-only origin feat/robot-tasks-share
+git checkout main
+git pull --ff-only origin main
 ```
 
 ### 완료 확인
@@ -107,7 +108,7 @@ cd ~/workspace/cobot2
 source /opt/ros/jazzy/setup.bash
 source ~/cobot2_ws/install/setup.bash
 colcon build --symlink-install --packages-select \
-  cobot2_msgs cobot2_perception cobot2_control cobot2_hmi
+  cobot2_msgs cobot2_perception cobot2_control cobot2_orchestrator cobot2_hmi cobot2_sim
 ```
 
 ### 완료 확인
@@ -117,7 +118,7 @@ source ~/cobot2_ws/install/setup.bash
 source ~/workspace/cobot2/install/setup.bash
 ros2 pkg list | grep -E "onrobot_rg_control|cobot2_"
 ```
-- `onrobot_rg_control`, `cobot2_control`, `cobot2_hmi`, `cobot2_msgs`, `cobot2_perception` 5개 패키지가 모두 출력되면 정상입니다.
+- `onrobot_rg_control`, `cobot2_control`, `cobot2_hmi`, `cobot2_msgs`, `cobot2_orchestrator`, `cobot2_perception`, `cobot2_sim` 7개 패키지가 모두 출력되면 정상입니다.
 
 ---
 

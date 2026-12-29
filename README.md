@@ -2,27 +2,34 @@
 
 로봇 카메라 화면에서 물체를 찾고, 두산 M0609 로봇과 OnRobot RG2 그리퍼로 집어 올리는 코드입니다.
 
-> **실행 전 필수: 개발 환경 설정 & 최신 업데이트 브리핑 (2026-12-28 기준)**
+> **실행 전 필수: 개발 환경 설정 & 최신 통합 기준선 안내 (2026-12-29 기준)**
 >
-> 처음 받거나 오랜만에 동기화하는 경우 **실행·개발 전에 아래 순서대로 환경부터 맞추세요.** 상세 절차와 단계별 완료 확인 명령은 [`docs/team_setup_guide.md`](docs/team_setup_guide.md), 시각적 사용 설명서는 [`docs/user_guide.html`](docs/user_guide.html)에 정리되어 있습니다.
+> 공식 통합 기준 브랜치는 **`main`** 입니다. (`feat/robot-tasks-share`는 2026-12-28 시점의 구 스냅샷으로 더 이상 갱신하지 않습니다.)  
+> 처음 받거나 동기화하는 경우 **실행·개발 전에 아래 순서대로 환경과 규약을 확인하세요.** 상세 설치 절차는 [`docs/team_setup_guide.md`](docs/team_setup_guide.md), 정식 인터페이스 계약은 [`docs/interface_contract.md`](docs/interface_contract.md), 시각적 사용 설명서는 [`docs/user_guide.html`](docs/user_guide.html)에 정리되어 있습니다.
 >
-> 1. **브랜치·포크 동기화**: `cobot2` 공유 브랜치 `origin/feat/robot-tasks-share` + RG2 드라이버 포크 `https://github.com/jsbzzz/onrobot-ros2.git` (`feat/rg2-status-and-action`)
+> 1. **브랜치·포크 동기화**: `cobot2` **`main`** 브랜치 + OnRobot RG2 드라이버 포크 `https://github.com/jsbzzz/onrobot-ros2.git` (`feat/rg2-status-and-action`)
 > 2. **DDS 멀티캐스트 플러딩 차단 (실기 단절 방지)**:
 >    - 단일 PC(실기·Gazebo·Mock): 모든 터미널에 **`source scripts/ros_env.sh local`**
 >    - 멀티 PC(M0609/RG2와 동일 스위치·공유기): [`config/cyclonedds/cyclonedds_unicast.xml`](config/cyclonedds/cyclonedds_unicast.xml)을 `~/.config/cyclonedds/`에 복사해 PC IP를 채운 뒤 **`source scripts/ros_env.sh unicast`**
 > 3. **실기 고대역폭 방지**: 앱·HMI 실행 시 `--compressed` 옵션 사용 및 `dsr_controller2.yaml` 50 Hz RT(`rt_timer_ms: 20`) 확인
+> 4. **신규 개발 인터페이스 원칙**: 모든 신규·후속 개발은 임시 JSON 어댑터가 아닌 **`cobot2_msgs` 정식 인터페이스([`docs/interface_contract.md`](docs/interface_contract.md))**를 직접 구현합니다. 미정의 메시지·동작이 필요하면 각자 JSON 토픽을 추가하지 말고 상의 후 `cobot2_msgs`와 규약서에 먼저 정의합니다.
 >
-> **최근 주요 변경 요약 (2026-12-26~28)**:
-> - **패키지 구조 정리**: `src/cobot2_msgs`, `cobot2_perception`, `cobot2_control`, `cobot2_hmi`, `cobot2_sim`, `universal_seg_tools` *(내부 파일 분할 및 타 파트 인터페이스 최종 합의는 후속 예정)*
-> - **파지·인식**: `local_antipodal`(`distanceTransform` + 국소 단면·회랑 회피, 실기 MAE `19.12 → 4.16 mm`), 3D 깊이 단차 분리(`14 mm`), 물리 반경 2-존 자가-테두리/블리드 필터, URDF STL Self-Filter, 2스텝 근접 재관측(`RefineGrasp.srv`)
-> - **제어·태스크·드라이버**: `ArmStep`+`GripStep` 프리미티브, `ExecuteTask`/`ManualMove` Action, 7종 태스크(`HANDOVER`/`PLACE_AT`/`PLACE_ON_OBJECT`/`TIDY`/`PRESS`/`PUSH_SLIDE`/`RETURN_LOOKOUT`), `GRASP_MISSED` 빈손 닫힘 감지, `PUSH_SLIDE` 수직 정렬·중심 오프셋, `zones_real.yaml` 분리, `onrobot-ros2` 포크 버그 수정 4종
-> - **HMI 콘솔**: WASD·3D 트랙패드 조그(`base_link` 기본), 6-DoF 반구 다이얼 & `Zg` 바, 지연 디코딩·`12 Hz` 스로틀, 타입 전용 브리지 메서드(`send_jog_pose`, `send_move_gripper` 등), 행별 `[적용]`·`[변경분 적용 (N건)]`·시작 시 `GetParameters` 자동 동기화, `Ctrl+C` 깔끔 종료
-> - **AI 에이전트/자동화 안내**: 저장소 루트 [`AGENTS.md`](AGENTS.md)에 `fetch` 후 우선 브리핑할 항목과 핵심 안전 규칙이 요약되어 있습니다.
+> **최근 주요 변경 요약 (`main`, 2026-12-26~29)**:
+> - **패키지 구조 정리**: `src/cobot2_msgs`, `cobot2_perception`, `cobot2_control`, `cobot2_orchestrator`, `cobot2_hmi`, `cobot2_sim`, `universal_seg_tools`
+> - **오케스트레이터 Stage A & 정식 계약**: `VoiceEvent`·`SceneState`·`SceneObject`·`GazeSelection`·`OrchestratorState`·`SubmitUtterance.srv` 추가, 헤드리스 노드 3종(`voice_gateway_node`, `gaze_scene_adapter_node`, `task_orchestrator_node`) 분리 *(레거시 JSON 어댑터는 기존 병렬 개발 코드 전환용 임시 계층)*
+> - **파지·인식**: `local_antipodal`(`distanceTransform` + 국소 단면·회랑 회피, 실기 MAE `19.12 → 4.16 mm`), 3D 깊이 단차 분리(`14 mm`), 물리 반경 2-존 자가-테두리/블리드 필터, URDF STL Self-Filter, 촬영 시각(`depth_stamp`) TF 조회
+> - **제어·태스크·드라이버**: `ArmStep`+`GripStep` 프리미티브, `ExecuteTask`/`ManualMove` Action, 7종 태스크, 직통 `/cobot2/emergency_stop`, `GRASP_MISSED` 빈손 닫힘 감지, `GRIPPER_OCCUPIED` 교차 검증, `Constraints.copy_with()` 필드 누락 수정(`2-Step OFF` 반영), `HANDOVER` `hybrid` 모드 기본화, `zones_real.yaml` 분리
+> - **시뮬레이션(`cobot2_sim`)**: Real-to-Sim 실측 캘리브레이션 전 과낙관 검증을 방지하기 위한 worst-case 노이즈/마찰/지연 프로파일(`sim_profile:=conservative`), 실측 스캔 높이맵 SDF 변환기(`build_scan_world`), Gazebo `use_rt_topic_pub: false` 오버라이드, `zones_config` 런치 인자 추가
+> - **HMI 콘솔**: WASD·3D 트랙패드 조그(`base_link` 기본), 6-DoF 반구 다이얼 & `Zg` 바, 지연 디코딩·`12 Hz` 스로틀, 타입 전용 브리지 메서드, 행별 `[적용]`·`[변경분 적용]`·`GetParameters` 자동 동기화, `HANDOVER hybrid`, 반응형 레이아웃 및 RG2 버튼 눌림 수정
+> - **온보딩 가이드**: 저장소 루트 [`AGENTS.md`](AGENTS.md)에 환경 설정·아키텍처 경계·`Zero-New-Debt` 검토 규칙이 요약되어 있습니다.
 
 ## 문서 및 추가 구성
 
 | 경로 | 설명 |
 |---|---|
+| [`docs/interface_contract.md`](docs/interface_contract.md) | **정식 아키텍처 · 인터페이스 규약서** (`cobot2_msgs` 전 항목, REP-103 SI 단위, 계층 분리, 단일 제어권, 임시 전환 어댑터 범위) |
+| [`docs/closed_loop_orchestrator_plan.md`](docs/closed_loop_orchestrator_plan.md) | Stage A → B → C 폐루프 오케스트레이터 진화 계획, worst-case 시뮬 프로파일 기준, 단위 작업별 5대 아키텍처 검토 기록 |
+| [`docs/known_issues_and_backlog.md`](docs/known_issues_and_backlog.md) | 미해결 과제, 보류된 기술 부채, 6-DoF 경사 파지 진입 순서 등 차기 마일스톤 정리 |
 | [`docs/team_setup_guide.md`](docs/team_setup_guide.md) | **전체 환경 세팅 & 단계별 검증 가이드** (포크·RT·비동기 설계 근거, 멀티 PC 분산 실행, 런치/노드 옵션표, 체크리스트, 문제 해결) |
 | [`docs/user_guide.html`](docs/user_guide.html) | **시각적 사용 설명서** (3-계층 구조도, Gazebo/실기 탭 명령, WASD·3D 트랙패드, 6-DoF 다이얼/Zg 바, `real_hw_assistant`, GitHub 공유 분류표) |
 | [`docs/engineering_casebook.html`](docs/engineering_casebook.html) | 용어·기호 사전 + 프로젝트 사건별 문제 인식·검증 근거·설계 전환 아카이브 (브라우저 열람용, 사건 1~10) |
@@ -36,7 +43,8 @@
 | [`docs/advanced_manipulation_roadmap.md`](docs/advanced_manipulation_roadmap.md) | Neo4j·온톨로지·3D 씬 그래프, MoveIt 2(통합 URDF/OctoMap), 6DoF 파지, Closed-loop 전환 조사 및 로드맵 |
 | [`docs/multimodal_affordance_learning_roadmap.md`](docs/multimodal_affordance_learning_roadmap.md) | *(비공식 확장 로드맵)* 멀티모달(언어·시선) 상태 매핑 · 부위 어포던스/대체 도구 추론 · 가림 탐색 · IL/RL 단계적 시나리오 초안 |
 | [`docs/simulation_test_guide.md`](docs/simulation_test_guide.md) | 실기 전 3단계 가상 테스트 가이드 (RViz 가상 씬 · Gazebo Harmonic · Isaac Sim 5.1.0) |
-| `src/cobot2_msgs/` | 표준 ROS 2 타입 인터페이스 패키지 (`GraspTarget`/`TaskGoalSpec`/`ArmTelemetry`/`ButtonEvent` msg, `EstimateGrasp`/`RefineGrasp`/`QueryPoint3D` srv, `ExecuteTask`/`ManualMove` action) |
+| `src/cobot2_msgs/` | 표준 ROS 2 타입 인터페이스 패키지 (msg 9종, srv 4종, action 2종 — 상세 명세는 [`docs/interface_contract.md`](docs/interface_contract.md)) |
+| `src/cobot2_orchestrator/` | Stage A 헤드리스 오케스트레이터 패키지 (`voice_gateway_node`, `task_orchestrator_node`, 전환용 임시 `gaze_scene_adapter_node`) |
 | `src/cobot2_perception/` | GT-Free RGB-D 6-DoF 파지 추정, 장애물 회랑 간극 계산, 2스텝 근접 재관측(`RefineGrasp.srv`) 및 선택적 `/selected_object` 경계 브리지 |
 | `src/cobot2_control/` | `ArmStep`+`GripStep` 태스크 실행기, 좁은 폭 이동·`Pre-grasp` 지연 개방, `ExecuteTask`/`ManualMove` Action 서버, Dynamic Parameters, `bag/` Raw MCAP 녹화기 |
 | `src/cobot2_sim/` | Gazebo Harmonic 실물리 시뮬레이션 패키지 (일상 월드, 통합 URDF, 이벤트 기반 `cobot2_gazebo.launch.py`, RG2/F/T 브리지, `verify_gazebo_e2e`) |
@@ -59,9 +67,9 @@
 # 드라이버 워크스페이스에 onrobot-ros2 포크 반영
 git clone -b feat/rg2-status-and-action https://github.com/jsbzzz/onrobot-ros2.git ~/cobot2_ws/src/onrobot-ros2
 
-# cobot2 공유 브랜치 동기화
+# cobot2 공식 통합 기준 브랜치 (main)
 cd ~/workspace/cobot2
-git fetch origin && git checkout feat/robot-tasks-share && git pull --ff-only origin feat/robot-tasks-share
+git fetch origin && git checkout main && git pull --ff-only origin main
 ```
 
 #### 2) `doosan-robot2` RT 토픽 설정 (`50 Hz`)
@@ -84,7 +92,7 @@ cd ~/cobot2_ws && source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install --packages-select onrobot_rg_control
 
 cd ~/workspace/cobot2 && source /opt/ros/jazzy/setup.bash && source ~/cobot2_ws/install/setup.bash
-colcon build --symlink-install --packages-select cobot2_msgs cobot2_perception cobot2_control cobot2_hmi
+colcon build --symlink-install --packages-select cobot2_msgs cobot2_perception cobot2_control cobot2_orchestrator cobot2_hmi cobot2_sim
 ```
 
 #### 4) 네트워크 / DDS 격리 (`scripts/ros_env.sh`)

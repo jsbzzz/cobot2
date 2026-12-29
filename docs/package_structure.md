@@ -1,5 +1,8 @@
 # 파트 분담 · 패키지 구조 · 인터페이스 계약 설계
 
+> [!NOTE]
+> 최신 정식 `cobot2_msgs` 인터페이스 명세(Msg 9종 / Srv 4종 / Action 2종), REP-103 SI 단위 규약, 계층 분리 규칙 및 임시 전환 어댑터 범위는 **[`docs/interface_contract.md`](interface_contract.md)**가 단일 정본입니다. 본 문서는 팀 파트 분담과 점진적 패키지 전환 배경을 보존합니다.
+
 팀원들이 각 파트를 병렬로 개발하면서도 브랜치 충돌과 통합 비용을 최소화할 수 있도록 **폴더 경계, 파트 간 입출력 계약, 점진적 ROS 2 패키지화 전략**을 정리한 문서입니다.
 
 ---
@@ -141,10 +144,11 @@ cobot2/
 ├── scripts/
 │   └── ros_env.sh                 # 터미널 local/lan DDS 전환 헬퍼
 └── src/
-    ├── cobot2_msgs/               # [계약] 타입화된 .msg / .srv / .action IDL 패키지
+    ├── cobot2_msgs/               # [계약] 타입화된 .msg / .srv / .action IDL 패키지 (정본: docs/interface_contract.md)
     ├── cobot2_perception/         # [Part 2] GT-Free RGB-D 6-DoF 파지 + 2스텝 RefineGrasp.srv + 선택적 /selected_object 브리지
     ├── cobot2_control/            # [Part 3] ArmStep/GripStep + 좁은 폭 이동 + ExecuteTask/ManualMove Action + Dynamic Params + BagRecorder
-    ├── cobot2_sim/                # [시뮬] Gazebo Harmonic 월드 · URDF · 이벤트 기반 Launch · RG2/F/T 브리지 · E2E 검증기
+    ├── cobot2_orchestrator/       # [조정] Stage A 헤드리스 오케스트레이터(voice_gateway_node, task_orchestrator_node, 임시 전환 어댑터)
+    ├── cobot2_sim/                # [시뮬] Gazebo Harmonic 월드 · URDF · 이벤트 기반 Launch · RG2/F/T 브리지 · worst-case 프로파일
     ├── cobot2_hmi/                # [HMI] Action/Service/Dynamic Parameter 클라이언트 기반 모듈형 콘솔
     └── universal_seg_tools/       # [공통] 2D 세그멘테이션 + mask_to_3d_node
 ```

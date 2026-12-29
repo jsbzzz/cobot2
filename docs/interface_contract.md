@@ -3,6 +3,8 @@
 본 문서는 `cobot2` 저장소의 모든 패키지(`cobot2_msgs`, `cobot2_perception`, `cobot2_control`, `cobot2_orchestrator`, `cobot2_hmi`, `cobot2_sim`) 및 외부 연동 모듈(시선 추적, 음성 인식)이 공통으로 준수하는 **계층 구조·프로세스 경계·정식 ROS 2 인터페이스 규약**입니다.
 
 > [!IMPORTANT]
+> 본 문서의 **정식 계약은 `cobot2_msgs` 타입 인터페이스**입니다. 외부 레거시 JSON 토픽을 변환하는 **경계 어댑터(`gaze_scene_adapter_node`, `voice_gateway_node`의 레거시 구독 기능)는 기존 병렬 개발 코드를 연결하기 위한 임시 전환 계층**이며, 통합 전환이 끝나면 제거됩니다.  
+> **신규 및 후속 개발에서는 어댑터를 전제로 작업하지 않고 `cobot2_msgs` 인터페이스를 직접 발행·구독합니다.** 아직 정의되지 않은 메시지·동작이 필요할 경우 임의의 JSON 토픽을 추가하지 말고, 팀 상의 후 `cobot2_msgs`와 본 문서에 먼저 정의한 뒤 구현합니다.  
 > 기존 기록된 기술 부채(`docs/known_issues_and_backlog.md`)는 단계적으로 해소할 수 있으나, 신규 통합 및 기능 추가에서는 본 규약을 벗어나는 **임시 우회로(Shortcut)나 신규 구조 부채를 도입하지 않습니다.**
 
 ---
@@ -123,15 +125,18 @@ flowchart LR
 
 ---
 
-## 5. 외부 레거시 JSON 경계 어댑터 규약
+## 5. 기존 병렬 개발 전환용 임시 경계 어댑터 (통합 완료 후 제거 예정)
 
-| 외부 토픽 (`std_msgs/String` JSON) | 변환 모듈 | 출력 정식 토픽 | 단위 변환 / 주의 |
+이미 작성된 외부 프로토타입 모듈을 재작성 없이 1차 연결하기 위해서만 아래 변환 어댑터를 사용합니다. **신규 개발 모듈은 아래 JSON 토픽 대신 3절의 정식 `cobot2_msgs` 토픽(`/voice/events`, `/cobot2/scene_state`, `/cobot2/gaze_selection`)을 직접 구현합니다.**
+
+| 기존 레거시 토픽 (`std_msgs/String` JSON) | 임시 변환 모듈 | 출력 정식 토픽 | 단위 변환 / 주의 |
 | :--- | :--- | :--- | :--- |
 | `/table/objects` | `boundary_adapters.py` | `/cobot2/scene_state` | `x, y, height, size` `mm → m`, `angle` `deg → rad`, `t_ns` `ns → stamp` |
 | `/gaze/confirmed` | `boundary_adapters.py` | `/cobot2/gaze_selection` | `point` 또는 `base_mm` `mm → m`; `selected=false` 무시 |
 | `/gaze/confirmed_pixel` | `boundary_adapters.py` | `/cobot2/gaze_selection` | `point` `mm → m` + `u, v, width, height, in_view, arm_moving`; `arm_moving=true` 시 실행 차단 |
 | `/voice/keyword` | `boundary_adapters.py` | `/voice/events` | `objects[] → KIND_OBJECT`, `destinations[] → KIND_KEYWORD` (옵션 `bridge_legacy_keyword_topic`) |
 
+- **제어권 충돌 주의**: 현재 일부 시선/스캔 코드(`robot_look.py`, `scan_sweep.py`)는 `cobot2_control`을 거치지 않고 두산 `dsr_controller2` 이동 서비스(`/dsr01/dsr_controller2/motion/move_joint` 등)를 직접 호출합니다. `task_executor_node`와 동시에 이동 명령을 보내면 제어권 충돌이 발생하므로, 통합 전환 완료 전까지는 로봇 정지(`busy=false`, `arm_moving=false`) 상태 확인을 거쳐야 하며 장기적으로는 `ManualMove`/`ExecuteTask` 단일 제어권으로 통합합니다.
 - **QoS 유의**: `/gaze/confirmed` 발행 측이 `TRANSIENT_LOCAL`을 사용할 경우 `gaze_scene_adapter_node` 또는 `orchestrator_stage_a.launch.py`에 `gaze_transient_local:=true`를 지정합니다. 기본값(`RELIABLE + VOLATILE`)은 `VOLATILE` 발행자와 호환됩니다.
 - **비정상 입력 방어**: 깨진 JSON, `NaN`/`Inf`, 필수 필드 누락 입력은 예외로 노드를 중단시키지 않고 경고 로그 후 폐기합니다.
 
