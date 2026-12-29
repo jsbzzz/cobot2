@@ -137,23 +137,23 @@ objects:
     collider_mode: convexDecomposition
     mass_kg: 0.12
 
-  - name: tomato_soup_can
-    shape: usd
-    usd_path: assets/external/ycb/005_tomato_soup_can.usd
-    position_m: [0.48, -0.09, 0.099]
-    rpy_deg: [-90.0, 0.0, -15.0]
-    place_on_floor: true
-    collider_mode: convexHull
-    mass_kg: 0.25
-
   - name: pudding_box
     shape: usd
     usd_path: assets/external/ycb/008_pudding_box.usd
-    position_m: [0.54, 0.04, 0.099]
+    position_m: [0.47, 0.01, 0.099]
     yaw_deg: -18.0
     place_on_floor: true
     collider_mode: convexHull
     mass_kg: 0.14
+
+  - name: tomato_soup_can
+    shape: usd
+    usd_path: assets/external/ycb/005_tomato_soup_can.usd
+    position_m: [0.54, -0.10, 0.099]
+    rpy_deg: [-90.0, 0.0, -15.0]
+    place_on_floor: true
+    collider_mode: convexHull
+    mass_kg: 0.25
 
   - name: mustard_bottle
     shape: usd
