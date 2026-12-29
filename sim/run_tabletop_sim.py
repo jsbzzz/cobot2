@@ -128,7 +128,7 @@ def main() -> int:
     import omni.graph.core as og
     import omni.timeline
     import omni.usd
-    from isaacsim.core.prims import SingleArticulation
+    from isaacsim.core.prims import SingleArticulation, SingleRigidPrim
     from isaacsim.core.utils.extensions import enable_extension
     from isaacsim.core.utils.types import ArticulationAction
     from pxr import Sdf, UsdGeom
@@ -274,11 +274,16 @@ def main() -> int:
             self.rg2_target_rad = init_rg2_q.copy()
             self.rg2_dirty = False
             self.accept_commands = True
+            self.pending_reset: dict | None = None
 
             # Arm commands
             self.create_subscription(JointState, topics["joint_states"], self._on_joint_state, 10)
             self.create_subscription(JointState, topics["sim_joint_cmd"], self._on_joint_cmd, 10)
             self.create_subscription(PoseStamped, topics["sim_tcp_cmd"], self._on_tcp_cmd, 10)
+
+            # Harness-only episode reset & DR command (never used by core ROS 2 robot nodes)
+            self.create_subscription(String, "/sim/reset_scene", self._on_reset_scene, 10)
+            self.reset_done_pub = self.create_publisher(String, "/sim/reset_done", 10)
 
             # RG2 commands: both cobot2_sim/gz_rg2_bridge_node 6-axis Float64 topics AND legacy Float32 width
             self.create_subscription(Float32, topics["sim_gripper_cmd"], self._on_gripper_width_cmd, 10)
@@ -296,6 +301,7 @@ def main() -> int:
             self.switch_js_pub = self.create_publisher(JointState, "/sim/switch_panel/joint_states", 10)
             self.width_pub = self.create_publisher(Float32, topics["sim_gripper_width"], 10)
             self.obj_pub = self.create_publisher(String, "/sim/debug/object_poses", 10)
+            self.obj_state_pub = self.create_publisher(String, "/sim/debug/object_states", 10)
 
         def reset_controller_buffer(self) -> None:
             self.arm_target_rad = init_q_rad.copy()
@@ -343,6 +349,13 @@ def main() -> int:
             self.rg2_target_rad[idx] = float(msg.data)
             self.rg2_dirty = True
 
+        def _on_reset_scene(self, msg: String):
+            try:
+                self.pending_reset = json.loads(msg.data) if msg.data else {}
+            except Exception as exc:
+                print(f"[WARN] Invalid /sim/reset_scene JSON: {exc}", flush=True)
+                self.pending_reset = {}
+
     bridge = SimBridgeNode()
     timeline = omni.timeline.get_timeline_interface()
 
@@ -374,6 +387,27 @@ def main() -> int:
         bridge.reset_controller_buffer()
         return init_q_rad.copy()
 
+    def _quat_mul_wxyz(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+        w1, x1, y1, z1 = q1
+        w2, x2, y2, z2 = q2
+        return np.array([
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ], dtype=np.float64)
+
+    def init_rigid_objects() -> tuple[dict[str, SingleRigidPrim], dict[str, tuple[np.ndarray, np.ndarray]]]:
+        rprims: dict[str, SingleRigidPrim] = {}
+        defaults: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for name, path in world["object_paths"].items():
+            rp = SingleRigidPrim(prim_path=path, name=f"obj_{name}")
+            rp.initialize()
+            pos, quat = rp.get_world_pose()
+            rprims[name] = rp
+            defaults[name] = (np.asarray(pos, dtype=np.float64).copy(), np.asarray(quat, dtype=np.float64).copy())
+        return rprims, defaults
+
     timeline.play()
     simulation_app.update()
     articulation, arm_indices, rg2_indices, rg2_active_indices, wrist_body_idx, wrist_frame_id = init_articulation()
@@ -382,6 +416,8 @@ def main() -> int:
     for _ in range(90):
         simulation_app.update()
         rclpy.spin_once(bridge, timeout_sec=0.0)
+
+    obj_prims, default_obj_poses = init_rigid_objects()
 
     print(
         f"[INFO] SIM_READY scene={scene_cfg['scene']['name']} pose={preset_name} "
@@ -418,6 +454,7 @@ def main() -> int:
             for _ in range(30):
                 simulation_app.update()
                 rclpy.spin_once(bridge, timeout_sec=0.0)
+            obj_prims, default_obj_poses = init_rigid_objects()
             bridge.reset_controller_buffer()
             cmd_q_rad = init_q_rad.copy()
             bridge.accept_commands = True
@@ -432,6 +469,102 @@ def main() -> int:
 
         bridge.accept_commands = True
         rclpy.spin_once(bridge, timeout_sec=0.0)
+
+        # Harness-only fast episode reset (/sim/reset_scene) via PhysX runtime APIs
+        if bridge.pending_reset is not None:
+            req = bridge.pending_reset
+            bridge.pending_reset = None
+            req_id = str(req.get("request_id", ""))
+            # Optional lighting randomization (Domain Randomization)
+            if "dome_intensity" in req:
+                dome_p = stage.GetPrimAtPath("/World/DomeLight")
+                if dome_p.IsValid():
+                    dome_p.GetAttribute("inputs:intensity").Set(float(req["dome_intensity"]))
+            if "key_intensity" in req:
+                key_p = stage.GetPrimAtPath("/World/KeyLight")
+                if key_p.IsValid():
+                    key_p.GetAttribute("inputs:intensity").Set(float(req["key_intensity"]))
+
+            # Arm & RG2 reset
+            req_arm_deg = req.get("arm_joints_deg")
+            target_arm_rad = np.radians(req_arm_deg) if (req_arm_deg and len(req_arm_deg) == 6) else init_q_rad.copy()
+            req_rg2_w = float(req.get("rg2_width_m", 0.110))
+            rmap = width_to_rg2_joints(req_rg2_w)
+            target_rg2_rad = np.array([rmap[n] for n in RG2_JOINT_NAMES], dtype=np.float64)
+
+            all_idx = np.concatenate([arm_indices, rg2_indices])
+            all_q = np.concatenate([target_arm_rad, target_rg2_rad])
+            articulation.set_joint_positions(all_q, joint_indices=all_idx)
+            articulation.set_joint_velocities(np.zeros_like(all_q), joint_indices=all_idx)
+            active_idx = np.concatenate([arm_indices, rg2_active_indices])
+            active_q = np.concatenate([target_arm_rad, target_rg2_rad[list(RG2_ACTIVE_INDICES_IN_RG2)]])
+            articulation.apply_action(ArticulationAction(joint_positions=active_q, joint_indices=active_idx))
+            bridge.arm_target_rad = target_arm_rad.copy()
+            bridge.measured_q_rad = target_arm_rad.copy()
+            bridge.rg2_target_rad = target_rg2_rad.copy()
+            bridge.rg2_dirty = False
+            cmd_q_rad = target_arm_rad.copy()
+
+            # Reset dynamic object poses via SingleRigidPrim (never mutating USD during play)
+            obj_overrides = req.get("objects", {})
+            zero_v = np.zeros(3, dtype=np.float64)
+            for name, rp in obj_prims.items():
+                def_pos, def_quat = default_obj_poses[name]
+                ov = obj_overrides.get(name, {})
+                if "pos_m" in ov:
+                    new_pos = np.asarray(ov["pos_m"], dtype=np.float64)
+                else:
+                    new_pos = def_pos + np.array([float(ov.get("dx_m", 0.0)), float(ov.get("dy_m", 0.0)), 0.0], dtype=np.float64)
+                dyaw_rad = math.radians(float(ov.get("dyaw_deg", 0.0)))
+                if abs(dyaw_rad) > 1e-6:
+                    qz = np.array([math.cos(dyaw_rad * 0.5), 0.0, 0.0, math.sin(dyaw_rad * 0.5)], dtype=np.float64)
+                    new_quat = _quat_mul_wxyz(qz, def_quat)
+                else:
+                    new_quat = def_quat
+                rp.set_world_pose(position=new_pos, orientation=new_quat)
+                rp.set_linear_velocity(zero_v)
+                rp.set_angular_velocity(zero_v)
+
+            wrench_buf.clear()
+            settle_steps = int(req.get("settle_steps", 25))
+            for _ in range(settle_steps):
+                simulation_app.update()
+                rclpy.spin_once(bridge, timeout_sec=0.0)
+            # Re-broadcast object poses immediately after reset & log any instability
+            poses_now = {}
+            max_drift_m = 0.0
+            drift_name = ""
+            for name, rp in obj_prims.items():
+                p_now, _ = rp.get_world_pose()
+                poses_now[name] = [round(float(p_now[0]), 4), round(float(p_now[1]), 4), round(float(p_now[2]), 4)]
+                def_pos, _ = default_obj_poses[name]
+                ov = obj_overrides.get(name, {})
+                exp_pos = np.asarray(ov["pos_m"], dtype=np.float64) if "pos_m" in ov else (
+                    def_pos + np.array([float(ov.get("dx_m", 0.0)), float(ov.get("dy_m", 0.0)), 0.0], dtype=np.float64)
+                )
+                d = float(np.linalg.norm(np.asarray(p_now, dtype=np.float64) - exp_pos))
+                if d > max_drift_m:
+                    max_drift_m = d
+                    drift_name = name
+            rg2_after = articulation.get_joint_positions(joint_indices=rg2_indices)
+            arm_after = articulation.get_joint_positions(joint_indices=arm_indices)
+            w_after_mm = float(rg2_joint_to_width(float(rg2_after[0]))) * 1000.0 if rg2_after is not None else -1.0
+            arm_err_deg = float(np.max(np.abs(np.degrees(arm_after - target_arm_rad)))) if arm_after is not None else -1.0
+            print(
+                f"[RESET] id={req_id} w_mm={w_after_mm:.1f} arm_err_deg={arm_err_deg:.2f} "
+                f"max_drift={max_drift_m*1000:.1f}mm({drift_name})",
+                flush=True,
+            )
+            bridge.obj_pub.publish(String(data=json.dumps(poses_now)))
+            bridge.reset_done_pub.publish(String(data=json.dumps({
+                "ok": True,
+                "request_id": req_id,
+                "objects": poses_now,
+                "rg2_width_mm": round(w_after_mm, 1),
+                "arm_err_deg": round(arm_err_deg, 2),
+                "max_drift_mm": round(max_drift_m * 1000.0, 1),
+            })))
+            continue
 
         # Apply arm targets via PhysX runtime ArticulationAction
         delta = bridge.arm_target_rad - cmd_q_rad
@@ -514,12 +647,21 @@ def main() -> int:
         if step_idx % 15 == 0 and world["object_paths"]:
             xcache = UsdGeom.XformCache()
             poses = {}
+            states = {}
             for name, path in world["object_paths"].items():
                 prim = stage.GetPrimAtPath(path)
                 if prim.IsValid():
-                    t = xcache.GetLocalToWorldTransform(prim).ExtractTranslation()
+                    mat = xcache.GetLocalToWorldTransform(prim)
+                    t = mat.ExtractTranslation()
+                    q = mat.RemoveScaleShear().ExtractRotationQuat()
+                    qi = q.GetImaginary()
                     poses[name] = [round(float(t[0]), 4), round(float(t[1]), 4), round(float(t[2]), 4)]
+                    states[name] = {
+                        "pos_m": poses[name],
+                        "quat_xyzw": [round(float(qi[0]), 5), round(float(qi[1]), 5), round(float(qi[2]), 5), round(float(q.GetReal()), 5)],
+                    }
             bridge.obj_pub.publish(String(data=json.dumps(poses)))
+            bridge.obj_state_pub.publish(String(data=json.dumps(states)))
 
         if args.duration > 0 and (time.monotonic() - t0) >= args.duration:
             break

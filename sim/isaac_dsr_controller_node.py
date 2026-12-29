@@ -319,11 +319,13 @@ def main() -> None:
                         cmd_to_send = self.motion.waypoints[self.motion.index]
                         self.motion.index += 1
                     else:
-                        # Wait until physical arm settles near final waypoint (or short grace window)
+                        # Hold final waypoint and wait until the physical arm actually arrives
+                        # (prevents premature SHORT_STOP when Isaac Sim steps slower than wall-clock 50 Hz).
                         q_goal = self.motion.waypoints[-1]
+                        cmd_to_send = q_goal
                         err_deg = float(np.max(np.abs(np.degrees(self.q_rad - q_goal))))
                         self.settle_ticks += 1
-                        if err_deg <= 0.25 or self.settle_ticks >= int(self.control_hz * 1.5):
+                        if err_deg <= 0.35 or self.settle_ticks >= int(self.control_hz * 8.0):
                             self.motion.done_event.set()
                             self.motion = None
                             self.settle_ticks = 0

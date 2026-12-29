@@ -1,1 +1,1 @@
-"""Synthetic data generation and Domain Randomization utilities (Phase 4)."""
+"""Isaac Sim data collection and LeRobot conversion utilities (ROS/PyTorch cleanly decoupled)."""
