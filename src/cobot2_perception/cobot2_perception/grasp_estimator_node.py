@@ -744,15 +744,34 @@ class GraspEstimatorNode(Node):
             dm, dec_stamp = self._get_latest_depth_with_stamp()
             if dm is not None:
                 depth_stamp = dec_stamp or depth_stamp
+                # 2PC Action 전송량 절감을 위해 mm 단위 16UC1(2 B/px, 32FC1 대비 50%)으로 직렬화
+                depth_u16 = np.clip(np.nan_to_num(dm, nan=0.0, posinf=0.0, neginf=0.0) * 1000.0, 0.0, 65535.0).astype(
+                    np.uint16
+                )
                 depth_msg = Image()
                 depth_msg.header.frame_id = cam_frame
                 depth_msg.header.stamp = depth_stamp if depth_stamp is not None else self.get_clock().now().to_msg()
-                depth_msg.height = int(dm.shape[0])
-                depth_msg.width = int(dm.shape[1])
-                depth_msg.encoding = "32FC1"
+                depth_msg.height = int(depth_u16.shape[0])
+                depth_msg.width = int(depth_u16.shape[1])
+                depth_msg.encoding = "16UC1"
                 depth_msg.is_bigendian = 0
-                depth_msg.step = int(dm.shape[1]) * 4
-                depth_msg.data = dm.astype(np.float32, copy=False).tobytes()
+                depth_msg.step = int(depth_u16.shape[1]) * 2
+                depth_msg.data = depth_u16.tobytes()
+        elif str(depth_msg.encoding or "").lower() == "32fc1" and depth_msg.data:
+            # 비압축 Gazebo/카메라 32FC1 깊이도 16UC1로 변환해 2PC UDP 단편화 드롭을 방지
+            dm = np.frombuffer(depth_msg.data, dtype=np.float32).reshape(depth_msg.height, depth_msg.width)
+            depth_u16 = np.clip(np.nan_to_num(dm, nan=0.0, posinf=0.0, neginf=0.0) * 1000.0, 0.0, 65535.0).astype(
+                np.uint16
+            )
+            conv = Image()
+            conv.header = depth_msg.header
+            conv.height = int(depth_u16.shape[0])
+            conv.width = int(depth_u16.shape[1])
+            conv.encoding = "16UC1"
+            conv.is_bigendian = 0
+            conv.step = int(depth_u16.shape[1]) * 2
+            conv.data = depth_u16.tobytes()
+            depth_msg = conv
 
         return rgb_msg, depth_msg, info_msg, cam_frame, depth_stamp
 

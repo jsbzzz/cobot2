@@ -231,3 +231,27 @@
   4. **패키지·디렉터리 구조**: 통과 — `cobot2_orchestrator` 표준 패키지 내 배치, `config/orchestrator_stage_a.yaml` 동기 갱신.
   5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(미검증 경계: 실제 `sounddevice` 마이크 캡처 및 OpenAI Whisper/LLM API 실호출은 `sounddevice` 설치 및 런타임 `OPENAI_API_KEY` 주입 후 별도 확인 필요.)*
 - **검증 근거**: `runs/voice_audio_unit3_verify_20261230.json`.
+
+### Unit 8 — `16UC1` 깊이 스냅샷 최적화 및 2PC `SAM 2` + 보수적 헤드리스 Gazebo 전체 E2E 검증 (`2026-12-30`)
+- **변경 내용**:
+  - `cobot2_perception/grasp_estimator_node.py` (`_build_segment_snapshot_msgs`): 스냅샷 `depth`가 비어 있거나 비압축 `32FC1`일 때 mm 단위 `16UC1`(`2 B/px`)로 직렬화해 2PC Action 전송량을 50% 절감 (`1280×720`: `4.6 MB → ~2.3 MB`, `640×480`: `2.15 MB → 1.50 MB`).
+  - `tests/test_segment_action.py`: `32FC1 → 16UC1` 변환 정밀도(`400 mm`) 및 바이트 수 절감 검증 추가.
+- **빌드·회귀 검증**:
+  - `colcon build --symlink-install --packages-select cobot2_perception`: 통과 (`2.10 s`)
+  - `pytest tests/test_segment_action.py tests/test_voice_audio.py tests/test_orchestrator_stage_a.py tests/test_canonical_closed_loop.py tests/test_pick_guards.py -v`: **`37 passed` (`23.47 s`)**
+- **2PC 분산 E2E 검증** (`ROS_DOMAIN_ID=44`, `rmw_fastrtps_cpp`, `SUBNET`, `remote_seg_fallback_local=false`, `remote_seg_timeout_s=4.0`):
+  - **GPU 호스트**(`192.168.219.107`, `RTX 5070`, `Isaac Sim` 병행 구동 중 `~98%` GPU / 잔여 VRAM 충분): `SegmentActionServerNode(backend=sam2, sam2.1_s.pt, cuda:0)` — 미사용 상시 카메라 구독 비활성화(`rgb_topic:=/unused/rgb` 등)
+  - **시뮬레이션 호스트**(`192.168.219.108`): 보수적 헤드리스 Gazebo(`cobot2_real_scan_conservative.sdf`, `floor_z=0.0295 m`, `zones_real.yaml`, `perception_mode=remote_seg`) + `orchestrator_stage_a.launch.py`
+  - **결과**: **`success=True`, `used_remote_segment_action=True`, `elapsed=51.75 s`**
+    - RGB 검출 `cup (411, 227)` → `/gaze/confirmed_pixel`(`in_view=true`) → `/voice/submit_utterance("이거 가져다 줘")` → `SegmentAtPixel.action`(`16UC1` 스냅샷, **로컬 폴백 없음**) → `pos=[0.3775, 0.083, 0.0975] m`, `W=53.6 mm`, `score=91.5`
+    - `APPROACH -> DESCEND -> GRASP -> LIFT(holding=True) -> TRANSPORT -> DELIVER(holding=True)` → `/cobot2/confirm_handover` → `RELEASE -> RETREAT -> IDLE(holding=False)` → `WATCHING_IDLE` 복귀
+- **실제 분산 E2E에서 추가 확인된 개선 사항**:
+  - `segment_action_server_node`가 스냅샷 우선 모드인데도 `/camera/color/image_raw`·`/camera/aligned_depth_to_color/image_raw`를 상시 구독하면 Gazebo 무압축 스트림이 Wi-Fi를 통해 GPU 호스트(`net.core.rmem_default=212 KB`)로 유입되어 Action RTT가 `0.18 s → 9.2~15.3 s`로 폭증함. → 향후 `subscribe_latest_topics`(기본 `false` 또는 필요 시 `true`) 파라미터화로 상시 구독을 기본 차단하고, GPU 호스트 `sysctl` UDP 수신 버퍼 상향을 병행 권장.
+  - *(투명성 명시: 이번 자동 E2E는 음성 노드 입력으로 `/voice/submit_utterance` CLI 서비스를 사용했으며, 실제 마이크 + Whisper STT 전사 경로는 직전 수동 테스트에서 별도 검증 완료.)*
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — Core 계층(`grasp_estimator_node.py`) 변경은 직렬화 경계 최적화에 한정.
+  2. **프로세스·제어권 경계**: 통과 — `home-pc`는 `SegmentAtPixel` Action 서버만 수행, 제어권은 `cobot2_control` 단일 유지.
+  3. **표준 인터페이스 계약**: 통과 — `remote_seg_fallback_local=false` 상태에서 정식 `SegmentAtPixel.action`만으로 `HANDOVER` 전체 사이클 완주.
+  4. **패키지·디렉터리 구조**: 통과 — E2E 스크립트·로그·산출물은 모두 미추적 `runs/unit8_full_2pc_sam2_e2e/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
+- **검증 근거**: `runs/unit8_full_2pc_sam2_e2e/{summary.json, camera_lookout_rgb.png, camera_gaze_target_mark.png, grasp_overlay_cup_handover.png}`.

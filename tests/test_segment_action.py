@@ -69,6 +69,7 @@ def test_grasp_estimator_remote_seg_uses_action_client():
     assert "ActionClient(" in src
     assert 'if mode == "remote_seg"' in src
     assert "self._estimate_via_segment_action(" in src
+    assert 'conv.encoding = "16UC1"' in src
     assert "use_latest_frame" not in (
         REPO_ROOT / "src/cobot2_msgs/action/SegmentAtPixel.action"
     ).read_text(encoding="utf-8")
@@ -314,6 +315,22 @@ def test_live_segment_action_and_grasp_estimator_integration():
             "cancel_error_code": res_c.result.error_code,
             "cancel_elapsed_s": round(cancel_elapsed, 3),
             "next_goal_label": res_d.result.label,
+        }
+
+        # (D-0) 비압축 32FC1 깊이를 스냅샷 전송 시 16UC1(절반 용량)로 변환하는지 확인
+        _rgb_snap, dep_snap, _info_snap, _cf, _ds = est_node._build_segment_snapshot_msgs()
+        assert dep_snap is not None
+        assert dep_snap.encoding == "16UC1"
+        assert dep_snap.step == rgb.shape[1] * 2
+        assert len(dep_snap.data) == rgb.shape[0] * rgb.shape[1] * 2
+        dep_mm = np.frombuffer(dep_snap.data, dtype=np.uint16).reshape(rgb.shape[:2])
+        assert int(dep_mm[60, 80]) == 400
+        report["tests"]["snapshot_depth_16uc1_conversion"] = {
+            "passed": True,
+            "encoding": dep_snap.encoding,
+            "bytes_16uc1": len(dep_snap.data),
+            "bytes_32fc1_equiv": rgb.shape[0] * rgb.shape[1] * 4,
+            "center_mm": int(dep_mm[60, 80]),
         }
 
         # (D) GraspEstimatorNode `/cobot2/estimate_grasp(mode="remote_seg")` 종단 성공 + 타임아웃 미덮어쓰기
