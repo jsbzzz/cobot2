@@ -54,6 +54,70 @@ def configure_arm_drives(stage, joint_names: list[str], stiffness: float, dampin
     return configured
 
 
+def configure_rg2_closed_loop(stage, robot_prim_path: str) -> int:
+    """Close both OnRobot RG2 4-bar linkages in USD so inner_knuckle stays pinned to inner_finger.
+
+    URDF only allows trees, so URDFParseAndImportFile creates open-chain joints with
+    PhysxMimicJointAPI springs that detach when fingers stall on an object. Replacing mimic
+    springs with USD RevoluteJoint loop constraints (excludeFromArticulation=True) and
+    actuating only the two outer knuckles keeps the finger pads physically parallel.
+    """
+    from pxr import Gf, PhysxSchema, UsdPhysics
+
+    # Remove soft PhysxMimicJointAPI springs on all RG2 slave joints and ensure passive
+    # inner joints carry no DriveAPI.
+    rg2_slave_joints = (
+        "rg2_right_outer_knuckle_joint",
+        "rg2_left_inner_knuckle_joint",
+        "rg2_left_inner_finger_joint",
+        "rg2_right_inner_knuckle_joint",
+        "rg2_right_inner_finger_joint",
+    )
+    for jname in rg2_slave_joints:
+        prim = find_prim_by_name(stage, jname)
+        if prim is None:
+            continue
+        if prim.HasAPI(PhysxSchema.PhysxMimicJointAPI, "rotX"):
+            prim.RemoveAPI(PhysxSchema.PhysxMimicJointAPI, "rotX")
+        for prop_name in [p.GetName() for p in prim.GetProperties() if p.GetName().startswith("physxMimicJoint:")]:
+            prim.RemoveProperty(prop_name)
+        if jname != "rg2_right_outer_knuckle_joint" and prim.HasAPI(UsdPhysics.DriveAPI, "angular"):
+            prim.RemoveAPI(UsdPhysics.DriveAPI, "angular")
+
+    # Apply symmetric drive API on right outer knuckle to match rg2_finger_joint
+    right_outer = find_prim_by_name(stage, "rg2_right_outer_knuckle_joint")
+    if right_outer is not None:
+        drive = UsdPhysics.DriveAPI.Get(right_outer, "angular") or UsdPhysics.DriveAPI.Apply(right_outer, "angular")
+        drive.CreateStiffnessAttr(80.0)
+        drive.CreateDampingAttr(4.0)
+        drive.CreateMaxForceAttr(0.65)
+
+    # Close left and right 4-bar parallelograms: pin inner_knuckle tip to inner_finger upper hole.
+    # Anchors match URDF/STL geometry (0.000 mm mismatch at q=0):
+    #   outer_arm == (0, -0.039592, 0.038177), base_delta == (0, +/-0.009500, 0.016500).
+    loops_added = 0
+    joints_prim = find_prim_by_name(stage, "joints")
+    joints_root = str(joints_prim.GetPath()) if joints_prim is not None else f"{stage.GetDefaultPrim().GetPath()}/joints"
+    for side in ("left", "right"):
+        ik_prim = find_prim_by_name(stage, f"rg2_{side}_inner_knuckle")
+        inf_prim = find_prim_by_name(stage, f"rg2_{side}_inner_finger")
+        if ik_prim is None or inf_prim is None:
+            continue
+        loop_path = f"{joints_root}/rg2_{side}_4bar_loop_joint"
+        loop_joint = UsdPhysics.RevoluteJoint.Define(stage, loop_path)
+        loop_joint.CreateAxisAttr("X")
+        loop_joint.CreateBody0Rel().SetTargets([ik_prim.GetPath()])
+        loop_joint.CreateBody1Rel().SetTargets([inf_prim.GetPath()])
+        loop_joint.CreateLocalPos0Attr(Gf.Vec3f(0.0, -0.039592, 0.038177))
+        loop_joint.CreateLocalRot0Attr(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+        loop_joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.009500, 0.016500))
+        loop_joint.CreateLocalRot1Attr(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+        loop_joint.CreateExcludeFromArticulationAttr(True)
+        PhysxSchema.PhysxJointAPI.Apply(loop_joint.GetPrim())
+        loops_added += 1
+    return loops_added
+
+
 def main() -> int:
     args = parse_args()
     if not args.urdf.is_file():
@@ -132,6 +196,7 @@ def main() -> int:
         stiffness=drives["stiffness"],
         damping=drives["damping"],
     )
+    n_loops = configure_rg2_closed_loop(stage, robot_prim_path)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     usd_ctx.save_as_stage(str(args.output.resolve()))
@@ -141,7 +206,7 @@ def main() -> int:
     print(
         f"[OK] Built USD: {args.output} "
         f"(robot_prim={robot_prim_path}, default_prim={default_prim.GetPath() if default_prim else 'NONE'}, "
-        f"wrist_cam={wrist_cam_path}, arm_drives={n_drives})",
+        f"wrist_cam={wrist_cam_path}, arm_drives={n_drives}, rg2_loops={n_loops})",
         flush=True,
     )
 

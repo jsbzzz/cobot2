@@ -1,0 +1,73 @@
+# Real-bench scene modeled from common_ros_ws/bag/isaac_cal_01_scene_20261227_174001
+# Aligned with src/cobot2_control/config/zones_real.yaml (touch floor_z_mm = 29.5 mm).
+scene:
+  name: real_bench
+  up_axis: Z
+  meters_per_unit: 1.0
+  robot_pose_preset: lookout
+  floor_z_m: 0.0295
+  use_default_tabletop: false
+
+lighting:
+  dome_intensity: 700.0
+  key_intensity: 1100.0
+  key_rotate_xyz_deg: [35.0, 0.0, 25.0]
+
+overview_camera:
+  enabled: true
+  position_m: [1.35, 1.05, 0.85]
+  target_m: [0.35, 0.0, 0.12]
+  width: 640
+  height: 480
+  focal_length_mm: 16.0
+
+# Static birch/plywood workbench with top surface at Z = 0.0295 m (matches zones_real.yaml)
+static_fixtures:
+  - name: birch_workbench
+    shape: box
+    size_m: [1.20, 1.20, 0.040]
+    position_m: [0.35, 0.0, 0.0095]   # top = 0.0095 + 0.020 = 0.0295 m
+    color_rgb: [0.76, 0.70, 0.61]
+    collider: true
+
+  - name: robot_mount_plate
+    shape: box
+    size_m: [0.22, 0.22, 0.002]
+    position_m: [0.0, 0.0, 0.0305]
+    color_rgb: [0.72, 0.74, 0.76]
+    collider: false
+
+# Everyday test objects inspired by rgb_4600.jpg (apple, orange, banana-proxy, toolbox proxy)
+# Placed inside camera view at lookout pose (wrist cam Z ~= 0.50 m -> ~0.47 m above tabletop)
+objects:
+  - name: apple_proxy
+    shape: sphere
+    radius_m: 0.032
+    position_m: [0.34, 0.05, 0.0615]
+    yaw_deg: 0.0
+    color_rgb: [0.76, 0.16, 0.14]
+    mass_kg: 0.15
+
+  - name: orange_proxy
+    shape: sphere
+    radius_m: 0.033
+    position_m: [0.46, -0.02, 0.0625]
+    yaw_deg: 0.0
+    color_rgb: [0.95, 0.45, 0.05]
+    mass_kg: 0.16
+
+  - name: banana_proxy
+    shape: box
+    size_m: [0.034, 0.145, 0.032]
+    position_m: [0.42, 0.14, 0.0455]
+    yaw_deg: 75.0
+    color_rgb: [0.93, 0.80, 0.12]
+    mass_kg: 0.12
+
+  - name: hammer_block_proxy
+    shape: box
+    size_m: [0.036, 0.130, 0.036]
+    position_m: [0.30, -0.11, 0.0475]
+    yaw_deg: -18.0
+    color_rgb: [0.15, 0.42, 0.46]
+    mass_kg: 0.22

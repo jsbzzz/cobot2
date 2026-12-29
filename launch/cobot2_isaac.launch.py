@@ -36,7 +36,9 @@ def generate_launch_description() -> LaunchDescription:
 
     args = [
         DeclareLaunchArgument("urdf_path", default_value=urdf_default),
+        DeclareLaunchArgument("tcp_z_mm", default_value="222.0"),
         DeclareLaunchArgument("floor_z_m", default_value="0.099"),
+        DeclareLaunchArgument("zones_config", default_value=""),
         DeclareLaunchArgument("perception_mode", default_value="rgbd_click"),
         DeclareLaunchArgument("self_filter_mode", default_value="urdf_mesh"),
         DeclareLaunchArgument("start_estimator", default_value="true"),
@@ -67,7 +69,7 @@ def generate_launch_description() -> LaunchDescription:
             "--ros-args",
             "-p", ["urdf_path:=", LaunchConfiguration("urdf_path")],
             "-p", "tcp_name:=GripperDA_v2",
-            "-p", "tcp_z_mm:=222.0",
+            "-p", ["tcp_z_mm:=", LaunchConfiguration("tcp_z_mm")],
             "-p", ["use_sim_time:=", LaunchConfiguration("use_sim_time")],
         ],
         env=env,
@@ -113,6 +115,7 @@ def generate_launch_description() -> LaunchDescription:
         name="cobot2_task_executor",
         parameters=[{
             "environment": "gazebo",
+            "zones_config": LaunchConfiguration("zones_config"),
             "use_rt_topics": True,
             "virtual_assume_grasp": False,
             "rg2_probe_timeout_s": 3.0,

@@ -31,6 +31,7 @@ assets/*.usda
 assets/*.usdc
 assets/*.urdf
 assets/generated/
+assets/external/
 
 # Logs, editors & local env
 *.log

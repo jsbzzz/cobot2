@@ -43,6 +43,9 @@ DEFAULT_ROBOT_CFG = REPO_ROOT / "configs" / "robot" / "m0609_rg2_d435i.yaml"
 DEFAULT_SCENE_CFG = REPO_ROOT / "configs" / "scenes" / "assistive_room.yaml"
 DEFAULT_URDF = REPO_ROOT / "assets" / "m0609_rg2_d435i.urdf"
 RG2_JOINT_NAMES = tuple(RG2_MIMIC_MAP.keys())
+# Only the two outer knuckles are actuated; inner knuckles/fingers follow passively via USD closed-loop pins.
+RG2_ACTIVE_JOINTS = ("rg2_finger_joint", "rg2_right_outer_knuckle_joint")
+RG2_ACTIVE_INDICES_IN_RG2 = (RG2_JOINT_NAMES.index("rg2_finger_joint"), RG2_JOINT_NAMES.index("rg2_right_outer_knuckle_joint"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -72,15 +75,15 @@ def _configure_static_drive_gains(
     stage,
     arm_stiffness: float,
     arm_damping: float,
-    rg2_stiffness: float = 6.0,
-    rg2_damping: float = 1.0,
-    rg2_max_force: float = 0.20,  # 6 mimic joints * 0.20 N*m -> ~14 N grip (safe below 20 N lift threshold, 7x mug weight)
+    rg2_stiffness: float = 80.0,
+    rg2_damping: float = 4.0,
+    rg2_max_force: float = 0.65,  # 2 active outer knuckles: stiff 0.05 rad hold without pad separation
 ) -> None:
     """Configure static USD angular drive gains ONCE before simulation starts."""
     from pxr import UsdPhysics
 
     arm_names = set(ARM_JOINTS)
-    rg2_names = set(RG2_JOINT_NAMES)
+    rg2_active = set(RG2_ACTIVE_JOINTS)
     for prim in stage.Traverse():
         name = prim.GetName()
         # Always override arm drive gains from robot config so stiff industrial PD tracking holds < 1 mm under gravity.
@@ -88,7 +91,7 @@ def _configure_static_drive_gains(
             drive = UsdPhysics.DriveAPI.Get(prim, "angular") or UsdPhysics.DriveAPI.Apply(prim, "angular")
             drive.CreateStiffnessAttr(float(arm_stiffness))
             drive.CreateDampingAttr(float(arm_damping))
-        elif name in rg2_names:
+        elif name in rg2_active:
             drive = UsdPhysics.DriveAPI.Get(prim, "angular") or UsdPhysics.DriveAPI.Apply(prim, "angular")
             drive.CreateStiffnessAttr(float(rg2_stiffness))
             drive.CreateDampingAttr(float(rg2_damping))
@@ -101,7 +104,9 @@ def _set_initial_usd_joint_targets(stage, init_pose_deg: dict[str, float], init_
 
     targets = {}
     targets.update(init_pose_deg)
-    targets.update(init_rg2_deg)
+    for jn in RG2_ACTIVE_JOINTS:
+        if jn in init_rg2_deg:
+            targets[jn] = init_rg2_deg[jn]
     for prim in stage.Traverse():
         name = prim.GetName()
         if name not in targets:
@@ -143,6 +148,18 @@ def main() -> int:
     stage = usd_ctx.get_stage()
 
     world = build_tabletop_world(stage, robot_cfg, scene_cfg, REPO_ROOT)
+    # Apply robot_cfg camera intrinsics/aperture at runtime so switching between
+    # 640x480 default and real 1280x720 D435i profiles requires no USD rebuild.
+    cam_cfg = robot_cfg["camera"]
+    wrist_cam_prim = stage.GetPrimAtPath(world["wrist_cam_path"])
+    if wrist_cam_prim.IsValid():
+        wcam = UsdGeom.Camera(wrist_cam_prim)
+        if "horizontal_aperture_mm" in cam_cfg:
+            wcam.CreateHorizontalApertureAttr(float(cam_cfg["horizontal_aperture_mm"]))
+        if "vertical_aperture_mm" in cam_cfg:
+            wcam.CreateVerticalApertureAttr(float(cam_cfg["vertical_aperture_mm"]))
+        if "focal_length_mm" in cam_cfg:
+            wcam.CreateFocalLengthAttr(float(cam_cfg["focal_length_mm"]))
     simulation_app.update()
 
     # Initial pose values (set once on USD blueprint + used to flush controller buffer on reboot)
@@ -159,8 +176,19 @@ def main() -> int:
     _set_initial_usd_joint_targets(stage, init_pose_deg, init_rg2_deg)
 
     # Set up OmniGraph ROS 2 Bridge (Camera, Depth, CameraInfo, Overview, Clock, TF, JointState)
-    topics = robot_cfg["topics"]
-    cam_cfg = robot_cfg["camera"]
+    topics = robot_cfg.get("topics", {
+        "rgb": "/camera/color/image_raw",
+        "depth": "/camera/aligned_depth_to_color/image_raw",
+        "camera_info": "/camera/color/camera_info",
+        "overview_rgb": "/overview/image_raw",
+        "tf": "/tf",
+        "clock": "/clock",
+        "joint_states": "/dsr01/joint_states",
+        "sim_joint_cmd": "/sim/robot/joint_cmd",
+        "sim_tcp_cmd": "/sim/robot/tcp_cmd",
+        "sim_gripper_cmd": "/sim/gripper/cmd",
+        "sim_gripper_width": "/sim/gripper/width",
+    })
     keys = og.Controller.Keys
     create_nodes = [
         ("OnPlaybackTick", "omni.graph.action.OnPlaybackTick"),
@@ -325,6 +353,7 @@ def main() -> int:
         dof_map = {name: idx for idx, name in enumerate(art.dof_names)}
         arm_indices = np.array([dof_map[j] for j in ARM_JOINTS], dtype=np.int32)
         rg2_indices = np.array([dof_map[j] for j in RG2_JOINT_NAMES], dtype=np.int32)
+        rg2_active_indices = np.array([dof_map[j] for j in RG2_ACTIVE_JOINTS], dtype=np.int32)
         # Look up body index of rg2_base_link (1.0 kg wrist gripper) for clean F/T measurement
         body_names = list(getattr(art._articulation_view, "body_names", []))
         if "rg2_base_link" in body_names:
@@ -333,20 +362,22 @@ def main() -> int:
         else:
             wrist_body_idx = int(dof_map.get("joint_6", arm_indices[-1])) + 1
             wrist_frame_id = "tool0"
-        return art, arm_indices, rg2_indices, wrist_body_idx, wrist_frame_id
+        return art, arm_indices, rg2_indices, rg2_active_indices, wrist_body_idx, wrist_frame_id
 
-    def apply_initial_physx_state(art, arm_indices, rg2_indices) -> np.ndarray:
+    def apply_initial_physx_state(art, arm_indices, rg2_indices, rg2_active_indices) -> np.ndarray:
         all_idx = np.concatenate([arm_indices, rg2_indices])
         all_q = np.concatenate([init_q_rad, init_rg2_q])
         art.set_joint_positions(all_q, joint_indices=all_idx)
-        art.apply_action(ArticulationAction(joint_positions=all_q, joint_indices=all_idx))
+        active_q = np.concatenate([init_q_rad, init_rg2_q[list(RG2_ACTIVE_INDICES_IN_RG2)]])
+        active_idx = np.concatenate([arm_indices, rg2_active_indices])
+        art.apply_action(ArticulationAction(joint_positions=active_q, joint_indices=active_idx))
         bridge.reset_controller_buffer()
         return init_q_rad.copy()
 
     timeline.play()
     simulation_app.update()
-    articulation, arm_indices, rg2_indices, wrist_body_idx, wrist_frame_id = init_articulation()
-    cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_indices)
+    articulation, arm_indices, rg2_indices, rg2_active_indices, wrist_body_idx, wrist_frame_id = init_articulation()
+    cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_indices, rg2_active_indices)
 
     for _ in range(90):
         simulation_app.update()
@@ -382,8 +413,8 @@ def main() -> int:
             print("[INFO] Timeline PLAY after STOP -> re-initializing SingleArticulation & flushing buffer.", flush=True)
             bridge.accept_commands = False
             simulation_app.update()
-            articulation, arm_indices, rg2_indices, wrist_body_idx, wrist_frame_id = init_articulation()
-            cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_indices)
+            articulation, arm_indices, rg2_indices, rg2_active_indices, wrist_body_idx, wrist_frame_id = init_articulation()
+            cmd_q_rad = apply_initial_physx_state(articulation, arm_indices, rg2_indices, rg2_active_indices)
             for _ in range(30):
                 simulation_app.update()
                 rclpy.spin_once(bridge, timeout_sec=0.0)
@@ -415,8 +446,9 @@ def main() -> int:
             )
 
         if bridge.rg2_dirty:
+            active_targets = bridge.rg2_target_rad[list(RG2_ACTIVE_INDICES_IN_RG2)]
             articulation.apply_action(
-                ArticulationAction(joint_positions=bridge.rg2_target_rad, joint_indices=rg2_indices)
+                ArticulationAction(joint_positions=active_targets, joint_indices=rg2_active_indices)
             )
             bridge.rg2_dirty = False
 

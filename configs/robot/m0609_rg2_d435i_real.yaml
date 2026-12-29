@@ -1,0 +1,111 @@
+# Real-hardware-calibrated profile for Doosan M0609 + OnRobot RG2 + RealSense D435i (1280x720)
+# Sources:
+#   - common_ros_ws/docs/cobot2_isaac_cal_20261227_guide.md
+#   - runs/real_sysid_fit/metrics.json (extracted via eval/analyze_real_sysid.py)
+# All units are SI (m, rad, s, N) unless explicitly suffixed with _mm or _deg.
+
+robot:
+  name: m0609_rg2_d435i_real
+  urdf_xacro_package: m0609_rg2_bringup
+  urdf_xacro_relpath: xacro/my_m0609_rg2_camera.urdf.xacro
+  generated_usd_relpath: assets/m0609_rg2_d435i.usd
+  base_frame: base_link
+  tool_frame: tool0
+  tcp_name: GripperDA_v2
+  # Measured tool0 <-> TCP distance (guide: 210.5 mm; teach pendant ~208 mm)
+  # NOTE: Current assets/m0609_rg2_d435i.usd fingertip mesh spans ~220.8 mm (open) to ~233.6 mm (closed)
+  # below tool0 due to RG2 4-bar linkage arc. Pass tcp_z_mm:=222.0 when running that USD/URDF in Isaac Sim
+  # until the real GripperDA_v2 fingertip pad offset is unified in the URDF/USD asset.
+  tcp_z_offset_m: 0.2105
+  tool_convention: doosan_z
+  merge_fixed_joints: false
+  fix_base: true
+  self_collision: false
+  rt_publish_hz: 50.0  # Measured median 50.01 Hz (dt_p95=22.82 ms)
+
+  arm_joints:
+    - joint_1
+    - joint_2
+    - joint_3
+    - joint_4
+    - joint_5
+    - joint_6
+
+  drive_defaults:
+    stiffness: 12000.0
+    damping: 800.0
+
+  poses_deg:
+    lookout:
+      joint_1: 0.0
+      joint_2: -5.0
+      joint_3: 80.0
+      joint_4: 0.0
+      joint_5: 105.0
+      joint_6: 0.0
+
+gripper:
+  model: onrobot_rg2
+  fingertip_offset_m: 0.010        # ggwd - gwdf = 10.0 mm
+  min_width_m: 0.0012              # Measured gwdf min = 1.2 mm
+  max_open_width_m: 0.1002         # Measured gwdf max = 100.2 mm (ggwd=110.2 mm)
+  max_grasp_width_m: 0.095
+  closing_speed_m_s: 0.0376        # Measured median 37.6 mm/s
+  opening_speed_m_s: 0.0349        # Measured median 34.9 mm/s
+  empty_closed_grip_bit_ratio: 0.988  # HW GRIP=1 fires on empty close; check width > min_width
+
+camera:
+  model: realsense_d435i
+  prim_name: D435iCam
+  parent_link_name: camera_color_optical_frame
+  frame_id: camera_color_optical_frame
+  width: 1280
+  height: 720
+  # Measured 1280x720 intrinsics: fx=907.92, fy=907.72, cx=652.29, cy=366.08
+  horizontal_aperture_mm: 20.955
+  vertical_aperture_mm: 11.7872
+  focal_length_mm: 14.862
+  intrinsics_px:
+    fx: 907.92
+    fy: 907.72
+    cx: 652.29
+    cy: 366.08
+  clipping_range_m: [0.01, 20.0]
+  optical_z_offset_m: 0.015
+  # Measured tabletop plane noise RMS=1.973 mm (stride=4 RANSAC/SVD) vs conservative 5.0 mm
+  depth_noise_rms_m: 0.00197
+  depth_valid_ratio: 0.9685
+  min_valid_depth_m: 0.28
+  max_valid_depth_m: 2.00
+
+ft_sensor:
+  # Measured stationary HF noise std (13,079 samples, <1 mm/s)
+  hf_noise_std_n: [0.0738, 0.0501, 0.0581]
+  # Measured vertical hysteresis after +/-10 mm/s Z motion
+  hysteresis_fz_post_up_n: 0.874
+  hysteresis_fz_post_down_n: -0.492
+  hysteresis_fz_band_n: 1.366
+  # Residual drift/hysteresis range observed in real robot
+  contact_delta_fz_sign: +1
+
+calibration_notes:
+  floor_z_depth_m: 0.0036          # Camera depth table Z (guide)
+  floor_z_touch_m: 0.0295          # Physical gripper touch floor Z (guide)
+  hand_eye_z_offset_m: 0.0254      # floor_z_touch - floor_z_depth
+  table_plane_tilt_deg: 0.686      # Single-frame RANSAC fit (guide multi-frame: 0.41 deg)
+
+safety:
+  # Real-bench workspace (combine with cobot2_control/config/zones_real.yaml)
+  workspace_x_m: [0.20, 0.65]
+  workspace_y_m: [-0.35, 0.35]
+  min_object_height_m: 0.015
+  floor_clearance_m: 0.008
+  approach_clearance_m: 0.120
+  lift_height_m: 0.100
+
+# Conservative physics fallback (not directly observable from current bags -> use DR)
+physics_dr_bounds:
+  rg2_pad_mu: [0.65, 1.20]
+  table_mu: [0.28, 0.70]
+  object_mu: [0.45, 0.90]
+  ft_latency_s: [0.02, 0.06]
