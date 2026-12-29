@@ -1,5 +1,5 @@
 # Doosan M0609 + OnRobot RG2 + Wrist RealSense D435i (Isaac Sim 5.1.0 & ROS 2 Jazzy)
-# Reference: docs/interface_contract.md
+# Reference: docs/isaac_interface_contract.md
 
 robot:
   name: m0609_rg2_d435i

@@ -2,7 +2,7 @@
 
 `upstream/feat/robot-tasks-share` (표준 ROS 2 패키지 5종: `cobot2_msgs` · `cobot2_perception` · `cobot2_control` · `cobot2_hmi` · `cobot2_sim`)와 `common_ros_ws` 최신 자산(`tools/isaac_sim` · `universal_seg_tools` · `robot_safety_filter` · `robot_skill_interfaces` · `robot_scenario_manager` · `lerobot_ros2_policy`)을 공식 베이스로 삼아, **Isaac Sim 5.1.0 드롭인 디지털 트윈 + DL/VLA 고도화 플랫폼**을 구축하는 계획입니다.
 
-상세 토픽·서비스·액션 계약은 [`interface_contract.md`](interface_contract.md)를 기준으로 합니다.
+상세 토픽·서비스·액션 계약은 [`isaac_interface_contract.md`](isaac_interface_contract.md)를 기준으로 합니다.
 
 ---
 
