@@ -133,3 +133,20 @@
   4. **패키지·디렉터리 구조**: 통과 — `src/cobot2_sim/` 표준 `ament_python` 레이아웃, `setup.py` 동기화 완료.
   5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(Gazebo GUI/헤드리스 실제 물리 스모크는 다음 E2E 통합 단계에서 수행 예정.)*
 - **검증 근거**: `colcon build --packages-select cobot2_sim`, `build_scan_world` 생성(모델 `15`종) 및 XML/YAML 계약 검증 (`runs/conservative_sim_world_verify_20261229.json`), 런치 인자 스모크 통과.
+
+### Unit 3 — 보수적 Gazebo 실물리 + Stage A 오케스트레이터 풀 E2E 관통 (`2026-12-29`)
+- **추가 배선**: `src/cobot2_sim/launch/cobot2_gazebo.launch.py`에 `zones_config` 인자 전달 추가(`zones_real.yaml`과 `cobot2_real_scan_conservative.sdf`의 `floor_z=0.0295 m` 정합 확보).
+- **실행 구성**: 헤드리스 Gazebo Harmonic (`sim_profile:=conservative`, `floor_z_m:=0.0295`, `enable_closed_loop_refine:=false`, `zones_real.yaml`, `cobot2_real_scan_conservative.sdf`) + `orchestrator_stage_a.launch.py`.
+- **실측 결과**:
+  - 보수적 F/T 실측(`400`샘플): `mean=[0.618, -0.518, 0.787] N`, `std=[0.524, 0.492, 0.495] N` (YAML 설정과 정합)
+  - GT 미사용 RGB 검출 `cup` 픽셀 `(411, 227)` → `/gaze/confirmed_pixel` → `gaze_scene_adapter_node` → `task_orchestrator_node`
+  - `/voice/submit_utterance` (`"이거 가져다 줘"`) → `object(this):THIS -> command:HANDOVER -> end:END`
+  - `grasp_estimator_node`(`rgbd_click_3d_cc_antipodal`): `[0.3771, 0.0792, 0.0968] m` (`cup` 중심 대비 XY 오차 `3.0 mm`), `W=62.3 mm`, `open=84.3 mm`
+  - `task_executor_node`: `close_gripper(15.0 N)` → `lift_object(holding_object=true)` → `move_to_handover([480, 0, 340])` → `await_handover_release(hybrid)` → `/cobot2/confirm_handover`(`ExternalSignal(user_confirm)`) → `task_succeeded` → 자동 `RETURN_LOOKOUT` → `WATCHING_IDLE` 복귀
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — `gz_sim`·`grasp_estimator`·`task_executor`·`voice_gateway`·`gaze_scene_adapter`·`task_orchestrator` 완전 분리 기동.
+  2. **프로세스·제어권 경계**: 통과 — `cobot2_control` 단일 제어권 유지, 오케스트레이터는 `/cobot2/execute_task`만 경유.
+  3. **표준 인터페이스 계약**: 통과 — `zones_config` YAML 단일 원본 정합, `cobot2_msgs` 정식 타입 경유 E2E 관통.
+  4. **패키지·디렉터리 구조**: 통과 — 검증 스크립트 및 산출물은 모두 미추적 `runs/conservative_gz_e2e/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
+- **검증 근거**: `runs/conservative_gz_e2e/{e2e_summary.json, camera_lookout_rgb.png, camera_gaze_target_mark.png, grasp_overlay.png}`.
