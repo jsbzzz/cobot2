@@ -93,9 +93,9 @@ def run_hmi(
 
     right_col = ttk.Frame(body)
     right_col.grid(row=0, column=1, sticky="nsew")
-    # 창 높이가 작아져도 실패 원인이 표시되는 로그 칸이 화면 밖으로 밀리지 않도록 최소 높이를 보장합니다.
-    right_col.rowconfigure(0, weight=1)
-    right_col.rowconfigure(1, weight=1, minsize=180)
+    # 수동 조그 탭의 RG2 버튼이 눌리지 않도록 탭은 자연 높이를 유지하고, 하단 로그 칸도 최소 높이를 보장합니다.
+    right_col.rowconfigure(0, weight=0)
+    right_col.rowconfigure(1, weight=1, minsize=125)
     right_col.columnconfigure(0, weight=1)
 
     nb = ttk.Notebook(right_col)

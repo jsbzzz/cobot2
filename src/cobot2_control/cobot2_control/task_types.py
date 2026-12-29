@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, IntFlag
 import os
 from pathlib import Path
@@ -414,29 +414,9 @@ class Constraints:
         }
 
     def copy_with(self, **kwargs) -> "Constraints":
-        data = {
-            f: getattr(self, f)
-            for f in (
-                "keep_level",
-                "approach_clearance_mm",
-                "lift_mm",
-                "delivery_yaw_offset_deg",
-                "travel_speed_mm_s",
-                "descend_speed_mm_s",
-                "joint_speed_deg_s",
-                "grip_force_n",
-                "touch_force_n",
-                "pull_threshold_n",
-                "handover_timeout_s",
-                "safety_max_force_n",
-                "grip_depth_mm",
-                "fail_hold",
-                "max_retries",
-                "workspace_bounds",
-            )
-        }
-        data.update(kwargs)
-        return Constraints(**data)
+        # 불변식: 수동 필드 열거 시 신규 필드(enable_closed_loop_refine 등)가 기본값으로 초기화되는
+        # 회귀를 방지하기 위해 dataclasses.replace()로 전 필드를 보존한다.
+        return replace(self, **kwargs)
 
 
 LABEL_CONSTRAINT_RULES: Dict[str, Dict[str, Any]] = {

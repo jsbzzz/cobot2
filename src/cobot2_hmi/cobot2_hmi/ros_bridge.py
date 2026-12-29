@@ -452,7 +452,7 @@ class HmiRosBridge:
         secondary: Optional[GraspTarget],
         destination_zone: str = "",
         destination_pose_mm: Optional[Sequence[float]] = None,
-        release_mode: str = "force_pull",
+        release_mode: str = "hybrid",
         constraints: Optional[RuntimeParamUpdate] = None,
         enable_closed_loop_refine: bool = True,
     ) -> None:

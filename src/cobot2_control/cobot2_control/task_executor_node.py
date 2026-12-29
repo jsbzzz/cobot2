@@ -795,7 +795,7 @@ class TaskExecutorNode(Node):
             secondary_target=secondary,
             destination=dest,
             constraints=c,
-            release_mode=spec.release_mode or "force_pull",
+            release_mode=spec.release_mode or "hybrid",
             grip_force_n=c.grip_force_n,
             speed_mm_s=c.travel_speed_mm_s,
         )

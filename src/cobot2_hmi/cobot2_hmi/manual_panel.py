@@ -14,7 +14,7 @@ class ManualControlPanel(ttk.Frame):
     """`task_executor_node`의 `/cobot2/manual_move` 액션으로 안전 경계 아래 수동 조작 수행."""
 
     def __init__(self, parent, bridge: HmiRosBridge) -> None:
-        super().__init__(parent, padding=6)
+        super().__init__(parent, padding=4)
         self.bridge = bridge
         self._drag_origin: Optional[Tuple[int, int]] = None
         self._drag_btn: int = 0
@@ -24,8 +24,8 @@ class ManualControlPanel(ttk.Frame):
         self._key_bindings_attached: bool = False
 
         # 1) 현재 포즈 · 관절 실시간 텔레메트리 표시
-        tel = ttk.LabelFrame(self, text="현재 로봇 상태 (/cobot2/telemetry)", padding=5)
-        tel.pack(fill="x", pady=(0, 5))
+        tel = ttk.LabelFrame(self, text="현재 로봇 상태 (/cobot2/telemetry)", padding=3)
+        tel.pack(fill="x", pady=(0, 3))
         self.lbl_tcp = ttk.Label(tel, text="TCP (mm,°): 수신 대기 중...", font=("Monospace", 9))
         self.lbl_tcp.pack(anchor="w")
         self.lbl_jnt = ttk.Label(tel, text="Joints (°): 수신 대기 중...", font=("Monospace", 9))
@@ -34,8 +34,8 @@ class ManualControlPanel(ttk.Frame):
         self.lbl_rg2.pack(anchor="w")
 
         # 2) 카테시안/TCP 버튼 조그 + 좌표계 선택
-        cjog = ttk.LabelFrame(self, text="카테시안 · TCP(그리퍼) 3축 회전 수동 조그 (짐벌 락 방지 행렬 회전)", padding=5)
-        cjog.pack(fill="x", pady=(0, 5))
+        cjog = ttk.LabelFrame(self, text="카테시안 · TCP(그리퍼) 3축 회전 수동 조그 (짐벌 락 방지 행렬 회전)", padding=3)
+        cjog.pack(fill="x", pady=(0, 3))
 
         frame_bar = ttk.Frame(cjog)
         frame_bar.pack(fill="x", pady=(0, 3))
@@ -47,7 +47,7 @@ class ManualControlPanel(ttk.Frame):
         ttk.Checkbutton(frame_bar, text="작업경계 무시(주의)", variable=self.ignore_bounds).pack(side="right", padx=2)
 
         step_bar = ttk.Frame(cjog)
-        step_bar.pack(fill="x", pady=(0, 4))
+        step_bar.pack(fill="x", pady=(0, 2))
         ttk.Label(step_bar, text="이동(mm):").pack(side="left")
         self.lin_step = tk.DoubleVar(value=20.0)
         for v in (2.0, 5.0, 20.0, 50.0):
@@ -67,22 +67,23 @@ class ManualControlPanel(ttk.Frame):
             ("Ry", 1, True),
             ("Rz", 2, True),
         ]
+        # 2행×3축 배치로 수직 높이를 줄여 840px 창에서도 하단 RG2 버튼이 눌리지 않게 유지
         for r, (name, idx, is_rot) in enumerate(axes):
-            col_off = 0 if r < 3 else 3
-            row_i = r % 3
-            ttk.Label(grid_c, text=name, width=3).grid(row=row_i, column=col_off, padx=2, pady=1)
+            row_i = 0 if r < 3 else 1
+            col_off = (r % 3) * 3
+            ttk.Label(grid_c, text=name, width=3).grid(row=row_i, column=col_off, padx=(4 if col_off else 2, 1), pady=1)
             ttk.Button(
-                grid_c, text=f"-{name}", width=6,
+                grid_c, text=f"-{name}", width=5,
                 command=lambda i=idx, rot=is_rot: self._jog_pose_axis(i, -1.0, rot),
-            ).grid(row=row_i, column=col_off + 1, padx=2, pady=1)
+            ).grid(row=row_i, column=col_off + 1, padx=1, pady=1)
             ttk.Button(
-                grid_c, text=f"+{name}", width=6,
+                grid_c, text=f"+{name}", width=5,
                 command=lambda i=idx, rot=is_rot: self._jog_pose_axis(i, +1.0, rot),
-            ).grid(row=row_i, column=col_off + 2, padx=2, pady=1)
+            ).grid(row=row_i, column=col_off + 2, padx=1, pady=1)
 
         # 3) WASD 키보드 & 마우스 3D 조그 트랙패드 (Deadman 안전 토글 내장)
-        tpad = ttk.LabelFrame(self, text="WASD 키보드 · 마우스 드래그/휠 3D 조그 트랙패드", padding=5)
-        tpad.pack(fill="x", pady=(0, 5))
+        tpad = ttk.LabelFrame(self, text="WASD 키보드 · 마우스 드래그/휠 3D 조그 트랙패드", padding=3)
+        tpad.pack(fill="x", pady=(0, 3))
 
         tp_top = ttk.Frame(tpad)
         tp_top.pack(fill="x", pady=(0, 3))
@@ -108,7 +109,7 @@ class ManualControlPanel(ttk.Frame):
         tp_body = ttk.Frame(tpad)
         tp_body.pack(fill="x")
         self.pad_canvas = tk.Canvas(
-            tp_body, width=250, height=96, bg="#141820", cursor="fleur",
+            tp_body, width=250, height=70, bg="#141820", cursor="fleur",
             highlightthickness=1, highlightbackground="#3b4252",
         )
         self.pad_canvas.pack(side="left", padx=(0, 6))
@@ -139,10 +140,10 @@ class ManualControlPanel(ttk.Frame):
         self.pad_canvas.bind("<MouseWheel>", lambda e: self._on_pad_wheel(+1 if e.delta > 0 else -1))
 
         # 4) 관절 조그 (±J1..J6)
-        jjog = ttk.LabelFrame(self, text="관절 수동 조그 (MoveJ 상대 이동)", padding=5)
-        jjog.pack(fill="x", pady=(0, 5))
+        jjog = ttk.LabelFrame(self, text="관절 수동 조그 (MoveJ 상대 이동)", padding=3)
+        jjog.pack(fill="x", pady=(0, 3))
         j_bar = ttk.Frame(jjog)
-        j_bar.pack(fill="x", pady=(0, 3))
+        j_bar.pack(fill="x", pady=(0, 2))
         ttk.Label(j_bar, text="관절 스텝(°):").pack(side="left")
         self.jnt_step = tk.DoubleVar(value=5.0)
         for v in (1.0, 5.0, 15.0):
@@ -151,21 +152,21 @@ class ManualControlPanel(ttk.Frame):
         grid_j = ttk.Frame(jjog)
         grid_j.pack(fill="x")
         for i in range(6):
-            col_off = 0 if i < 3 else 3
-            row_i = i % 3
-            ttk.Label(grid_j, text=f"J{i+1}", width=3).grid(row=row_i, column=col_off, padx=2, pady=1)
+            row_i = 0 if i < 3 else 1
+            col_off = (i % 3) * 3
+            ttk.Label(grid_j, text=f"J{i+1}", width=3).grid(row=row_i, column=col_off, padx=(4 if col_off else 2, 1), pady=1)
             ttk.Button(
-                grid_j, text=f"-J{i+1}", width=6,
+                grid_j, text=f"-J{i+1}", width=5,
                 command=lambda idx=i: self._jog_joint(idx, -1.0),
-            ).grid(row=row_i, column=col_off + 1, padx=2, pady=1)
+            ).grid(row=row_i, column=col_off + 1, padx=1, pady=1)
             ttk.Button(
-                grid_j, text=f"+J{i+1}", width=6,
+                grid_j, text=f"+J{i+1}", width=5,
                 command=lambda idx=i: self._jog_joint(idx, +1.0),
-            ).grid(row=row_i, column=col_off + 2, padx=2, pady=1)
+            ).grid(row=row_i, column=col_off + 2, padx=1, pady=1)
 
         # 5) 임의 절대 좌표 직접 이동
-        abs_f = ttk.LabelFrame(self, text="임의 좌표 직접 이동 [X, Y, Z, Rx, Ry, Rz(ZYZ)]", padding=5)
-        abs_f.pack(fill="x", pady=(0, 5))
+        abs_f = ttk.LabelFrame(self, text="임의 좌표 직접 이동 [X, Y, Z, Rx, Ry, Rz(ZYZ)]", padding=3)
+        abs_f.pack(fill="x", pady=(0, 3))
 
         self.pose_vars: List[tk.DoubleVar] = [
             tk.DoubleVar(value=v) for v in (350.0, 0.0, 290.0, 0.0, 180.0, 0.0)
@@ -183,7 +184,7 @@ class ManualControlPanel(ttk.Frame):
         ttk.Button(p_btns, text="홈/관찰 자세", command=self._move_lookout).pack(side="left", padx=2)
 
         # 6) RG2 그리퍼 수동 제어
-        gf = ttk.LabelFrame(self, text="RG2 그리퍼 수동 제어 (/onrobot/gripper_cmd)", padding=5)
+        gf = ttk.LabelFrame(self, text="RG2 그리퍼 수동 제어 (/onrobot/gripper_cmd)", padding=4)
         gf.pack(fill="x")
         self.grip_w = tk.DoubleVar(value=90.0)
         g_row = ttk.Frame(gf)
@@ -201,14 +202,17 @@ class ManualControlPanel(ttk.Frame):
 
     def _draw_trackpad_guide(self) -> None:
         c = self.pad_canvas
+        w = int(c["width"])
+        h = int(c["height"])
+        cx, cy = w // 2, h // 2
         c.delete("guide")
-        c.create_line(125, 6, 125, 90, fill="#2e3440", dash=(2, 3), tags="guide")
-        c.create_line(10, 48, 240, 48, fill="#2e3440", dash=(2, 3), tags="guide")
+        c.create_line(cx, 4, cx, h - 4, fill="#2e3440", dash=(2, 3), tags="guide")
+        c.create_line(10, cy, w - 10, cy, fill="#2e3440", dash=(2, 3), tags="guide")
         active = bool(self.kb_enabled.get()) if hasattr(self, "kb_enabled") else False
         col = "#51cf66" if active else "#868e96"
         txt = "조그 트랙패드 [활성]" if active else "조그 트랙패드 (위 체크박스 ON 필요)"
-        c.create_text(125, 16, text=txt, fill=col, font=("Sans", 8, "bold"), tags="guide")
-        c.create_text(125, 80, text="좌드래그: XY이동 | 우드래그: 2축회전 | 휠: 3축회전", fill="#adb5bd", font=("Sans", 7), tags="guide")
+        c.create_text(cx, 13, text=txt, fill=col, font=("Sans", 8, "bold"), tags="guide")
+        c.create_text(cx, h - 10, text="좌드래그: XY이동 | 우드래그: 2축회전 | 휠: 3축회전", fill="#adb5bd", font=("Sans", 7), tags="guide")
 
     def _on_toggle_kb_jog(self) -> None:
         self._draw_trackpad_guide()

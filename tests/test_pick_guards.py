@@ -146,3 +146,75 @@ def test_hmi_camera_fps_returns_zero_when_stream_stale():
     fps_rgb, fps_ov = dummy.get_camera_fps()
     assert fps_rgb == 0.0
     assert fps_ov > 5.0
+
+
+def test_constraints_copy_with_preserves_all_fields_and_skips_refine():
+    """Constraints.copy_with()가 enable_closed_loop_refine=False 등 전 필드를 보존하고 2-step 호출을 생략해야 함."""
+    c = Constraints(
+        enable_closed_loop_refine=False,
+        transit_gripper_width_mm=24.0,
+        finger_margin_per_side_mm=13.5,
+        refine_roi_radius_mm=70.0,
+        refine_max_drift_mm=40.0,
+    )
+    c2 = c.copy_with(keep_level=True)
+    assert c2.keep_level is True
+    assert c2.enable_closed_loop_refine is False
+    assert c2.transit_gripper_width_mm == 24.0
+    assert c2.finger_margin_per_side_mm == 13.5
+    assert c2.refine_roi_radius_mm == 70.0
+    assert c2.refine_max_drift_mm == 40.0
+
+    refine_calls = []
+    ex = TaskExecutor(
+        _FakeArmBackend(),
+        _FakeGripperBackend(64.0),
+        zone_config=ZoneConfig(floor_z_mm=29.5, min_object_height_mm=15.0),
+        grasp_refiner=lambda t, cs: (refine_calls.append(t.name), RefineResult(success=True, refined_target=t))[1],
+    )
+    res = ex.run(
+        TaskCommand(
+            task_id="no-refine-test",
+            action="PLACE_AT",
+            target=_sample_target(),
+            destination=DestinationSpec(base_pose_mm=[446.0, 158.0, 38.0, 0.0, 180.0, 0.0]),
+            constraints=Constraints(enable_closed_loop_refine=False),
+        )
+    )
+    assert not res.error_code, res.message
+    assert refine_calls == []
+
+
+def test_handover_hybrid_mode_releases_on_confirm_event():
+    """HANDOVER release_mode='hybrid'가 외력 없이 confirm_event만으로 정상 해제되어야 함."""
+    import threading
+
+    confirm = threading.Event()
+    events = []
+
+    def _on_event(ev):
+        events.append((ev.event, dict(ev.detail)))
+        if ev.event == "await_handover_release":
+            confirm.set()
+
+    ex = TaskExecutor(
+        _FakeArmBackend(),
+        _FakeGripperBackend(64.0),
+        zone_config=ZoneConfig(floor_z_mm=29.5, min_object_height_mm=15.0),
+        event_callback=_on_event,
+    )
+    res = ex.run(
+        TaskCommand(
+            task_id="hybrid-handover-test",
+            action="HANDOVER",
+            target=_sample_target(),
+            destination=DestinationSpec(base_pose_mm=[400.0, 0.0, 220.0, 0.0, 180.0, 0.0]),
+            release_mode="hybrid",
+            constraints=Constraints(enable_closed_loop_refine=False, handover_timeout_s=2.0),
+        ),
+        confirm_event=confirm,
+    )
+    assert not res.error_code, res.message
+    release_ev = [d for e, d in events if e == "handover_release"]
+    assert release_ev, f"handover_release event missing: {events}"
+    assert "user_confirm" in str(release_ev[0].get("trigger", ""))

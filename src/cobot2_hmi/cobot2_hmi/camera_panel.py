@@ -79,10 +79,22 @@ class CameraGraspPanel(ttk.LabelFrame):
         self.canvas.bind("<ButtonRelease-1>", self._on_left_release)
         self.canvas.bind("<ButtonPress-3>", self._on_right_click)
 
-        # 타깃 상태 표시줄
-        self.lbl_primary = ttk.Label(self, text="주 타깃: 없음 (관찰자세 이동 후 물체 클릭 또는 드래그)", foreground="#0b7285")
+        # 타깃 상태 표시줄 (고정 wraplength로 raw float/긴 라벨이 오른쪽 패널을 밀어내지 않도록 차단)
+        self.lbl_primary = ttk.Label(
+            self,
+            text="주 타깃: 없음 (관찰자세 이동 후 물체 클릭 또는 드래그)",
+            foreground="#0b7285",
+            wraplength=self.CANVAS_W,
+            justify="left",
+        )
         self.lbl_primary.pack(fill="x", pady=(3, 1))
-        self.lbl_secondary = ttk.Label(self, text="2차/목표 지점: 없음 (우클릭으로 배치/받침대 3D 지점 지정)", foreground="#5c7cfa")
+        self.lbl_secondary = ttk.Label(
+            self,
+            text="2차/목표 지점: 없음 (우클릭으로 배치/받침대 3D 지점 지정)",
+            foreground="#5c7cfa",
+            wraplength=self.CANVAS_W,
+            justify="left",
+        )
         self.lbl_secondary.pack(fill="x", pady=(0, 3))
 
         # ----- 6-DoF 접근 각도 반구 다이얼 & 측면 집기높이(Zg) 시각 위젯 -----
@@ -544,16 +556,18 @@ class CameraGraspPanel(ttk.LabelFrame):
                 self._last_synced_target_stamp = t1.stamp
                 self._sync_fields_from_target(t1)
             zg_txt = f" Zg={t1.grasp_z_mm:.0f}" if t1.grasp_z_mm is not None else ""
+            b1_txt = f"[{t1.base_mm[0]:.1f}, {t1.base_mm[1]:.1f}, {t1.base_mm[2]:.1f}]" if t1.base_mm else "None"
             self.lbl_primary.configure(
                 text=f"주 타깃 [{t1.source}] {t1.name} | ok={t1.grasp_ok} | "
-                f"base={t1.base_mm}{zg_txt} | W={t1.width_mm} H={t1.height_mm} 기울기={self.tilt_deg_var.get():.0f}° 회전={t1.angle_deg:+.1f}°"
+                f"base={b1_txt}{zg_txt} | W={t1.width_mm:.1f} H={t1.height_mm:.1f} 기울기={self.tilt_deg_var.get():.0f}° 회전={t1.angle_deg:+.1f}°"
             )
         else:
             self.lbl_primary.configure(text="주 타깃: 없음 (관찰자세 이동 후 물체 클릭/드래그 또는 6-DoF 다이얼 지정)")
 
         if t2 is not None:
+            b2_txt = f"[{t2.base_mm[0]:.1f}, {t2.base_mm[1]:.1f}, {t2.base_mm[2]:.1f}]" if t2.base_mm else "None"
             self.lbl_secondary.configure(
-                text=f"2차/목표 [{t2.source}] {t2.name} | base={t2.base_mm} H={t2.height_mm}mm"
+                text=f"2차/목표 [{t2.source}] {t2.name} | base={b2_txt} H={t2.height_mm:.1f}mm"
             )
         else:
             self.lbl_secondary.configure(text="2차/목표 지점: 없음 (우클릭으로 임의 배치·받침대 지점 지정)")

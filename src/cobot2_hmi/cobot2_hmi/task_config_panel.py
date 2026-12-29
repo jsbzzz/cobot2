@@ -47,11 +47,11 @@ class TaskAndConfigPanel(ttk.Frame):
         ho_row = ttk.Frame(tf)
         ho_row.pack(fill="x", pady=(0, 4))
         ttk.Label(ho_row, text="HANDOVER 해제:").pack(side="left")
-        self.release_mode = tk.StringVar(value="force_pull")
-        for m in ("force_pull", "confirm", "immediate"):
-            ttk.Radiobutton(ho_row, text=m, value=m, variable=self.release_mode).pack(side="left", padx=3)
-        self.var_closed_loop = tk.BooleanVar(value=True)
-        ttk.Checkbutton(ho_row, text="2-Step 근접 재관측 ON", variable=self.var_closed_loop).pack(side="right")
+        self.release_mode = tk.StringVar(value="hybrid")
+        for m in ("hybrid", "force_pull", "confirm", "immediate"):
+            ttk.Radiobutton(ho_row, text=m, value=m, variable=self.release_mode).pack(side="left", padx=2)
+        self.var_closed_loop = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ho_row, text="2-Step 근접 재관측", variable=self.var_closed_loop).pack(side="right")
 
         btn_grid = ttk.Frame(tf)
         btn_grid.pack(fill="x")
