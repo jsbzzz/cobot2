@@ -150,12 +150,27 @@ def plan_cartesian_trajectory(
         s = _trapezoid_profile(k / n_steps)
         p_k = p0 + s * (p1 - p0)
         R_k = slerp(s).as_matrix()
-        tol_p = 4e-4 if k == n_steps else 1.5e-3
-        tol_r = 2e-3 if k == n_steps else 8e-3
-        q_sol, pe, re, ok = kin.ik_tcp(p_k, R_k, q_seed, max_iters=120, pos_tol_m=tol_p, rot_tol_rad=tol_r)
+        tol_p = 2e-4 if k == n_steps else 1.5e-3
+        tol_r = 1e-3 if k == n_steps else 8e-3
+        iters = 300 if k == n_steps else 120
+        q_sol, pe, re, ok = kin.ik_tcp(p_k, R_k, q_seed, max_iters=iters, pos_tol_m=tol_p, rot_tol_rad=tol_r)
         if not ok:
-            # Retry with looser step allowance for large transitions
-            q_sol, pe, re, ok = kin.ik_tcp(p_k, R_k, q_seed, max_iters=200, pos_tol_m=3e-3, rot_tol_rad=1.5e-2)
+            # Never loosen the final waypoint past ReachPose (2.0 mm) tolerance.
+            # Retry with tighter damping (0.01) so trajectories crossing wrist singularity (j5 ~ 0 deg) converge cleanly.
+            retry_p = 8e-4 if k == n_steps else 3e-3
+            retry_r = 3e-3 if k == n_steps else 1.5e-2
+            q_sol, pe, re, ok = kin.ik_tcp(
+                p_k, R_k, q_seed, max_iters=400, pos_tol_m=retry_p, rot_tol_rad=retry_r, damping=0.01
+            )
+            if not ok and abs(float(q_seed[4])) < math.radians(5.0):
+                for j5_kick_deg in (-6.0, 6.0):
+                    q_kick = q_seed.copy()
+                    q_kick[4] = float(np.clip(q_kick[4] + math.radians(j5_kick_deg), kin.lower_limits[4], kin.upper_limits[4]))
+                    q_sol, pe, re, ok = kin.ik_tcp(
+                        p_k, R_k, q_kick, max_iters=400, pos_tol_m=retry_p, rot_tol_rad=retry_r, damping=0.01
+                    )
+                    if ok:
+                        break
             if not ok:
                 return None
         waypoints.append(q_sol)
@@ -229,6 +244,7 @@ def main() -> None:
             self.external_force = [0.0] * 6
             self.motion: Optional[_ActiveMotion] = None
             self.settle_ticks = 0
+            self.settle_int_err = np.zeros(6, dtype=np.float64)
 
             # Subscriptions from Isaac Sim & F/T bridge
             self.create_subscription(
@@ -319,16 +335,26 @@ def main() -> None:
                         cmd_to_send = self.motion.waypoints[self.motion.index]
                         self.motion.index += 1
                     else:
-                        # Hold final waypoint and wait until the physical arm actually arrives
-                        # (prevents premature SHORT_STOP when Isaac Sim steps slower than wall-clock 50 Hz).
+                        # Hold final waypoint with anti-windup integral trim to cancel outstretched
+                        # gravity droop in PhysX PD drives (real cobot servos use PID + gravity FF).
                         q_goal = self.motion.waypoints[-1]
-                        cmd_to_send = q_goal
-                        err_deg = float(np.max(np.abs(np.degrees(self.q_rad - q_goal))))
+                        j_err = q_goal - self.q_rad
+                        self.settle_int_err = np.clip(
+                            self.settle_int_err + 0.015 * j_err,
+                            -math.radians(0.6),
+                            math.radians(0.6),
+                        )
+                        cmd_to_send = q_goal + self.settle_int_err
+                        err_deg = float(np.max(np.abs(np.degrees(j_err))))
+                        p_goal = self.kin.fk_tcp(q_goal)[:3, 3]
+                        p_cur = self.kin.fk_tcp(self.q_rad)[:3, 3]
+                        pos_err_mm = float(np.linalg.norm(p_goal - p_cur)) * 1000.0
                         self.settle_ticks += 1
-                        if err_deg <= 0.35 or self.settle_ticks >= int(self.control_hz * 8.0):
+                        if (err_deg <= 0.25 and pos_err_mm <= 1.2) or self.settle_ticks >= int(self.control_hz * 6.0):
                             self.motion.done_event.set()
                             self.motion = None
                             self.settle_ticks = 0
+                            self.settle_int_err[:] = 0.0
                 is_busy = self.motion is not None
                 pose = list(self.last_pose_mm_deg)
                 if is_busy:
@@ -356,6 +382,7 @@ def main() -> None:
                     self.motion.done_event.set()
                 self.motion = _ActiveMotion(waypoints=waypoints, index=0, done_event=ev)
                 self.settle_ticks = 0
+                self.settle_int_err[:] = 0.0
             if int(sync_type) == 0:
                 ev.wait(timeout=max(5.0, len(waypoints) / self.control_hz + 5.0))
             return True

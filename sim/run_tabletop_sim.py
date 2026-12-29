@@ -77,7 +77,7 @@ def _configure_static_drive_gains(
     arm_damping: float,
     rg2_stiffness: float = 80.0,
     rg2_damping: float = 4.0,
-    rg2_max_force: float = 0.65,  # 2 active outer knuckles: stiff 0.05 rad hold without pad separation
+    rg2_max_force: float = 1.0,  # ~18.2 N/finger at 55 mm lever arm (matches OnRobot RG2 15-20 N continuous rating for side grasps)
 ) -> None:
     """Configure static USD angular drive gains ONCE before simulation starts."""
     from pxr import UsdPhysics
@@ -556,10 +556,19 @@ def main() -> int:
                 flush=True,
             )
             bridge.obj_pub.publish(String(data=json.dumps(poses_now)))
+            states_now = {}
+            for name, rp in obj_prims.items():
+                p_now, q_wxyz = rp.get_world_pose()
+                states_now[name] = {
+                    "pos_m": [round(float(p_now[0]), 4), round(float(p_now[1]), 4), round(float(p_now[2]), 4)],
+                    "quat_xyzw": [round(float(q_wxyz[1]), 5), round(float(q_wxyz[2]), 5), round(float(q_wxyz[3]), 5), round(float(q_wxyz[0]), 5)],
+                }
+            bridge.obj_state_pub.publish(String(data=json.dumps(states_now)))
             bridge.reset_done_pub.publish(String(data=json.dumps({
                 "ok": True,
                 "request_id": req_id,
                 "objects": poses_now,
+                "object_states": states_now,
                 "rg2_width_mm": round(w_after_mm, 1),
                 "arm_err_deg": round(arm_err_deg, 2),
                 "max_drift_mm": round(max_drift_m * 1000.0, 1),

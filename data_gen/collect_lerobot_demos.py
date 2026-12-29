@@ -24,10 +24,15 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 import rclpy
+import yaml
 from cobot2_msgs.action import ExecuteTask
 from cobot2_msgs.msg import GraspTarget
 from cobot2_msgs.srv import EstimateGrasp
-from data_gen.grasp_expert_6dof import OBJECT_GEOM_SPECS, sample_6dof_grasp
+from data_gen.grasp_expert_6dof import (
+    OBJECT_GEOM_SPECS,
+    sample_6dof_grasp,
+    upright_side_dest_quat_xyzw,
+)
 from onrobot_rg_msgs.msg import OnRobotRGInput
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -210,6 +215,8 @@ class DemoCollectorNode(Node):
             if self.reset_ack is not None and self.reset_ack.get("request_id") == req_id:
                 if "objects" in self.reset_ack:
                     self.object_poses = dict(self.reset_ack["objects"])
+                if "object_states" in self.reset_ack:
+                    self.object_states = dict(self.reset_ack["object_states"])
                 # Flush a couple of camera frames after teleport so images match new pose
                 t_flush = time.monotonic() + 0.35
                 while time.monotonic() < t_flush:
@@ -286,6 +293,46 @@ def _sample_episode_spec(
     return reset_payload, "PLACE_AT", instr, env_state, [gx, gy, gz, math.degrees(gyaw)]
 
 
+def _build_set_reset_payload(
+    rng: random.Random,
+    set_spec: dict[str, dict[str, Any]],
+    all_object_names: list[str],
+    floor_z_m: float,
+    drawer_top_z_m: float,
+    randomize_dr: bool,
+) -> dict[str, Any]:
+    """Place active set objects with generous spacing and park inactive ones behind the robot."""
+    payload: dict[str, Any] = {}
+    if randomize_dr:
+        payload["dome_intensity"] = round(rng.uniform(680.0, 1050.0), 1)
+        payload["key_intensity"] = round(rng.uniform(1100.0, 1850.0), 1)
+    objs: dict[str, dict[str, Any]] = {}
+    park_idx = 0
+    for name in all_object_names:
+        if name in set_spec:
+            entry = set_spec[name]
+            sup_name = str(entry.get("support", "table"))
+            sup_z = drawer_top_z_m if sup_name == "drawer" else floor_z_m
+            tx, ty = float(entry["xy_m"][0]), float(entry["xy_m"][1])
+            dx = rng.uniform(-0.015, 0.015) if randomize_dr else 0.0
+            dy = rng.uniform(-0.015, 0.015) if randomize_dr else 0.0
+            dyaw = rng.uniform(-18.0, 18.0) if randomize_dr else 0.0
+            h_m = (OBJECT_GEOM_SPECS[name].height_mm * 0.001) if name in OBJECT_GEOM_SPECS else 0.08
+            objs[name] = {
+                "pos_m": [round(tx + dx, 4), round(ty + dy, 4), round(sup_z + h_m * 0.5 + 0.002, 4)],
+                "dyaw_deg": round(dyaw, 2),
+            }
+        else:
+            h_m = (OBJECT_GEOM_SPECS[name].height_mm * 0.001) if name in OBJECT_GEOM_SPECS else 0.08
+            objs[name] = {
+                "pos_m": [1.85, round(-0.70 + 0.35 * park_idx, 3), round(-0.60 + h_m * 0.5 + 0.002, 4)],
+                "dyaw_deg": 0.0,
+            }
+            park_idx += 1
+    payload["objects"] = objs
+    return payload
+
+
 def _save_audit_png(path: Path, rgb: Optional[np.ndarray]) -> None:
     if rgb is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,6 +350,9 @@ def main() -> int:
     parser.add_argument("--img-width", type=int, default=320)
     parser.add_argument("--img-height", type=int, default=240)
     parser.add_argument("--grasp-source", choices=("expert_6dof", "perception"), default="expert_6dof")
+    parser.add_argument("--grasp-style", choices=("auto", "top", "oblique", "side"), default="auto")
+    parser.add_argument("--scene-config", type=Path, default=None, help="Optional scene YAML defining object_sets & drawer_top_z_m")
+    parser.add_argument("--rotate-sets", action="store_true", help="Rotate through object_sets from --scene-config")
     parser.add_argument("--max-tilt-deg", type=float, default=26.0, help="Max 6-DoF approach tilt for expert_6dof")
     parser.add_argument("--force-tilt-deg", type=float, default=None, help="Pin exact tilt angle (deg) for verification")
     parser.add_argument("--min-disp-mm", type=float, default=80.0, help="Min XY displacement for tabletop placement tasks")
@@ -322,6 +372,18 @@ def main() -> int:
     max_attempts = args.max_attempts if args.max_attempts > 0 else max(args.episodes * 2, args.episodes + 2)
     img_size_wh = (int(args.img_width), int(args.img_height))
     dt = 1.0 / max(1.0, float(args.fps))
+
+    scene_sets: dict[str, dict[str, Any]] = {}
+    all_scene_objects: list[str] = []
+    drawer_top_z_m = args.floor_z_m
+    drop_top_z_m = args.floor_z_m
+    if args.scene_config is not None and args.scene_config.is_file():
+        scfg = yaml.safe_load(args.scene_config.read_text(encoding="utf-8")) or {}
+        drawer_top_z_m = float(scfg.get("scene", {}).get("drawer_top_z_m", args.floor_z_m))
+        drop_top_z_m = float(scfg.get("scene", {}).get("drop_top_z_m", drawer_top_z_m))
+        scene_sets = dict(scfg.get("object_sets", {}) or {})
+        all_scene_objects = [str(o["name"]) for o in scfg.get("objects", []) if "name" in o]
+    set_names = list(scene_sets.keys())
 
     raw_dir = (Path("runs/baseline_algorithm") / args.run_id) if args.baseline_only else (args.out_root / args.run_id)
     audit_dir = args.audit_root / args.run_id
@@ -350,12 +412,42 @@ def main() -> int:
     )
 
     while saved < args.episodes and attempts < max_attempts:
-        target_obj = objects[attempts % len(objects)]
+        active_set_name = ""
+        support_z_m = args.floor_z_m
+        style_hint = "top"
+        if args.rotate_sets and set_names:
+            active_set_name = set_names[attempts % len(set_names)]
+            active_set = scene_sets[active_set_name]
+            set_objs = list(active_set.keys())
+            target_obj = set_objs[(attempts // len(set_names)) % len(set_objs)]
+            entry = active_set[target_obj]
+            support_z_m = drawer_top_z_m if str(entry.get("support", "table")) == "drawer" else args.floor_z_m
+            style_hint = str(entry.get("style", "top"))
+        else:
+            target_obj = objects[attempts % len(objects)]
+        eff_style = style_hint if args.grasp_style == "auto" else args.grasp_style
         task_kind = tasks[attempts % len(tasks)]
         attempts += 1
         reset_payload, ros_action, instruction, env_state, dest_xyz_yaw = _sample_episode_spec(
             rng, task_kind, target_obj, args.floor_z_m, args.randomize_dr
         )
+        if active_set_name:
+            reset_payload = _build_set_reset_payload(
+                rng,
+                scene_sets[active_set_name],
+                all_scene_objects or list(node.object_poses.keys()),
+                args.floor_z_m,
+                drawer_top_z_m,
+                args.randomize_dr,
+            )
+        # Keep side/oblique drawer-grasped objects upright & on IK-friendly tray pose during PLACE_AT
+        if eff_style in ("side", "oblique") and ros_action == "PLACE_AT" and target_obj in OBJECT_GEOM_SPECS:
+            tx = 0.49 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+            ty = -0.24 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+            # Reference the actual drop tray top (drop_top_z_m) so rigid bottoms land softly on tidy_tray.
+            tz = drop_top_z_m + max(0.032, OBJECT_GEOM_SPECS[target_obj].side_grasp_z_mm * 0.001) + 0.012
+            dest_xyz_yaw = [tx, ty, tz, 0.0]
+            env_state = [round(tx, 4), round(ty, 4), round(tz, 4), 0.0]
 
         # 1) Fast PhysX reset
         if not node.reset_scene(reset_payload):
@@ -383,6 +475,8 @@ def main() -> int:
                 tuple(st_obj["pos_m"]),
                 tuple(st_obj["quat_xyzw"]),
                 floor_z_m=args.floor_z_m,
+                support_z_m=support_z_m,
+                style=eff_style,
                 max_tilt_deg=args.max_tilt_deg,
                 force_tilt_deg=args.force_tilt_deg,
                 rng=rng,
@@ -392,7 +486,7 @@ def main() -> int:
             target.header.frame_id = "base_link"
             target.grasp_ok = True
             target.name = cand.label
-            target.source = "sim_expert_6dof"
+            target.source = f"sim_expert_6dof_{cand.style}"
             target.grasp_pose.header.frame_id = "base_link"
             target.grasp_pose.pose.position.x = cand.pos_base_m[0]
             target.grasp_pose.pose.position.y = cand.pos_base_m[1]
@@ -410,7 +504,8 @@ def main() -> int:
             target.grasp_z_override_m = cand.grasp_z_m
             target.score = cand.score
             print(
-                f"[EXPERT 6DOF] {target_obj} tilt={tilt_deg:.1f}deg pos={tuple(round(v, 3) for v in cand.pos_base_m)} "
+                f"[EXPERT 6DOF] set={active_set_name or 'default'} {target_obj} style={cand.style} tilt={tilt_deg:.1f}deg "
+                f"sup_z={support_z_m:.3f}m pos={tuple(round(v, 3) for v in cand.pos_base_m)} "
                 f"gz={cand.grasp_z_m:.3f}m w={cand.width_m*1000:.1f}mm",
                 flush=True,
             )
@@ -462,8 +557,12 @@ def main() -> int:
             gp.pose.position.x = float(dest_xyz_yaw[0])
             gp.pose.position.y = float(dest_xyz_yaw[1])
             gp.pose.position.z = float(dest_xyz_yaw[2])
-            ry_deg = 135.0 if ros_action == "HANDOVER" else 180.0
-            qx, qy, qz, qw = _zyz_deg_to_quat_xyzw(0.0, ry_deg, float(dest_xyz_yaw[3]))
+            if eff_style in ("side", "oblique") and ros_action == "PLACE_AT":
+                dest_tilt = 88.0 if eff_style == "side" else 52.0
+                qx, qy, qz, qw = upright_side_dest_quat_xyzw((dest_xyz_yaw[0], dest_xyz_yaw[1]), tilt_deg=dest_tilt)
+            else:
+                ry_deg = 135.0 if ros_action == "HANDOVER" else 180.0
+                qx, qy, qz, qw = _zyz_deg_to_quat_xyzw(0.0, ry_deg, float(dest_xyz_yaw[3]))
             gp.pose.orientation.x = qx
             gp.pose.orientation.y = qy
             gp.pose.orientation.z = qz
@@ -551,7 +650,9 @@ def main() -> int:
         rec = {
             "attempt": attempts,
             "episode_saved": saved if ep_ok else -1,
+            "scene_set": active_set_name,
             "grasp_source": args.grasp_source,
+            "grasp_style": eff_style,
             "tilt_deg": tilt_deg,
             "object": target_obj,
             "task": task_kind,

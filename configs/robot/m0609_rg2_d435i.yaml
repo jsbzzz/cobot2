@@ -23,8 +23,8 @@ robot:
     - joint_6
 
   drive_defaults:
-    stiffness: 12000.0
-    damping: 800.0
+    stiffness: 40000.0
+    damping: 2400.0
 
   # Preset joint angles [deg]
   poses_deg:
