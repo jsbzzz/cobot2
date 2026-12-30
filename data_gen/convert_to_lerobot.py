@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,7 @@ def main() -> int:
     parser.add_argument("--vcodec", default="h264", help="Video codec for LeRobot streaming encoding (e.g. h264, h264_nvenc, auto, libsvtav1)")
     parser.add_argument("--preset", default="ultrafast", help="Encoder preset (e.g. ultrafast, fast)")
     parser.add_argument("--g", type=int, default=2, help="GOP size / keyframe interval (use >=10 for h264_nvenc)")
+    parser.add_argument("--overwrite", action="store_true", help="Remove existing --out-root directory before creating")
     args = parser.parse_args()
 
     from lerobot.configs.video import RGBEncoderConfig
@@ -51,6 +53,8 @@ def main() -> int:
 
     repo_id = args.repo_id or f"cobot2/{raw_dir.name}"
     out_root = args.out_root.resolve() if args.out_root is not None else (Path("runs/datasets/lerobot") / raw_dir.name).resolve()
+    if args.overwrite and out_root.exists():
+        shutil.rmtree(out_root)
 
     features = {
         "observation.images.wrist": {

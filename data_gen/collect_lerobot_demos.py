@@ -440,14 +440,19 @@ def main() -> int:
                 drawer_top_z_m,
                 args.randomize_dr,
             )
-        # Keep side/oblique drawer-grasped objects upright & on IK-friendly tray pose during PLACE_AT
-        if eff_style in ("side", "oblique") and ros_action == "PLACE_AT" and target_obj in OBJECT_GEOM_SPECS:
-            tx = 0.49 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
-            ty = -0.24 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
-            # Reference the actual drop tray top (drop_top_z_m) so rigid bottoms land softly on tidy_tray.
-            tz = drop_top_z_m + max(0.032, OBJECT_GEOM_SPECS[target_obj].side_grasp_z_mm * 0.001) + 0.012
-            dest_xyz_yaw = [tx, ty, tz, 0.0]
-            env_state = [round(tx, 4), round(ty, 4), round(tz, 4), 0.0]
+        # Route PLACE_AT onto the raised drop tray whenever the scene defines drop_top_z_m
+        # (prevents tabletop-picked objects from colliding with drop_counter_base & keeps side/oblique upright).
+        if active_set_name and ros_action == "PLACE_AT" and target_obj in OBJECT_GEOM_SPECS:
+            tx = 0.49 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+            ty = -0.24 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+            if eff_style in ("side", "oblique"):
+                tz = drop_top_z_m + max(0.032, OBJECT_GEOM_SPECS[target_obj].side_grasp_z_mm * 0.001) + 0.012
+                yaw_deg = 0.0
+            else:
+                tz = drop_top_z_m + OBJECT_GEOM_SPECS[target_obj].grasp_z_above_floor_mm * 0.001 + 0.012
+                yaw_deg = rng.uniform(-25.0, 25.0) if args.randomize_dr else 0.0
+            dest_xyz_yaw = [tx, ty, tz, yaw_deg]
+            env_state = [round(tx, 4), round(ty, 4), round(tz, 4), round(math.radians(yaw_deg), 4)]
 
         # 1) Fast PhysX reset
         if not node.reset_scene(reset_payload):
