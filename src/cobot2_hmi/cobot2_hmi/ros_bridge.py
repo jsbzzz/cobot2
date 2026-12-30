@@ -638,6 +638,28 @@ class HmiRosBridge:
 
         self._dispatch_manual_goal("jog_joint", _build, drop_if_busy=drop_if_busy)
 
+    def send_move_joints(
+        self,
+        joints_deg: Sequence[float],
+        *,
+        joint_speed_deg_s: Optional[float] = None,
+        force_guard: bool = True,
+        ignore_bounds: bool = False,
+        drop_if_busy: bool = False,
+    ) -> None:
+        """절대 관절 각도 `[j1..j6]`(deg)로 이동합니다 (`ManualMove` `move_joints`)."""
+        joints = [float(v) for v in joints_deg[:6]]
+
+        def _build(goal) -> None:
+            goal.command_type = "move_joints"
+            goal.frame_id = "base_link"
+            goal.target_joints_deg = joints
+            goal.joint_speed_deg_s = float(joint_speed_deg_s) if joint_speed_deg_s is not None else 0.0
+            goal.force_guard = bool(force_guard)
+            goal.ignore_bounds = bool(ignore_bounds)
+
+        self._dispatch_manual_goal("move_joints", _build, drop_if_busy=drop_if_busy)
+
     def send_move_pose(
         self,
         pose_mm: Sequence[float],

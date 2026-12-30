@@ -13,6 +13,8 @@ install/
 log/
 bag/
 /bag/
+.env
+.env.*
 
 # Large ML weights & runtime outputs
 *.pt

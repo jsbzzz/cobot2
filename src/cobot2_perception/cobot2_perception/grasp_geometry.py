@@ -297,6 +297,78 @@ def compute_minimal_open_width_m(
     return round(w_open, 4), False
 
 
+def estimate_local_support_z_m(
+    all_roi_base: Optional[np.ndarray],
+    obj_pts_base: np.ndarray,
+    fallback_floor_z_m: float,
+    *,
+    ring_inner_m: float = 0.015,
+    ring_outer_m: float = 0.065,
+    bin_m: float = 0.006,
+    min_points: int = 24,
+    min_peak_fraction: float = 0.20,
+    elevation_margin_m: float = 0.012,
+) -> float:
+    """물체 주변 XY 링의 Z 히스토그램 최빈 평면으로 로컬 지지면 높이(`support_z_m`)를 추정합니다.
+
+    박스·받침대 위에 놓인 물체에서 바닥(`fallback_floor_z_m`) 대신 실제 지지면을 찾아
+    높이 `H` 과대 추정을 막습니다. 반투명 뚜껑이나 가장자리에서 낮은 깊이 노이즈가 섞여도
+    `p20`처럼 아래로 끌려가지 않도록 최빈 평면(`bin_m` 간격)의 중앙값을 사용합니다.
+    충분한 링 점군이나 우세한 상승 평면이 없으면 `fallback_floor_z_m`을 반환합니다.
+    """
+    fallback = float(fallback_floor_z_m)
+    if all_roi_base is None:
+        return fallback
+    roi = np.asarray(all_roi_base, dtype=np.float64).reshape(-1, 3)
+    obj = np.asarray(obj_pts_base, dtype=np.float64).reshape(-1, 3)
+    roi = roi[np.all(np.isfinite(roi), axis=1)]
+    obj = obj[np.all(np.isfinite(obj), axis=1)]
+    if roi.shape[0] < min_points or obj.shape[0] < 8:
+        return fallback
+
+    obj_z_top = float(np.percentile(obj[:, 2], 92.0))
+    z_lo = fallback - 0.010
+    z_hi = obj_z_top - 0.010
+    if z_hi <= z_lo + bin_m:
+        return fallback
+
+    xy_min = np.min(obj[:, :2], axis=0)
+    xy_max = np.max(obj[:, :2], axis=0)
+    dx = np.maximum(0.0, np.maximum(xy_min[0] - roi[:, 0], roi[:, 0] - xy_max[0]))
+    dy = np.maximum(0.0, np.maximum(xy_min[1] - roi[:, 1], roi[:, 1] - xy_max[1]))
+    d_box = np.hypot(dx, dy)
+    ring_mask = (
+        (d_box >= float(ring_inner_m))
+        & (d_box <= float(ring_outer_m))
+        & (roi[:, 2] >= z_lo)
+        & (roi[:, 2] <= z_hi)
+    )
+    z_ring = roi[ring_mask, 2]
+    if z_ring.size < min_points:
+        return fallback
+
+    bins = np.arange(z_lo, z_hi + bin_m, bin_m)
+    if bins.size < 2:
+        return fallback
+    hist, edges = np.histogram(z_ring, bins=bins)
+    if hist.size == 0 or int(hist.max()) < max(min_points // 2, 1):
+        return fallback
+
+    peak_i = int(np.argmax(hist))
+    lo_b = float(edges[max(0, peak_i - 1)])
+    hi_b = float(edges[min(len(edges) - 1, peak_i + 2)])
+    in_peak = z_ring[(z_ring >= lo_b) & (z_ring <= hi_b)]
+    if in_peak.size == 0:
+        return fallback
+
+    support_z = float(np.median(in_peak))
+    if support_z <= fallback + float(elevation_margin_m):
+        return fallback
+    if (float(in_peak.size) / float(z_ring.size)) < float(min_peak_fraction):
+        return fallback
+    return round(support_z, 5)
+
+
 def estimate_grasp_from_cloud_base(
     pts_base: np.ndarray,
     *,
@@ -333,12 +405,13 @@ def estimate_grasp_from_cloud_base(
             source=source,
         )
 
-    above_floor = pts[pts[:, 2] >= floor_z_m + 0.002]
+    support_z_m = estimate_local_support_z_m(all_roi_base, pts, floor_z_m)
+    above_floor = pts[pts[:, 2] >= support_z_m + 0.002]
     if above_floor.shape[0] >= 8:
         pts = above_floor
 
     z_top_m = float(np.percentile(pts[:, 2], 92.0))
-    height_m = max(0.002, z_top_m - floor_z_m)
+    height_m = max(0.002, z_top_m - support_z_m)
     center_xy_m = np.median(pts[:, :2], axis=0)
     yaw_deg = 0.0
     width_m = float(np.ptp(pts[:, 0]))
@@ -353,7 +426,7 @@ def estimate_grasp_from_cloud_base(
         sel = select_best_grasp_local_antipodal(
             pts,
             neighbor_roi_base=all_roi_base,
-            floor_z_m=floor_z_m,
+            floor_z_m=support_z_m,
             z_top_m=z_top_m,
             corridor_fn=compute_corridor_clearance_m,
             open_width_fn=compute_minimal_open_width_m,
@@ -377,7 +450,7 @@ def estimate_grasp_from_cloud_base(
     if not used_antipodal:
         if pts.shape[0] >= 25:
             pca_cfg = Pca2DConfig(
-                floor_z_m=floor_z_m,
+                floor_z_m=support_z_m,
                 floor_point_margin_m=0.003,
                 min_valid_points=20,
                 max_gripper_open_m=DEFAULT_MAX_OPEN_M,
@@ -394,7 +467,7 @@ def estimate_grasp_from_cloud_base(
                 span_96_m = float(np.percentile(proj_c, 98.0) - np.percentile(proj_c, 2.0))
                 width_m = max(0.006, float(res.width_minor_m), min(DEFAULT_MAX_OPEN_M, span_96_m))
                 z_top_m = max(z_top_m, float(res.z_surface_m))
-                height_m = max(0.002, z_top_m - floor_z_m)
+                height_m = max(0.002, z_top_m - support_z_m)
         else:
             width_m = max(0.006, min(float(np.ptp(pts[:, 0])), float(np.ptp(pts[:, 1]))))
 
@@ -431,7 +504,7 @@ def estimate_grasp_from_cloud_base(
             center_xy_m,
             width_m,
             yaw_deg,
-            floor_z_m,
+            support_z_m,
             z_top_m=z_top_m,
         )
     return GraspEstimate(

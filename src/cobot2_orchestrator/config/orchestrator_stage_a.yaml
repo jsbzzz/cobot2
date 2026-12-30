@@ -7,6 +7,20 @@ voice_gateway_node:
     legacy_keyword_topic: "/voice/keyword"
     text_input_topic: "/voice/text_input"
     events_topic: "/voice/events"
+    # 선택적 마이크 캡처·Whisper STT (기본 비활성 — 필요 시 런타임 오버라이드)
+    enable_mic: false
+    mic_sample_rate_hz: 16000
+    mic_rms_threshold: 0.015
+    mic_end_silence_s: 0.70
+    mic_min_speech_s: 0.35
+    mic_max_utterance_s: 8.0
+    mic_device: ""
+    stt_backend: "openai_whisper"
+    stt_model: "whisper-1"
+    stt_language: "ko"
+    stt_api_key_env: "OPENAI_API_KEY"
+    enable_llm_fallback: false
+    llm_model: "gpt-4o-mini"
 
 gaze_scene_adapter_node:
   ros__parameters:

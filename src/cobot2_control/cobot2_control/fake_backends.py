@@ -25,13 +25,14 @@ from .task_types import (
 class _FakeArmBackend:
     """ROS 없이 `TaskExecutor` 단위 검증을 위한 결정적 경량 Arm 백엔드."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, reachable_radius_mm: Optional[float] = None) -> None:
         self.pose = [400.0, 0.0, 320.0, 0.0, 180.0, 0.0]
         self.joints = [0.0, 0.0, 90.0, 0.0, 90.0, 0.0]
         self.force = np.zeros(3, dtype=np.float64)
         self.robot_state = 1
         self.moving = False
         self.stop_calls = 0
+        self.reachable_radius_mm = reachable_radius_mm
         self._target_pose: Optional[List[float]] = None
         self._target_joints: Optional[List[float]] = None
         self._speed = 80.0
@@ -112,6 +113,13 @@ class _FakeArmBackend:
 
     def check_ready(self, **kwargs) -> dict:
         return {"tcp": "GripperDA_v2", "mode": 1, "state": 1}
+
+    def check_pose_reachable(self, pose_mm_deg, *, ref: int = 0, **kwargs):
+        if self.reachable_radius_mm is not None:
+            r = math.hypot(float(pose_mm_deg[0]), float(pose_mm_deg[1]))
+            if r > float(self.reachable_radius_mm):
+                return False, f"mock_radius_exceeded(r={r:.1f}>{self.reachable_radius_mm:.1f})"
+        return True, "mock_ok"
 
 
 class _FakeGripperBackend:

@@ -19,6 +19,7 @@ setup(
     entry_points={
         "console_scripts": [
             "grasp_estimator_node = cobot2_perception.grasp_estimator_node:main",
+            "segment_action_server_node = cobot2_perception.segment_action_server_node:main",
             "legacy_selected_object_bridge = cobot2_perception.legacy_selected_object_bridge:main",
             "run_exp01_self_filter = cobot2_perception.experiment_viz:main_exp01",
             "run_exp02_depth_edge = cobot2_perception.exp02_depth_edge_viz:main_exp02",

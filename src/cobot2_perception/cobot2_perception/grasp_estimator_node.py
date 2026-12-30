@@ -52,12 +52,14 @@ from .grasp_types import (
 
 try:
     import rclpy
+    from cobot2_msgs.action import SegmentAtPixel
     from cobot2_msgs.msg import GraspTarget
     from cobot2_msgs.srv import EstimateGrasp, QueryPoint3D, RefineGrasp
     from cv_bridge import CvBridge
     from geometry_msgs.msg import Point, PointStamped
     from rcl_interfaces.msg import SetParametersResult
-    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.action import ActionClient
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2, PointField
@@ -82,6 +84,7 @@ except ImportError:
     EstimateGrasp = Any  # type: ignore[assignment,misc]
     RefineGrasp = Any  # type: ignore[assignment,misc]
     QueryPoint3D = Any  # type: ignore[assignment,misc]
+    SegmentAtPixel = Any  # type: ignore[assignment,misc]
     Detection3DArray = None
     _HAS_ROS2 = False
 from .urdf_self_filter import RG2_LINK_NAMES, UrdfMeshSelfFilter
@@ -95,8 +98,13 @@ class GraspEstimatorNode(Node):
             raise RuntimeError("ROS 2 Python dependencies (rclpy / cobot2_msgs / tf2_ros) are not available.")
         super().__init__("cobot2_grasp_estimator")
         self.cb = ReentrantCallbackGroup()
+        # 원격 세그멘테이션 ActionClient 콜백이 서비스 콜백과 교착되지 않도록 별도 콜백 그룹으로 분리
+        self._cb_seg_action = MutuallyExclusiveCallbackGroup()
 
         self.declare_parameter("perception_mode", "auto")  # auto | local_rgbd_pca | remote_seg
+        self.declare_parameter("segment_action_name", "/cobot2/segment_at_pixel")
+        self.declare_parameter("remote_seg_timeout_s", 4.0)
+        self.declare_parameter("remote_seg_fallback_local", True)
         self.declare_parameter("floor_z_m", 0.099)
         self.declare_parameter("finger_margin_per_side_m", 0.011)
         self.declare_parameter("self_filter_mode", "urdf_mesh")  # urdf_mesh (canonical) | z_slice (legacy baseline)
@@ -113,10 +121,14 @@ class GraspEstimatorNode(Node):
         self.declare_parameter("primary_target_topic", "/cobot2/primary_target")
         self.declare_parameter("secondary_target_topic", "/cobot2/secondary_target")
         self.declare_parameter("overlay_topic", "/cobot2/grasp_overlay")
+        self.declare_parameter("seg_overlay_topic", "/seg/overlay")
         self.declare_parameter("overlay_hz", 10.0)
         self.declare_parameter("use_compressed", False)
 
         self.mode = str(self.get_parameter("perception_mode").value)
+        self.segment_action_name = str(self.get_parameter("segment_action_name").value)
+        self.remote_seg_timeout_s = max(0.2, float(self.get_parameter("remote_seg_timeout_s").value))
+        self.remote_seg_fallback_local = bool(self.get_parameter("remote_seg_fallback_local").value)
         self.floor_z_m = float(self.get_parameter("floor_z_m").value)
         self.finger_margin_m = float(self.get_parameter("finger_margin_per_side_m").value)
         self.self_filter_mode = str(self.get_parameter("self_filter_mode").value).strip().lower()
@@ -142,10 +154,12 @@ class GraspEstimatorNode(Node):
         self.lock = threading.Lock()
         self.depth_cond = threading.Condition(self.lock)
         self.latest_rgb: Optional[np.ndarray] = None
+        self._latest_rgb_msg: Optional[Image] = None
         self._latest_rgb_comp_bytes: Optional[bytes] = None
         self._latest_rgb_comp_mono: float = 0.0
         self._decoded_rgb_mono: float = -1.0
         self.latest_depth_m: Optional[np.ndarray] = None
+        self._latest_depth_msg: Optional[Image] = None
         self._latest_depth_comp: Optional[Tuple[bytes, str]] = None
         self._decoded_depth_mono: float = -1.0
         self._latest_depth_stamp = None
@@ -153,6 +167,7 @@ class GraspEstimatorNode(Node):
         self._latest_rgb_mono: float = 0.0
         self.latest_depth_mono: float = 0.0
         self.latest_info: Optional[Tuple[float, float, float, float]] = None
+        self._latest_info_msg: Optional[CameraInfo] = None
         self.latest_cam_frame: str = "camera_color_optical_frame"
         self.latest_seg_dets_3d: List[Tuple[np.ndarray, str, float]] = []
         self.primary_target: Optional[GraspEstimate] = None
@@ -174,6 +189,13 @@ class GraspEstimatorNode(Node):
         )
         self.overlay_comp_pub = self.create_publisher(
             CompressedImage, f"{overlay_topic}/compressed", qos_profile_sensor_data
+        )
+        seg_overlay_topic = str(self.get_parameter("seg_overlay_topic").value)
+        self.seg_overlay_pub = self.create_publisher(
+            Image, seg_overlay_topic, qos_profile_sensor_data
+        )
+        self.seg_overlay_comp_pub = self.create_publisher(
+            CompressedImage, f"{seg_overlay_topic}/compressed", qos_profile_sensor_data
         )
         self.sf_markers_pub = self.create_publisher(MarkerArray, "/cobot2/self_filter_markers", 10)
         self.sf_cloud_pub = self.create_publisher(PointCloud2, "/cobot2/self_filter_cloud", 10)
@@ -235,6 +257,12 @@ class GraspEstimatorNode(Node):
         self.create_service(
             QueryPoint3D, "/cobot2/query_point_3d", self._srv_query_point_3d, callback_group=self.cb
         )
+        self._act_segment = ActionClient(
+            self,
+            SegmentAtPixel,
+            self.segment_action_name,
+            callback_group=self._cb_seg_action,
+        )
 
         hz = max(1.0, float(self.get_parameter("overlay_hz").value))
         self.create_timer(1.0 / hz, self._tick_overlay, callback_group=self.cb)
@@ -248,6 +276,10 @@ class GraspEstimatorNode(Node):
         for p in params:
             if p.name == "perception_mode":
                 self.mode = str(p.value)
+            elif p.name == "remote_seg_timeout_s":
+                self.remote_seg_timeout_s = max(0.2, float(p.value))
+            elif p.name == "remote_seg_fallback_local":
+                self.remote_seg_fallback_local = bool(p.value)
             elif p.name == "floor_z_m":
                 self.floor_z_m = float(p.value)
             elif p.name == "finger_margin_per_side_m":
@@ -388,6 +420,7 @@ class GraspEstimatorNode(Node):
             return
         with self.lock:
             self.latest_rgb = rgb
+            self._latest_rgb_msg = msg
             self._latest_rgb_mono = time.monotonic()
 
     def _on_rgb_compressed(self, msg: CompressedImage) -> None:
@@ -431,6 +464,7 @@ class GraspEstimatorNode(Node):
             return
         with self.depth_cond:
             self.latest_depth_m = dm
+            self._latest_depth_msg = msg
             self._latest_depth_comp = None
             self.latest_depth_mono = time.monotonic()
             self._decoded_depth_mono = self.latest_depth_mono
@@ -488,6 +522,7 @@ class GraspEstimatorNode(Node):
         intr = (float(msg.k[0]), float(msg.k[4]), float(msg.k[2]), float(msg.k[5]))
         with self.lock:
             self.latest_info = intr
+            self._latest_info_msg = msg
             if msg.header.frame_id:
                 self.latest_cam_frame = msg.header.frame_id
 
@@ -645,7 +680,7 @@ class GraspEstimatorNode(Node):
                         eff_width = d_width
 
         is_manual_drag = (drag_uv is not None) or (override_quat_xyzw is not None)
-        if forward_uv and self.mode in ("auto", "remote_seg") and not is_manual_drag:
+        if forward_uv and self.mode == "auto" and not is_manual_drag:
             with self.lock:
                 self._pending_remote_meta = {
                     "t": time.monotonic(),
@@ -685,6 +720,357 @@ class GraspEstimatorNode(Node):
         self._publish_target(est, role=role)
         return est
 
+    def _wait_future(self, future, timeout_s: float) -> Tuple[bool, Any]:
+        """별도 콜백 그룹의 Action future 완료를 타임아웃까지 대기합니다."""
+        if future.done():
+            return True, future.result()
+        evt = threading.Event()
+        future.add_done_callback(lambda _f: evt.set())
+        if not evt.wait(timeout=max(0.0, float(timeout_s))):
+            return False, None
+        return True, future.result()
+
+    def _build_segment_snapshot_msgs(
+        self,
+    ) -> Tuple[Optional[Image], Optional[Image], Optional[CameraInfo], str, Any]:
+        """클릭/요청 시점의 RGB·Depth·CameraInfo 스냅샷 메시지를 구성합니다."""
+        with self.lock:
+            rgb_msg = self._latest_rgb_msg
+            depth_msg = self._latest_depth_msg
+            info_msg = self._latest_info_msg
+            cam_frame = self.latest_cam_frame
+            depth_stamp = self._latest_depth_stamp
+
+        if rgb_msg is None:
+            rgb_arr = self._get_latest_rgb()
+            if rgb_arr is not None:
+                rgb_msg = self.bridge.cv2_to_imgmsg(rgb_arr, encoding="rgb8")
+                rgb_msg.header.frame_id = cam_frame
+                rgb_msg.header.stamp = depth_stamp if depth_stamp is not None else self.get_clock().now().to_msg()
+
+        if depth_msg is None:
+            dm, dec_stamp = self._get_latest_depth_with_stamp()
+            if dm is not None:
+                depth_stamp = dec_stamp or depth_stamp
+                # 2PC Action 전송량 절감을 위해 mm 단위 16UC1(2 B/px, 32FC1 대비 50%)으로 직렬화
+                depth_u16 = np.clip(np.nan_to_num(dm, nan=0.0, posinf=0.0, neginf=0.0) * 1000.0, 0.0, 65535.0).astype(
+                    np.uint16
+                )
+                depth_msg = Image()
+                depth_msg.header.frame_id = cam_frame
+                depth_msg.header.stamp = depth_stamp if depth_stamp is not None else self.get_clock().now().to_msg()
+                depth_msg.height = int(depth_u16.shape[0])
+                depth_msg.width = int(depth_u16.shape[1])
+                depth_msg.encoding = "16UC1"
+                depth_msg.is_bigendian = 0
+                depth_msg.step = int(depth_u16.shape[1]) * 2
+                depth_msg.data = depth_u16.tobytes()
+        elif str(depth_msg.encoding or "").lower() == "32fc1" and depth_msg.data:
+            # 비압축 Gazebo/카메라 32FC1 깊이도 16UC1로 변환해 2PC UDP 단편화 드롭을 방지
+            dm = np.frombuffer(depth_msg.data, dtype=np.float32).reshape(depth_msg.height, depth_msg.width)
+            depth_u16 = np.clip(np.nan_to_num(dm, nan=0.0, posinf=0.0, neginf=0.0) * 1000.0, 0.0, 65535.0).astype(
+                np.uint16
+            )
+            conv = Image()
+            conv.header = depth_msg.header
+            conv.height = int(depth_u16.shape[0])
+            conv.width = int(depth_u16.shape[1])
+            conv.encoding = "16UC1"
+            conv.is_bigendian = 0
+            conv.step = int(depth_u16.shape[1]) * 2
+            conv.data = depth_u16.tobytes()
+            depth_msg = conv
+
+        return rgb_msg, depth_msg, info_msg, cam_frame, depth_stamp
+
+    def _fallback_or_fail_remote_seg(
+        self,
+        *,
+        u: int,
+        v: int,
+        role: str,
+        label: str,
+        reason: str,
+        pin_click_center: bool,
+        override_width_m: Optional[float],
+        override_grasp_z_m: Optional[float],
+        override_quat_xyzw: Optional[Tuple[float, float, float, float]],
+    ) -> GraspEstimate:
+        """원격 세그 실패/타임아웃 시 설정에 따라 로컬 3D CC 폴백 또는 실패 반환."""
+        if self.remote_seg_fallback_local:
+            self.get_logger().warning(f"[SegmentAction] {reason} -> 로컬 3D CC 폴백 수행")
+            return self._estimate_from_click(
+                u=u,
+                v=v,
+                role=role,
+                label=label,
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+                forward_uv=False,
+            )
+        return GraspEstimate(
+            grasp_ok=False,
+            reason=reason,
+            name=label,
+            source="segment_action_failed",
+        )
+
+    def _backproject_roi_around_mask(
+        self,
+        depth_msg: Image,
+        info_msg: CameraInfo,
+        mask_msg: Optional[Image],
+        T_base_cam: np.ndarray,
+        *,
+        margin_px: int = 96,
+        stride: int = 2,
+    ) -> Optional[np.ndarray]:
+        """스냅샷 깊이의 마스크 주변 ROI를 `base_link` 점군으로 역투영해 로컬 지지면 추정에 전달합니다."""
+        try:
+            enc = str(depth_msg.encoding or "").lower()
+            if enc == "16uc1" and depth_msg.data:
+                d_raw = np.frombuffer(depth_msg.data, dtype=np.uint16).reshape(depth_msg.height, depth_msg.width)
+                dm = depth_image_to_meters(d_raw)
+            elif enc == "32fc1" and depth_msg.data:
+                d_raw = np.frombuffer(depth_msg.data, dtype=np.float32).reshape(depth_msg.height, depth_msg.width)
+                dm = depth_image_to_meters(d_raw)
+            else:
+                return None
+            h, w = dm.shape[:2]
+            u0, v0, u1, v1 = 0, 0, w, h
+            if mask_msg is not None and mask_msg.data and mask_msg.height > 0 and mask_msg.width > 0:
+                m_arr = np.frombuffer(mask_msg.data, dtype=np.uint8).reshape(mask_msg.height, mask_msg.width)
+                ys, xs = np.nonzero(m_arr > 0)
+                if ys.size > 0:
+                    sx = float(w) / float(mask_msg.width)
+                    sy = float(h) / float(mask_msg.height)
+                    u0 = max(0, int(math.floor(float(xs.min()) * sx)) - margin_px)
+                    u1 = min(w, int(math.ceil(float(xs.max()) * sx)) + margin_px + 1)
+                    v0 = max(0, int(math.floor(float(ys.min()) * sy)) - margin_px)
+                    v1 = min(h, int(math.ceil(float(ys.max()) * sy)) + margin_px + 1)
+            sub = dm[v0:v1:stride, u0:u1:stride]
+            valid = np.isfinite(sub) & (sub >= 0.12) & (sub <= 2.5)
+            if not np.any(valid):
+                return None
+            fx, fy, cx, cy = float(info_msg.k[0]), float(info_msg.k[4]), float(info_msg.k[2]), float(info_msg.k[5])
+            if fx <= 1e-6 or fy <= 1e-6:
+                return None
+            uu, vv = np.meshgrid(np.arange(u0, u1, stride, dtype=np.float64), np.arange(v0, v1, stride, dtype=np.float64))
+            z = np.where(valid, sub, 0.0)
+            pc = np.stack([(uu - cx) * z / fx, (vv - cy) * z / fy, z], axis=-1)[valid]
+            return (pc @ T_base_cam[:3, :3].T) + T_base_cam[:3, 3]
+        except Exception:
+            return None
+
+    def _publish_seg_overlay(
+        self,
+        rgb_msg: Image,
+        mask_msg: Optional[Image],
+        *,
+        u: int,
+        v: int,
+        label: str,
+        cam_frame: str,
+    ) -> None:
+        """단발 `SegmentAtPixel` 응답 마스크를 스냅샷 RGB에 합성해 `/seg/overlay`로 발행합니다."""
+        want_raw = self.seg_overlay_pub.get_subscription_count() > 0
+        want_comp = self.seg_overlay_comp_pub.get_subscription_count() > 0
+        if not want_raw and not want_comp:
+            return
+        if mask_msg is None or not mask_msg.data or mask_msg.height <= 0 or mask_msg.width <= 0:
+            return
+        try:
+            import cv2
+
+            rgb = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="rgb8").copy()
+            h, w = rgb.shape[:2]
+            m_arr = np.frombuffer(mask_msg.data, dtype=np.uint8).reshape(mask_msg.height, mask_msg.width)
+            if m_arr.shape[:2] != (h, w):
+                m_arr = cv2.resize(m_arr, (w, h), interpolation=cv2.INTER_NEAREST)
+            fg = m_arr > 0
+            if np.any(fg):
+                tint = np.array([0.0, 235.0, 110.0], dtype=np.float32)
+                rgb[fg] = np.clip(rgb[fg].astype(np.float32) * 0.62 + tint * 0.38, 0, 255).astype(np.uint8)
+                contours, _ = cv2.findContours(fg.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(rgb, contours, -1, (0, 255, 140), 2)
+            cv2.drawMarker(rgb, (int(u), int(v)), (255, 230, 40), cv2.MARKER_CROSS, 18, 2)
+            tag = f"seg:{label or 'object'} ({int(np.count_nonzero(fg))} px)"
+            cv2.putText(rgb, tag, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(rgb, tag, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 255, 140), 2, cv2.LINE_AA)
+
+            now_msg = self.get_clock().now().to_msg()
+            if want_raw:
+                out_msg = self.bridge.cv2_to_imgmsg(rgb, encoding="rgb8")
+                out_msg.header.stamp = now_msg
+                out_msg.header.frame_id = cam_frame
+                self.seg_overlay_pub.publish(out_msg)
+            if want_comp:
+                ok, enc = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok:
+                    cmsg = CompressedImage()
+                    cmsg.header.stamp = now_msg
+                    cmsg.header.frame_id = cam_frame
+                    cmsg.format = "jpeg"
+                    cmsg.data = enc.tobytes()
+                    self.seg_overlay_comp_pub.publish(cmsg)
+        except Exception as exc:
+            self.get_logger().warning(f"[SegmentAction] seg overlay 발행 실패: {exc}")
+
+    def _estimate_via_segment_action(
+        self,
+        *,
+        u: int,
+        v: int,
+        role: str = "primary",
+        label: str = "object",
+        pin_click_center: bool = False,
+        override_width_m: Optional[float] = None,
+        override_grasp_z_m: Optional[float] = None,
+        override_quat_xyzw: Optional[Tuple[float, float, float, float]] = None,
+    ) -> GraspEstimate:
+        """정식 `SegmentAtPixel` Action으로 요청 시점 스냅샷을 1:1 분할한 뒤 파지점을 추정합니다."""
+        with self.lock:
+            self.last_click_uv = (u, v)
+            self.last_drag_uv = None
+
+        timeout_s = float(self.remote_seg_timeout_s)
+        deadline = time.monotonic() + timeout_s
+
+        if not self._act_segment.wait_for_server(timeout_sec=min(1.0, timeout_s)):
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason=f"Action 서버({self.segment_action_name}) 미연결",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        rgb_msg, depth_msg, info_msg, cam_frame, depth_stamp = self._build_segment_snapshot_msgs()
+        if rgb_msg is None or depth_msg is None or info_msg is None:
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason="RGB/Depth/CameraInfo 스냅샷이 아직 준비되지 않았습니다.",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        goal = SegmentAtPixel.Goal()
+        goal.header.stamp = depth_stamp if depth_stamp is not None else self.get_clock().now().to_msg()
+        goal.header.frame_id = cam_frame
+        goal.mode = "point_prompt"
+        goal.u = int(u)
+        goal.v = int(v)
+        goal.class_hint = "" if label in ("", "object") else label
+        goal.rgb = rgb_msg
+        goal.depth = depth_msg
+        goal.camera_info = info_msg
+
+        def _on_feedback(fb_msg) -> None:
+            fb = fb_msg.feedback
+            self.get_logger().debug(f"[SegmentAction] stage={fb.stage} elapsed={fb.elapsed_s:.2f}s")
+
+        rem_send = deadline - time.monotonic()
+        if rem_send <= 0.0:
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason=f"원격 세그 전송 전 타임아웃({timeout_s:.1f}s)",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        send_future = self._act_segment.send_goal_async(goal, feedback_callback=_on_feedback)
+        ok_send, goal_handle = self._wait_future(send_future, rem_send)
+        if not ok_send or goal_handle is None or not goal_handle.accepted:
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason="원격 세그 Goal이 거부되었거나 전송 시간 초과",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        rem_res = deadline - time.monotonic()
+        res_future = goal_handle.get_result_async()
+        ok_res, wrapped = self._wait_future(res_future, rem_res)
+        if not ok_res or wrapped is None:
+            # 타임아웃 시 서버에 취소 요청을 보내 지연 응답이 기존 타깃을 덮어쓰지 않도록 차단
+            try:
+                goal_handle.cancel_goal_async()
+            except Exception:
+                pass
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason=f"원격 세그 결과 타임아웃({timeout_s:.1f}s) -> Goal 취소 요청",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        res = wrapped.result
+        if not res.success or res.target_cloud.width < 8:
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason=f"원격 세그 실패(code={res.error_code}): {res.message}",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        cloud_frame = res.target_cloud.header.frame_id or cam_frame
+        cloud_stamp = res.target_cloud.header.stamp
+        T_base_cam = self._lookup_T_base_cam(cloud_frame, cloud_stamp)
+        if T_base_cam is None:
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason=f"TF 조회 실패(base_link <- {cloud_frame})",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        pts_cam = pointcloud2_xyz_to_numpy(res.target_cloud)
+        if pts_cam.shape[0] < 8:
+            return self._fallback_or_fail_remote_seg(
+                u=u, v=v, role=role, label=label,
+                reason="원격 세그 점군이 너무 적습니다.",
+                pin_click_center=pin_click_center,
+                override_width_m=override_width_m,
+                override_grasp_z_m=override_grasp_z_m,
+                override_quat_xyzw=override_quat_xyzw,
+            )
+
+        pts_base = (pts_cam @ T_base_cam[:3, :3].T) + T_base_cam[:3, 3]
+        est_label = (res.label or label or "object").strip()
+        score_pct = round(float(res.score) * 100.0, 1) if res.score > 0.0 else 85.0
+        self._publish_seg_overlay(rgb_msg, res.mask, u=int(u), v=int(v), label=est_label, cam_frame=cam_frame)
+        all_roi_base = self._backproject_roi_around_mask(depth_msg, info_msg, res.mask, T_base_cam)
+        est = estimate_grasp_from_cloud_base(
+            pts_base,
+            floor_z_m=self.floor_z_m,
+            label=est_label,
+            source=f"segment_action:{self.segment_action_name}",
+            score=score_pct,
+            all_roi_base=all_roi_base,
+            override_width_m=override_width_m,
+            override_grasp_z_m=override_grasp_z_m,
+            override_quat_xyzw=override_quat_xyzw,
+            grasp_algorithm=self.grasp_algorithm,
+            pin_click_center=bool(pin_click_center),
+        )
+        self._publish_target(est, role=role)
+        return est
+
     def _srv_estimate_grasp(self, request: EstimateGrasp.Request, response: EstimateGrasp.Response):
         mode = (request.mode or "click").strip().lower()
         role = (request.role or "primary").strip().lower()
@@ -720,6 +1106,22 @@ class GraspEstimatorNode(Node):
             qn = math.sqrt(oq.x * oq.x + oq.y * oq.y + oq.z * oq.z + oq.w * oq.w)
             if qn > 1e-6:
                 ov_quat = (oq.x / qn, oq.y / qn, oq.z / qn, oq.w / qn)
+        if mode == "remote_seg" or (mode == "click" and self.mode == "remote_seg" and ov_quat is None):
+            est = self._estimate_via_segment_action(
+                u=int(request.u),
+                v=int(request.v),
+                role=role,
+                label=label,
+                pin_click_center=bool(request.pin_click_center),
+                override_width_m=ov_w,
+                override_grasp_z_m=ov_zg,
+                override_quat_xyzw=ov_quat,
+            )
+            response.success = bool(est.grasp_ok)
+            response.message = "원격 세그 파지점 추정 완료" if est.grasp_ok else est.reason
+            response.target = estimate_to_ros_msg(est, stamp_msg=self.get_clock().now().to_msg())
+            return response
+
         est = self._estimate_from_click(
             u=int(request.u),
             v=int(request.v),
@@ -731,7 +1133,7 @@ class GraspEstimatorNode(Node):
             override_width_m=ov_w,
             override_grasp_z_m=ov_zg,
             override_quat_xyzw=ov_quat,
-            forward_uv=(mode != "drag" and ov_quat is None),
+            forward_uv=(mode != "drag" and ov_quat is None and self.mode == "auto"),
         )
         response.success = bool(est.grasp_ok)
         response.message = "파지점 추정 완료" if est.grasp_ok else est.reason

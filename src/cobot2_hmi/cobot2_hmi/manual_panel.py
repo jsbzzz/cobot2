@@ -8,6 +8,13 @@ from tkinter import ttk
 from typing import List, Optional, Tuple
 
 from .ros_bridge import HmiRosBridge
+from .taught_poses import (
+    HOME_JOINTS_DEG,
+    TaughtPose,
+    delete_taught_pose,
+    load_taught_poses,
+    save_taught_pose,
+)
 
 
 class ManualControlPanel(ttk.Frame):
@@ -181,7 +188,33 @@ class ManualControlPanel(ttk.Frame):
         p_btns.pack(fill="x")
         ttk.Button(p_btns, text="현재 포즈 불러오기", command=self._fill_current_pose).pack(side="left", padx=2)
         ttk.Button(p_btns, text="좌표 이동 (MoveL)", command=self._move_abs_pose).pack(side="left", padx=2)
-        ttk.Button(p_btns, text="홈/관찰 자세", command=self._move_lookout).pack(side="left", padx=2)
+        ttk.Button(p_btns, text="관찰 자세 (LOOKOUT)", command=self._move_lookout).pack(side="left", padx=2)
+        ttk.Button(p_btns, text="홈 자세 [0,0,90,0,90,0]", command=self._move_home).pack(side="left", padx=2)
+
+        # 5-2) 개발/테스트용 티칭 포즈 저장 · 이동
+        tp_f = ttk.LabelFrame(self, text="티칭 포즈 저장 · 이동 (개발/테스트용)", padding=3)
+        tp_f.pack(fill="x", pady=(0, 3))
+        self._taught_poses: dict[str, TaughtPose] = load_taught_poses()
+        self.taught_name_var = tk.StringVar(value="")
+        self.taught_sel_var = tk.StringVar(value="")
+
+        tp_row1 = ttk.Frame(tp_f)
+        tp_row1.pack(fill="x", pady=(0, 2))
+        ttk.Label(tp_row1, text="이름:").pack(side="left", padx=(2, 2))
+        ttk.Entry(tp_row1, textvariable=self.taught_name_var, width=16).pack(side="left", padx=(0, 4))
+        ttk.Button(tp_row1, text="현재 포즈 저장", command=self._save_current_taught_pose).pack(side="left", padx=2)
+
+        tp_row2 = ttk.Frame(tp_f)
+        tp_row2.pack(fill="x")
+        ttk.Label(tp_row2, text="목록:").pack(side="left", padx=(2, 2))
+        self.cmb_taught = ttk.Combobox(
+            tp_row2, textvariable=self.taught_sel_var, state="readonly", width=18,
+            values=sorted(self._taught_poses.keys()),
+        )
+        self.cmb_taught.pack(side="left", padx=(0, 4))
+        ttk.Button(tp_row2, text="관절 이동(MoveJ)", command=self._move_taught_joints).pack(side="left", padx=2)
+        ttk.Button(tp_row2, text="직선 이동(MoveL)", command=self._move_taught_pose).pack(side="left", padx=2)
+        ttk.Button(tp_row2, text="삭제", width=5, command=self._delete_taught_pose).pack(side="left", padx=2)
 
         # 6) RG2 그리퍼 수동 제어
         gf = ttk.LabelFrame(self, text="RG2 그리퍼 수동 제어 (/onrobot/gripper_cmd)", padding=4)
@@ -369,7 +402,62 @@ class ManualControlPanel(ttk.Frame):
 
     def _move_lookout(self) -> None:
         self.bridge.send_lookout()
-        self.bridge.log("MANUAL", "홈/관찰 자세(lookout) 이동 요청")
+        self.bridge.log("MANUAL", "관찰 자세(LOOKOUT) 이동 요청")
+
+    def _move_home(self) -> None:
+        self.bridge.send_move_joints(list(HOME_JOINTS_DEG))
+        self.bridge.log("MANUAL", f"티칭 홈 자세 이동 요청: {list(HOME_JOINTS_DEG)}°")
+
+    def _refresh_taught_combo(self, select_name: str = "") -> None:
+        names = sorted(self._taught_poses.keys())
+        self.cmb_taught.configure(values=names)
+        if select_name and select_name in self._taught_poses:
+            self.taught_sel_var.set(select_name)
+        elif self.taught_sel_var.get() not in self._taught_poses:
+            self.taught_sel_var.set(names[0] if names else "")
+
+    def _save_current_taught_pose(self) -> None:
+        name = self.taught_name_var.get().strip()
+        if not name:
+            self.bridge.log("WARN", "저장할 티칭 포즈 이름을 입력하세요.")
+            return
+        with self.bridge.lock:
+            tel = dict(self.bridge.latest_telemetry)
+        joints = tel.get("joints_deg")
+        pose = tel.get("tcp_pose_mm")
+        gw = tel.get("gripper_width_mm")
+        if not joints or len(joints) < 6 or not pose or len(pose) < 6:
+            self.bridge.log("WARN", "아직 관절각/TCP 포즈 텔레메트리가 수신되지 않았습니다.")
+            return
+        self._taught_poses = save_taught_pose(name, joints[:6], pose[:6], gripper_width_mm=gw)
+        self._refresh_taught_combo(name)
+        self.bridge.log("MANUAL", f"티칭 포즈 저장 완료: '{name}' J={joints[:6]} TCP={pose[:3]}")
+
+    def _move_taught_joints(self) -> None:
+        name = self.taught_sel_var.get().strip()
+        entry = self._taught_poses.get(name)
+        if entry is None:
+            self.bridge.log("WARN", "이동할 티칭 포즈를 목록에서 선택하세요.")
+            return
+        self.bridge.send_move_joints(entry.joints_deg)
+        self.bridge.log("MANUAL", f"티칭 포즈 '{name}' 관절 이동(MoveJ) 요청: {entry.joints_deg}°")
+
+    def _move_taught_pose(self) -> None:
+        name = self.taught_sel_var.get().strip()
+        entry = self._taught_poses.get(name)
+        if entry is None:
+            self.bridge.log("WARN", "이동할 티칭 포즈를 목록에서 선택하세요.")
+            return
+        self.bridge.send_move_pose(entry.tcp_pose_mm, ignore_bounds=bool(self.ignore_bounds.get()))
+        self.bridge.log("MANUAL", f"티칭 포즈 '{name}' 직선 이동(MoveL) 요청: {entry.tcp_pose_mm[:3]} mm")
+
+    def _delete_taught_pose(self) -> None:
+        name = self.taught_sel_var.get().strip()
+        if name not in self._taught_poses:
+            return
+        self._taught_poses = delete_taught_pose(name)
+        self._refresh_taught_combo()
+        self.bridge.log("MANUAL", f"티칭 포즈 삭제 완료: '{name}'")
 
     def _move_grip(self, width_mm: float) -> None:
         self.grip_w.set(round(width_mm, 1))

@@ -104,6 +104,42 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `ExecuteTask.action` | `/cobot2/execute_task` | `task_executor_node` | 7개 태스크(`HANDOVER`, `PLACE_AT`, `PLACE_ON_OBJECT`, `TIDY`, `RETURN_LOOKOUT`, `PRESS`, `PUSH_SLIDE`) 실행 |
 | `ManualMove.action` | `/cobot2/manual_move` | `task_executor_node` | `jog`, `move_pose`, `move_above_point`, `move_joints`, `jog_joint`, `move_gripper`, `lookout` 수동 제어 |
+| `SegmentAtPixel.action` | `/cobot2/segment_at_pixel` | `segment_action_server_node` | 단발성 원격 세그멘테이션 (스냅샷 우선, Goal ID 1:1 정합, `Cancel`·단계별 `Feedback` 지원) |
+
+### 3.4 `SegmentAtPixel.action` 계약 설계 근거 (스냅샷 우선)
+기존 `grasp_estimator_node` ↔ `universal_seg_tools` 사이의 `/seg/target_uv` ↔ `/seg/target_cloud` 비동기 토픽 쌍은 `request_id`가 없어 지연 도착 경합이 발생합니다. 이를 대체하기 위해 정식 `SegmentAtPixel.action`을 채택했으며, 별도의 `use_latest_frame` 플래그 없이 **스냅샷 우선(Snapshot-First)** 규칙으로 단순화했습니다.
+
+- **기본 원칙 (`rgb.data` 포함)**: 요청자(`grasp_estimator_node` 등)가 클릭/시선 확정 시점의 정확한 `(rgb, depth, camera_info)` 스냅샷을 Goal에 담아 전달합니다. 로봇이 이동 중이거나 호스트 간 시계 오차가 존재하더라도 `(u, v)`와 픽셀·점군의 1:1 정합이 보장됩니다.
+- **폴백 규칙 (`rgb.data` 비어 있음)**: CLI 수동 호출 등 요청자가 스냅샷을 생략한 경우에만 서버가 구독 중인 최신 동기 RGB-D 캐시를 사용합니다. 단, 2PC Wi-Fi 환경에서 무압축 카메라 스트림의 상시 유입으로 Action 전송 지연이 폭증하는 것을 막기 위해 `segment_action_server_node`의 **`subscribe_latest_topics` 파라미터 기본값은 `false`(스냅샷 전용)**이며, 캐시 폴백이 필요할 때만 `true`로 켭니다.
+- **동시성 및 취소 보장**: `SegmentActionServerNode`는 `ReentrantCallbackGroup`을 사용해 추론 도중에도 `cancel_callback`을 즉시 처리하며, 내부 추론 백엔드는 `_infer_lock`으로 직렬화해 GPU 경합을 차단합니다. 클라이언트(`grasp_estimator_node`)는 타임아웃 시 `cancel_goal_async()`를 보내고 기존 `primary_target`을 덮어쓰지 않습니다.
+
+```text
+# Goal
+std_msgs/Header header              # 대상 이미지 기준 시각 및 camera_optical_frame
+string mode                         # point_prompt | auto_mask_nearest
+int32 u                             # 클릭/시선 픽셀 X
+int32 v                             # 클릭/시선 픽셀 Y
+string class_hint                   # 선택: 오픈 어휘 프롬프트(예: "cup")
+sensor_msgs/Image rgb               # 선택: 스냅샷 RGB (비어 있으면 서버 최신 프레임 사용)
+sensor_msgs/Image depth             # 선택: 정렬 깊이(16UC1 mm / 32FC1 m)
+sensor_msgs/CameraInfo camera_info  # 선택: 카메라 내부 파라미터
+---
+# Result
+bool success
+string error_code                   # "" | NO_FRAME | TARGET_NOT_FOUND | BACKEND_ERROR | TIMEOUT | CANCELED
+string message
+string label                        # 분리된 물체 이름
+float32 score                       # 신뢰도(0.0~1.0)
+sensor_msgs/Image mask              # MONO8 이진 마스크(255=대상, 0=배경)
+sensor_msgs/PointCloud2 target_cloud  # optical frame [m] 대상 점군
+---
+# Feedback
+string stage                        # ENCODING | SEGMENTING | BACKPROJECTING
+float32 elapsed_s
+```
+
+- **향후 확장 관계**: Stage B/C(시선 추종·음성 스트리밍)에서는 위 단발성 계약을 유지하고, 실시간 상시 관찰이 필요한 경우에만 경량 모델(`YOLOE` 등) 기반 **연속 스트림 캐시 조회**(`/seg/detections_3d` `header.stamp` 신선도 기반)를 별도 경로로 추가합니다.
+- **레거시 `auto` 토픽-RPC 경계**: `mode == "remote_seg"`(또는 노드 파라미터 `perception_mode=remote_seg`)는 정식 `SegmentAtPixel.action`만 사용합니다. 기존 `/seg/target_uv` 자동 포워딩은 `perception_mode=auto` 하위 호환용으로만 남아 있으며 팀 마이그레이션 완료 후 제거 대상입니다.
 
 ---
 

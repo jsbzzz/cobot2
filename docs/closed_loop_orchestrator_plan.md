@@ -150,3 +150,146 @@
   4. **패키지·디렉터리 구조**: 통과 — 검증 스크립트 및 산출물은 모두 미추적 `runs/conservative_gz_e2e/`에 보존.
   5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
 - **검증 근거**: `runs/conservative_gz_e2e/{e2e_summary.json, camera_lookout_rgb.png, camera_gaze_target_mark.png, grasp_overlay.png}`.
+
+### Unit 4 — 2PC 분산 E2E 검증 (원격 GPU 세그멘테이션 + 다회차 물리 시뮬레이션, `2026-12-29`)
+- **실행 구성** (`ROS_DOMAIN_ID=44`, `rmw_fastrtps_cpp`, `SUBNET`):
+  - GPU 추론 호스트(`NVIDIA GeForce RTX 5070`): `universal_seg_tools/seg_rgbd.launch.py` (`backend:=yoloe`, `model_path:=yoloe-11s-seg-pf.pt`, `device:=cuda:0`, `target_select_mode:=point_uv`)
+  - 시뮬레이션·제어 호스트: 헤드리스 Gazebo Harmonic (`sim_profile:=conservative`, `floor_z_m:=0.0295`, `zones_real.yaml`, `perception_mode:=remote_seg`) + `orchestrator_stage_a.launch.py`
+- **실측 결과**:
+  - 원격 추론: 초기 로드 이후 **`7.3 ~ 47.3 ms`/프레임**, `/seg/detections_3d` `20`프레임 및 `/seg/target_cloud` `6,550 pts` 실제 2PC 송수신 확인 (`remote_seg_overlay.png` 마스크 정합 확인)
+  - Cycle 1 (`cup`, `"이거 가져다 줘"`): `[0.3769, 0.0793, 0.0968] m`, `W=61.6 mm` → `HANDOVER`(`hybrid` 수령 확인) → 자동 `RETURN_LOOKOUT` → `WATCHING_IDLE` **성공**
+  - Cycle 2 (`bottle`, `"이거 옮겨줘"`): `[0.4472, -0.0357, 0.1125] m`, `W=41.4 mm` → 인양 중 `FORCE_EXCEEDED`(`delta_n=39.4 N > 20.0 N`, `holding_object=true`) → **재시도 없이 즉시 `NEED_OPERATOR`(Fail-Hold) 전환** 확인
+- **실제 분산 통합에서 발굴된 후속 개선 과제 3건**:
+  1. **비동기 원격 세그 응답 경합**: `grasp_estimator_node`가 `/seg/target_uv`를 비동기로 보내는 동시에 로컬 3D CC 결과를 즉시 반환하므로, 추론·전송 지연 시 `/seg/target_cloud`가 `move_to_pre_grasp` 도중에 늦게 도착 (`cycle2`). → `mode="remote_seg"`에서 요청 ID/타임아웃 기반 동기 대기 또는 실행 중 늦은 결과 폐기 게이트 추가 필요.
+  2. **합성 단순 도형 prompt-free 클래스 오라벨**: `yoloe-11s-seg-pf`가 무텍스처 원통/구를 `'stop light'`, `'traffic light'` 등으로 분류. → 시뮬 평가 시 텍스트 프롬프트(`classes:="cup,bottle,remote,apple"`) 또는 텍스처 자산 적용 검토.
+  3. **원격 depth 타임스탬프 매칭 여유**: `mask_to_3d_node`에서 간헐적으로 `closest dt = 134 ~ 267 ms > max_depth_dt_s(100 ms)` 경고 발생. → 2PC 분산 환경에서는 `max_depth_dt_s`를 `0.25~0.30 s`로 조정하거나 압축 전송 병행 검토.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — GPU 추론 노드와 시뮬·제어·오케스트레이터가 물리 PC 및 프로세스 단위로 완전 분리.
+  2. **프로세스·제어권 경계**: 통과 — `cobot2_control` 단일 제어권 유지, GPU 호스트는 세그 결과 토픽만 발행.
+  3. **표준 인터페이스 계약**: 통과 — 표준 ROS 2 `PointStamped` / `PointCloud2` / `Detection3DArray` 및 `cobot2_msgs` 정식 계약으로 2PC 통신 완료.
+  4. **패키지·디렉터리 구조**: 통과 — 검증 스크립트·산출물은 모두 미추적 `runs/remote_seg_gz_e2e/`에만 저장.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(코드 미변경; 발굴 과제 3건은 후속 개선 항목으로 기록.)*
+- **검증 근거**: `runs/remote_seg_gz_e2e/{summary.json, camera_lookout_rgb.png, remote_seg_overlay.png, grasp_overlay_cycle1_cup_handover.png, grasp_overlay_cycle2_bottle_place.png}`.
+
+### Unit 5 — 정식 `SegmentAtPixel.action` 단발성 원격 세그멘테이션 구현 및 검증 (`2026-12-30`)
+- **목적**: Unit 4에서 확인된 비동기 `/seg/target_uv` ↔ `/seg/target_cloud` 토픽-RPC 응답 경합을 임시 `Event` 패치 없이 정식 ROS 2 Action 계약으로 교체.
+- **구현 내용**:
+  - `cobot2_msgs/action/SegmentAtPixel.action` 추가(`sensor_msgs` 의존성 `CMakeLists.txt`·`package.xml` 동시 반영; `use_latest_frame` 제거, 스냅샷 우선 + 빈 `rgb.data` 시 서버 최신 동기 캐시 폴백).
+  - `cobot2_perception/segment_backends.py`: `rclpy` 비의존 순수 Python 추론 백엔드(`mock` / `sam2` / `yoloe`) 및 `backproject_mask_to_cloud_xyz` 분리.
+  - `cobot2_perception/segment_action_server_node.py`: 독립 Action 서버 노드(`/cobot2/segment_at_pixel`, `ReentrantCallbackGroup` + `_infer_lock` 직렬화로 추론 중 즉시 `Cancel` 수락 및 백엔드 경합 차단).
+  - `cobot2_perception/grasp_estimator_node.py`: 별도 `MutuallyExclusiveCallbackGroup` 기반 `ActionClient` 연동 (`mode="remote_seg"` 및 `perception_mode=remote_seg` 경로에서 스냅샷 전송, 타임아웃 시 `cancel_goal_async()` 호출 및 기존 `primary_target` 미덮어쓰기).
+  - `.gitignore`: `.env`, `.env.*` 추가.
+- **검증 결과** (`ROS_DOMAIN_ID=99`, `LOCALHOST` 격리, `MultiThreadedExecutor(num_threads=6)`, `backend=mock`):
+  - `colcon build --symlink-install --packages-select cobot2_msgs cobot2_perception`: 통과 (`18.1 s`)
+  - `pytest tests/test_segment_action.py tests/test_orchestrator_stage_a.py tests/test_canonical_closed_loop.py tests/test_pick_guards.py -v`: **`32 passed` (`23.11 s`)**
+  - Goal 내 스냅샷 1:1 분할: 피드백 `["ENCODING", "SEGMENTING", "BACKPROJECTING"]`, `1,495 pts`, `median_z_m=0.4`
+  - 빈 `rgb.data` 서버 캐시 폴백: `1,495 pts`
+  - 지연(`2.0 s`) Cancel 및 후속 Goal 격리: `cancel_error_code="CANCELED"`, `cancel_elapsed_s=0.17 s`, 후속 `next_goal_label="after_cancel"`
+  - `GraspEstimatorNode` 종단(`/cobot2/estimate_grasp(mode="remote_seg")`): `source="segment_action:/cobot2/segment_at_pixel"`, `position_m=[0.4, -0.0, 0.15]`, 타임아웃(`1.0 s < 2.0 s`) 후 기존 `primary_target` `"cup"` 보존
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — AST 검사로 `segment_backends.py` 내 `rclpy`·`cobot2_msgs` 미의존 확인; `universal_seg_tools`에 `cobot2_msgs` 의존성 미추가.
+  2. **프로세스·제어권 경계**: 통과 — `segment_action_server_node`는 추론·점군 역투영만 수행하고 로봇/그리퍼 제어권 침범 없음.
+  3. **표준 인터페이스 계약**: 통과 — `mode="remote_seg"`는 정식 `SegmentAtPixel.action`만 경유하며 Goal ID 기반 1:1 정합·취소·피드백 보장.
+  4. **패키지·디렉터리 구조**: 통과 — `cobot2_msgs`·`cobot2_perception` 표준 ROS 2 패키지 내 배치, `CMakeLists.txt`·`package.xml`·`setup.py` 동시 갱신.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(미검증 경계: 실제 RTX 5070 `SAM 2` 추론 + 2PC DDS 전송 지연은 Unit 2에서 검증 예정.)*
+- **검증 근거**: `runs/segment_action_unit1_verify_20261230.json`.
+
+### Unit 6 — 2PC 실환경 `SAM 2` `SegmentAtPixel.action` 검증 (`2026-12-30`)
+- **실행 구성**: `ROS_DOMAIN_ID=44`, `rmw_fastrtps_cpp`, `SUBNET` (노트북 `192.168.219.108` `wlp2s0` ↔ GPU 호스트 `192.168.219.107` `eno1`, `NVIDIA GeForce RTX 5070`, `sam2.1_s.pt`, `cobot2_isaac/runs/unit2_sam2/run_server.sh`, 입력 `camera_lookout_rgb.png` `640×480`, `cup (411, 227)`, `depth_encoding=16UC1`, `payload=1500.0 KB`)
+- **실측 결과**:
+  - `point_prompt` (워밍업 후 2회차): **`rtt_s=0.180 s`**, 추론(`SEGMENTING → BACKPROJECTING`) **`0.052 s`**, `mask_px=4,771`, `cloud_points=4,096`, `score=0.9` *(1회차 워밍업 `32FC1` 포함 `rtt_s=0.710 s`, 추론 `0.451 s`)*
+  - `auto_mask_nearest`: **`rtt_s=2.025 s`**, 추론 **`1.851 s`**, `mask_px=4,871`, `cloud_points=4,096`, `score=0.9`
+  - **결론**: 동일 마스크 정밀도에서 `point_prompt`가 GPU 추론 **35.6배**, 전체 왕복 **11.3배** 빠름. 기본 `remote_seg_timeout_s=4.0 s` 유지 가능.
+- **실제 분산 환경에서 확인된 후속 과제**:
+  1. GPU 호스트 `FASTRTPS_DEFAULT_PROFILES_FILE`(`/home/jsb/.ros/fastdds_whitelist.xml`)에 구 DHCP IP가 고정되어 `127.0.0.1`에만 바인딩되는 문제 확인(실행 스크립트에서 `unset`으로 격리).
+  2. GPU 호스트 UDP 수신 버퍼 기본값(`net.core.rmem_default=212 KB`)이 대용량 `32FC1` 스냅샷(`2.15 MB`) 연속 전송 시 패킷 드롭을 유발 (`16UC1` `1.5 MB` 전환 후 양쪽 모드 연속 통과). 향후 `1280×720` 실기 스냅샷 대응 시 `sysctl` 버퍼 상향 및/또는 압축 전송 옵션 검토 필요.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — 코어 코드 미변경, 실행 스크립트·프로브 모두 미추적 `runs/`에 격리.
+  2. **프로세스·제어권 경계**: 통과 — GPU 호스트는 `SegmentAtPixel` Action 서버만 기동.
+  3. **표준 인터페이스 계약**: 통과 — 정식 `SegmentAtPixel.action` 2PC 통신 검증 완료.
+  4. **패키지·디렉터리 구조**: 통과 — 산출물 모두 미추적 `runs/unit2_sam2_2pc/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
+- **검증 근거**: `runs/unit2_sam2_2pc/{summary.json, overlay_point_prompt.png, overlay_auto_mask_nearest.png}`.
+
+### Unit 7 — 선택적 마이크 캡처 · VAD · Whisper STT 연동 (`cobot2_orchestrator`, `2026-12-30`)
+- **목적**: 마이크·OpenAI API 키가 없는 환경에서도 기존 CLI(`/voice/submit_utterance`) 경로를 100% 유지하면서, 헤드리스 `voice_gateway_node`에 선택적 실시간 마이크 입력 및 Whisper STT·보조 LLM 정규화 경로를 분리 추가.
+- **구현 내용**:
+  - `cobot2_orchestrator/voice_audio.py`: `rclpy`·`PyQt5`·`subprocess` 비의존 순수 Python 모듈 (`VoiceAudioConfig`, `EnergyVadSegmenter` pre-roll 포함, `OpenAIWhisperTranscriber`, `OpenAILlmNormalizer`, `MicCaptureWorker` 데몬 스레드). `sounddevice`·`openai`는 활성화 시점에만 지연 import.
+  - `cobot2_orchestrator/voice_gateway_node.py`: 기본 비활성(`enable_mic: false`, `enable_llm_fallback: false`) 파라미터 추가. 마이크 전사 결과와 CLI 입력 모두 동일한 `_handle_transcript()`/`parse_utterance()` → `/voice/events` 순서 계약을 공유. LLM 보조 정규화는 규칙 파서에서 `KIND_COMMAND`가 없을 때만 개입하며 출력 문장을 다시 `parse_utterance()`에 통과시켜 이벤트 계약을 우회하지 않음.
+  - `config/orchestrator_stage_a.yaml`: 선택적 마이크·STT·LLM 기본값 명시.
+  - API 키 보안: 환경변수(`OPENAI_API_KEY`) 런타임 조회만 허용하며 코드·YAML·로그·예외·문서 어디에도 키 값을 저장하지 않음.
+- **검증 결과** (`ROS_DOMAIN_ID=99`, `LOCALHOST` 격리):
+  - `colcon build --symlink-install --packages-select cobot2_orchestrator`: 통과 (`2.18 s`)
+  - YAML 스키마 검증(`ros__parameters` 17키): 통과
+  - `pytest tests/test_voice_audio.py tests/test_orchestrator_stage_a.py tests/test_segment_action.py tests/test_canonical_closed_loop.py tests/test_pick_guards.py -v`: **`37 passed` (`23.23 s`)**
+  - `EnergyVadSegmenter`: 무음 무시, 짧은 충격음(`0.1 s < 0.30 s`) 폐기, `pre-roll` 포함 16-bit mono WAV 방출, `reset()` 후 최대 길이(`1.20 s`) 강제 분할 확인
+  - `VoiceGatewayNode`: 기본값에서 `_mic_worker is None`·`_llm_normalizer is None` 확인, `cli_unit3` / `mic_whisper` / `mic_whisper_llm` 3개 입력 경로 모두 동일한 `VoiceEvent` 순서 발행 확인
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — AST 검사로 `voice_audio.py` 내 `rclpy`·`PyQt5`·`subprocess`·하드코딩 경로/키 미포함 확인; GUI 병합 없음.
+  2. **프로세스·제어권 경계**: 통과 — `voice_gateway_node`는 `/voice/events` 발행만 담당하며 로봇/그리퍼 제어권 침범 없음.
+  3. **표준 인터페이스 계약**: 통과 — 마이크/CLI/LLM 보조 모두 동일한 `cobot2_msgs/VoiceEvent` 순서 계약 준수.
+  4. **패키지·디렉터리 구조**: 통과 — `cobot2_orchestrator` 표준 패키지 내 배치, `config/orchestrator_stage_a.yaml` 동기 갱신.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(미검증 경계: 실제 `sounddevice` 마이크 캡처 및 OpenAI Whisper/LLM API 실호출은 `sounddevice` 설치 및 런타임 `OPENAI_API_KEY` 주입 후 별도 확인 필요.)*
+- **검증 근거**: `runs/voice_audio_unit3_verify_20261230.json`.
+
+### Unit 8 — `16UC1` 깊이 스냅샷 최적화 및 2PC `SAM 2` + 보수적 헤드리스 Gazebo 전체 E2E 검증 (`2026-12-30`)
+- **변경 내용**:
+  - `cobot2_perception/grasp_estimator_node.py` (`_build_segment_snapshot_msgs`): 스냅샷 `depth`가 비어 있거나 비압축 `32FC1`일 때 mm 단위 `16UC1`(`2 B/px`)로 직렬화해 2PC Action 전송량을 50% 절감 (`1280×720`: `4.6 MB → ~2.3 MB`, `640×480`: `2.15 MB → 1.50 MB`).
+  - `tests/test_segment_action.py`: `32FC1 → 16UC1` 변환 정밀도(`400 mm`) 및 바이트 수 절감 검증 추가.
+- **빌드·회귀 검증**:
+  - `colcon build --symlink-install --packages-select cobot2_perception`: 통과 (`2.10 s`)
+  - `pytest tests/test_segment_action.py tests/test_voice_audio.py tests/test_orchestrator_stage_a.py tests/test_canonical_closed_loop.py tests/test_pick_guards.py -v`: **`37 passed` (`23.47 s`)**
+- **2PC 분산 E2E 검증** (`ROS_DOMAIN_ID=44`, `rmw_fastrtps_cpp`, `SUBNET`, `remote_seg_fallback_local=false`, `remote_seg_timeout_s=4.0`):
+  - **GPU 호스트**(`192.168.219.107`, `RTX 5070`, `Isaac Sim` 병행 구동 중 `~98%` GPU / 잔여 VRAM 충분): `SegmentActionServerNode(backend=sam2, sam2.1_s.pt, cuda:0)` — 미사용 상시 카메라 구독 비활성화(`rgb_topic:=/unused/rgb` 등)
+  - **시뮬레이션 호스트**(`192.168.219.108`): 보수적 헤드리스 Gazebo(`cobot2_real_scan_conservative.sdf`, `floor_z=0.0295 m`, `zones_real.yaml`, `perception_mode=remote_seg`) + `orchestrator_stage_a.launch.py`
+  - **결과**: **`success=True`, `used_remote_segment_action=True`, `elapsed=51.75 s`**
+    - RGB 검출 `cup (411, 227)` → `/gaze/confirmed_pixel`(`in_view=true`) → `/voice/submit_utterance("이거 가져다 줘")` → `SegmentAtPixel.action`(`16UC1` 스냅샷, **로컬 폴백 없음**) → `pos=[0.3775, 0.083, 0.0975] m`, `W=53.6 mm`, `score=91.5`
+    - `APPROACH -> DESCEND -> GRASP -> LIFT(holding=True) -> TRANSPORT -> DELIVER(holding=True)` → `/cobot2/confirm_handover` → `RELEASE -> RETREAT -> IDLE(holding=False)` → `WATCHING_IDLE` 복귀
+- **실제 분산 E2E에서 추가 확인된 개선 사항**:
+  - `segment_action_server_node`가 스냅샷 우선 모드인데도 `/camera/color/image_raw`·`/camera/aligned_depth_to_color/image_raw`를 상시 구독하면 Gazebo 무압축 스트림이 Wi-Fi를 통해 GPU 호스트(`net.core.rmem_default=212 KB`)로 유입되어 Action RTT가 `0.18 s → 9.2~15.3 s`로 폭증함. → 향후 `subscribe_latest_topics`(기본 `false` 또는 필요 시 `true`) 파라미터화로 상시 구독을 기본 차단하고, GPU 호스트 `sysctl` UDP 수신 버퍼 상향을 병행 권장.
+  - *(투명성 명시: 이번 자동 E2E는 음성 노드 입력으로 `/voice/submit_utterance` CLI 서비스를 사용했으며, 실제 마이크 + Whisper STT 전사 경로는 직전 수동 테스트에서 별도 검증 완료.)*
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — Core 계층(`grasp_estimator_node.py`) 변경은 직렬화 경계 최적화에 한정.
+  2. **프로세스·제어권 경계**: 통과 — `home-pc`는 `SegmentAtPixel` Action 서버만 수행, 제어권은 `cobot2_control` 단일 유지.
+  3. **표준 인터페이스 계약**: 통과 — `remote_seg_fallback_local=false` 상태에서 정식 `SegmentAtPixel.action`만으로 `HANDOVER` 전체 사이클 완주.
+  4. **패키지·디렉터리 구조**: 통과 — E2E 스크립트·로그·산출물은 모두 미추적 `runs/unit8_full_2pc_sam2_e2e/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
+- **검증 근거**: `runs/unit8_full_2pc_sam2_e2e/{summary.json, camera_lookout_rgb.png, camera_gaze_target_mark.png, grasp_overlay_cup_handover.png}`.
+
+### Phase 1 — DoF 비의존 공통 인프라·버그 수정 (`2026-12-30`)
+- **목적**: 실기 `Before` 베이스라인(`docs/experiments/baseline_before_6dof/report.md`)에서 확인된 4-DoF/6-DoF/학습 기반 공통 결함 5건 해소.
+- **구현 내용**:
+  1. **HMI 목표 지점 경로 분리 (`cobot2_hmi/camera_panel.py`)**: 좌클릭(`click_mode="dest"`)·우클릭(`_on_right_click`) 모두 `_set_secondary_point()`로 통합해 `EstimateGrasp(SAM 2)` 대신 `/cobot2/query_point_3d` → `send_manual_target(slot="secondary", source="query_point_3d", width_mm=0.0)` 경로 사용.
+  2. **단발 세그 오버레이 발행 (`cobot2_perception/grasp_estimator_node.py`)**: `seg_overlay_topic`(기본 `/seg/overlay`) 및 `/compressed` 퍼블리셔 추가, 구독자가 있을 때만 `SegmentAtPixel` 응답 마스크를 스냅샷 RGB에 합성해 발행.
+  3. **로컬 지지면 추정 및 박스 충돌 방지 (`grasp_geometry.py`, `grasp_estimator_node.py`, `planners.py`)**:
+     - `estimate_local_support_z_m()`: 물체 주변 XY 링(`15~65 mm`) Z 히스토그램(`bin_m=6 mm`) 최빈 평면 중앙값으로 로컬 지지면을 추정해 반투명 뚜껑 하부 노이즈 및 가장자리 바닥 점군에 의한 높이 `H` 과대·과소 추정을 방지.
+     - `_backproject_roi_around_mask()`: `SegmentAtPixel` 스냅샷 깊이에서 마스크 주변 ROI를 `base_link` 점군으로 역투영해 `all_roi_base`로 전달.
+     - `compute_pick_plan()`: `support_z_mm = max(floor_z, spot[2] - height)`와 `top_z_mm = max(floor_z + height, spot[2])`를 반영해 받침대 위 물체의 `grip_z`·`above_z` 충돌 위험 제거.
+  4. **해제·복구 개방 폭 클램핑 (`cobot2_control/executor.py`)**: `_safe_release_width_mm()`로 실측 폭 기준 해제(`place_open`: `actual_w + 30 mm`, `recover_open`: `actual_w + 35 mm`, 상한 `MAX_WIDTH_MM`, 미측정 시 `MAX_WIDTH_MM` 폴백) 적용. `GRASP_MISSED`의 `missed_reopen`은 기존 Wave 1 계약(`>= 100 mm`) 유지.
+  5. **IK 도달 가능성 사전 검사 (`cobot2_control/m0609_arm.py`, `executor.py`, `fake_backends.py`)**: `M0609Arm.check_pose_reachable()`(`/dsr01/dsr_controller2/motion/ikin`, 후보 `sol_space=(2, 0)`)를 `APPROACH` 이전(`pick_above`, `pick_grip`)에 호출해 도달 불가 포즈를 `0 mm` 이동 상태에서 `UNREACHABLE_POSE`로 차단.
+- **검증 결과** (`ROS_DOMAIN_ID=99`, `LOCALHOST` 격리):
+  - `colcon build --symlink-install --packages-select cobot2_perception cobot2_control cobot2_hmi`: 통과.
+  - `pytest tests/test_phase1_infra.py tests/test_pick_guards.py tests/test_segment_action.py tests/test_wave1_tasks.py -k "not test_ros2_combined_mock_e2e_and_mcap_roundtrip" -v`: **`38 passed, 1 deselected` (`64.39 s`)**. *(참고: `test_ros2_combined_mock_e2e_and_mcap_roundtrip`은 기존 누락 모듈 `test_robot_tasks` import로 미실행.)*
+  - 실기 스냅샷(`bag/baseline_before_6dof/{01..04}`) 오프라인 Before/After 비교:
+    - `01_banana_on_box`: `support_z=81.82 mm` (링 `1,907` pts), **`H: 116.0 → 35.6 mm`**, **`plan grip_z: 70.5 → 92.0 mm`** (박스 상면 대비 `-11.3 mm` 침범 해소 → `+10.2 mm` 상방).
+    - `02_marker_on_floor` / `03_orange_on_floor_handover` / `04_hammer_next_to_driver`: 모두 `support_z=3.60 mm`(바닥), `grip_z=37.5 mm`로 기존 대비 변화 없음.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — 순수 기하(`grasp_geometry.py`), 계획(`planners.py`), ROS 2 노드/어댑터(`grasp_estimator_node.py`, `m0609_arm.py`), HMI(`camera_panel.py`) 경계 유지.
+  2. **프로세스·제어권 경계**: 통과 — IK 검사·해제 폭 제한 모두 `cobot2_control` 내부 수행, HMI는 `query_point_3d`·`manual_target` 클라이언트만 호출.
+  3. **표준 인터페이스 계약**: 통과 — 기존 `cobot2_msgs`(`QueryPoint3D`, `EstimateGrasp`, `SegmentAtPixel`) 및 공식 `/dsr01/dsr_controller2/motion/ikin`, `/seg/overlay` 토픽 사용.
+  4. **패키지·디렉터리 구조**: 통과 — 변경은 표준 ROS 2 패키지(`cobot2_perception`, `cobot2_control`, `cobot2_hmi`)와 `tests/test_phase1_infra.py`에 국한; 검증 산출물은 미추적 `runs/phase1_verify/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(이식성 검사 통과: `/home/`, `/dev/shm`, `subprocess`, `sys.path`, `exec`/`eval` 미포함.)*
+- **검증 근거**: `runs/phase1_verify/{before_metrics.json, after_metrics.json, 01_banana_on_box_after_support.png, 02_marker_on_floor_after_support.png, 03_orange_on_floor_handover_after_support.png, 04_hammer_next_to_driver_after_support.png}`.
+
+### Phase 1 보강 — HMI 홈/관찰 자세 분리 및 개발/테스트용 티칭 포즈 저장·이동 (`2026-12-30`)
+- **구현 내용**:
+  - `cobot2_hmi/taught_poses.py`: `rclpy`·GUI 비의존 순수 Python 유틸 (`HOME_JOINTS_DEG=(0,0,90,0,90,0)`, `TaughtPose`, XDG 설정 경로 `~/.config/cobot2/taught_poses.json` 기반 CRUD + 원자적 쓰기 + 손상 JSON 복원).
+  - `cobot2_hmi/ros_bridge.py`: 기존 `ManualMove.action`(`command_type="move_joints"`)용 타입 지정 메서드 `send_move_joints()` 추가 (`joint_speed_deg_s=None` 시 `0.0` 전달로 서버 Dynamic Parameter 단일 진실 공급원 유지).
+  - `cobot2_hmi/manual_panel.py`: 기존 `"홈/관찰 자세"` 단일 버튼을 `관찰 자세 (LOOKOUT)`과 `홈 자세 [0,0,90,0,90,0]`으로 분리하고, 개발/테스트용 티칭 포즈 저장·선택·이동(`MoveJ`/`MoveL`)·삭제 UI 추가.
+- **검증 결과**: `colcon build --symlink-install --packages-select cobot2_hmi` 통과 (`2.36 s`), `pytest tests/test_phase1_infra.py -v` **`6 passed` (`7.00 s`)**.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — `taught_poses.py` 순수 Python 분리, ROS 통신은 `ros_bridge.py`에만 집중.
+  2. **프로세스·제어권 경계**: 통과 — 로봇 이동은 모두 기존 `ManualMove` Action 경유.
+  3. **표준 인터페이스 계약**: 통과 — 신규 JSON 토픽 없이 기존 `ManualMove(command_type="move_joints" | "move_pose" | "lookout")` 재사용.
+  4. **패키지·디렉터리 구조**: 통과 — 사용자 저장 티칭 포즈는 XDG 설정 경로에 분리해 저장소 작업 트리 비오염.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(이식성 검사 통과.)*

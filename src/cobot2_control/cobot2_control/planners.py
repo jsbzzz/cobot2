@@ -199,7 +199,9 @@ def compute_pick_plan(
 
     bounds = constraints.workspace_bounds or zone_config.bounds
     x, y = float(spot[0]), float(spot[1])
-    grip_z = max(floor_z + tip_above_table, bounds.min_z_mm)
+    # 박스·받침대 위 물체(`spot[2] - height > floor_z`)의 충돌을 막기 위해 지지면 기준 높이를 반영
+    support_z_mm = max(floor_z, float(spot[2]) - height)
+    grip_z = max(support_z_mm + tip_above_table, bounds.min_z_mm)
 
     # 실행 시점 다양화(Jitter / DART 복구 궤적): 사후 노이즈 대신 실제 실행 웨이포인트에 적용
     clearance = float(constraints.approach_clearance_mm)
@@ -216,7 +218,8 @@ def compute_pick_plan(
             dart_dx = rng.uniform(-jitter.dart_offset_xy_mm, jitter.dart_offset_xy_mm)
             dart_dy = rng.uniform(-jitter.dart_offset_xy_mm, jitter.dart_offset_xy_mm)
 
-    above_z = min(floor_z + height + clearance, bounds.max_z_mm)
+    top_z_mm = max(floor_z + height, float(spot[2]))
+    above_z = min(top_z_mm + clearance, bounds.max_z_mm)
     lift_z = min(max(grip_z + float(constraints.lift_mm), above_z), bounds.max_z_mm)
     travel_z = min(max(float(cur_pose[2]), above_z), bounds.max_z_mm)
 
@@ -247,7 +250,7 @@ def compute_pick_plan(
     pre_xyz = grip_xyz - eff_appr_dist * approach_axis
     # 수직 상방 접근일 때는 물체 상면 + clearance 이상을 보장해 손가락 끝 충돌 방지
     if float(approach_axis[2]) < -0.7:
-        pre_xyz[2] = max(float(pre_xyz[2]), floor_z + height + min(clearance, 100.0))
+        pre_xyz[2] = max(float(pre_xyz[2]), top_z_mm + min(clearance, 100.0))
     pre_xyz[0] = max(bounds.area_x_mm[0] + 5.0, min(bounds.area_x_mm[1] - 5.0, float(pre_xyz[0])))
     pre_xyz[1] = max(bounds.area_y_mm[0] + 5.0, min(bounds.area_y_mm[1] - 5.0, float(pre_xyz[1])))
     pre_xyz[2] = max(bounds.min_z_mm, min(bounds.max_z_mm, float(pre_xyz[2])))

@@ -322,6 +322,10 @@ class M0609Arm:
                 "dsr_msgs2를 찾을 수 없습니다. "
                 "브링업 워크스페이스(예: source ~/cobot2_ws/install/setup.bash)를 먼저 source하세요."
             ) from exc
+        try:
+            from dsr_msgs2.srv import Ikin
+        except ImportError:
+            Ikin = None
 
         self._rclpy = rclpy
         self.node = node
@@ -346,6 +350,8 @@ class M0609Arm:
             "move_joint": (MoveJoint, "motion/move_joint"),
             "move_stop": (MoveStop, "motion/move_stop"),
         }
+        if Ikin is not None:
+            self._srv_types["ikin"] = (Ikin, "motion/ikin")
         client_kwargs = {}
         if callback_group is not None:
             client_kwargs["callback_group"] = callback_group
@@ -607,6 +613,40 @@ class M0609Arm:
     def check_motion(self, timeout: float = 3.0) -> int:
         self._note_fallback("check_motion")
         return int(self._call_service("check_motion", timeout=timeout).status)
+
+    def check_pose_reachable(
+        self,
+        pose_mm_deg: Sequence[float],
+        *,
+        ref: int = 0,
+        sol_space_candidates: Sequence[int] = (2, 0),
+        timeout: float = 1.0,
+    ) -> Tuple[bool, str]:
+        """`/dsr01/dsr_controller2/motion/ikin`으로 목표 포즈의 IK 도달 가능성을 사전 확인합니다.
+
+        서비스/메시지가 없는 환경에서는 동작을 막지 않고 `(True, "ikin_unavailable")`로 반환하며,
+        DRCF가 후보 해공간에서 모두 `success=False`를 반환할 때만 `(False, "ikin_failed")`로 차단합니다.
+        """
+        client = self._clients.get("ikin")
+        if client is None:
+            return True, "ikin_unavailable"
+        try:
+            if not client.wait_for_service(timeout_sec=min(0.5, float(timeout))):
+                return True, "ikin_unavailable"
+            pos = [float(v) for v in pose_mm_deg[:6]]
+            for ss in sol_space_candidates:
+                res = self._call_service(
+                    "ikin",
+                    timeout=float(timeout),
+                    pos=pos,
+                    sol_space=int(ss),
+                    ref=int(ref),
+                )
+                if bool(res.success):
+                    return True, f"reachable(sol_space={int(ss)})"
+            return False, f"ikin_failed(sol_spaces={list(sol_space_candidates)})"
+        except Exception as exc:
+            return True, f"ikin_error:{type(exc).__name__}"
 
     def is_motion_busy(self) -> bool:
         """현재 로봇이 이동 중인지 확인합니다 (`/rt_topic/robot_state==MOVING`·`actual_tcp_velocity` 우선, 미수신 시 폴백)."""
