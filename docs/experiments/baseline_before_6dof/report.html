@@ -124,13 +124,17 @@
     }
     figure {
       margin: 0;
-      background: #0d1117;
+      display: flex;
+      flex-direction: column;
+      background: #f6f8fa;
       border: 1px solid var(--line);
       border-radius: 8px;
       overflow: hidden;
     }
     figure img { display: block; width: 100%; height: auto; }
+    figure.wide-gif { margin-bottom: 12px; }
     figcaption {
+      margin-top: auto;
       padding: 6px 10px;
       background: #f6f8fa;
       color: var(--muted);
@@ -277,10 +281,14 @@
           <figcaption>D435i 파지 오버레이 (1280×720 원본) — Yaw=-79°, W=16.6 mm, H=116.0 mm</figcaption>
         </figure>
         <figure>
-          <img src="assets/01_banana_on_box_sync.gif" alt="01_banana_on_box sync gif">
-          <figcaption>동기 시퀀스 GIF (좌: D435i 오버레이 / 우: Decxin 외부 시점, 768px 64색 최적화)</figcaption>
+          <img src="assets/01_banana_on_box_ext_target.png" alt="01_banana_on_box external view">
+          <figcaption>Decxin 외부 시점 (타깃 시점 원본) — 박스 위 바나나 거리 및 자세</figcaption>
         </figure>
       </div>
+      <figure class="wide-gif">
+        <img src="assets/01_banana_on_box_sync.gif" alt="01_banana_on_box sync gif">
+        <figcaption>동기 시퀀스 GIF (좌: D435i 오버레이 / 우: Decxin 외부 시점, 전체 폭)</figcaption>
+      </figure>
       <p>파지 위치·회전은 바나나 중앙에 정합되었으나 <code>r=639.9 mm</code> 원거리 수직 하향 자세(<code>Ry=180°</code>)의 관절/IK 한계로 <code>APPROACH</code>에서 정지했다. 또한 단일 <code>floor_z_m=0.0036</code> 차감으로 인해 수납박스 위 물체 높이가 <code>H=116.0 mm</code>로 과대 계산되었다.</p>
     </section>
 
@@ -295,10 +303,14 @@
           <figcaption>D435i 파지 오버레이 — 실측 17.5 mm vs 추정 17.1~17.6 mm (DEST 스냅 결함 관측)</figcaption>
         </figure>
         <figure>
-          <img src="assets/02_marker_on_floor_sync.gif" alt="02_marker_on_floor sync gif">
-          <figcaption>동기 시퀀스 GIF — 배치 완료 후 MAX_WIDTH_MM 최대 개방 동작 확인</figcaption>
+          <img src="assets/02_marker_on_floor_ext_target.png" alt="02_marker_on_floor external view">
+          <figcaption>Decxin 외부 시점 (타깃 시점 원본) — 바닥 보드마커 배치</figcaption>
         </figure>
       </div>
+      <figure class="wide-gif">
+        <img src="assets/02_marker_on_floor_sync.gif" alt="02_marker_on_floor sync gif">
+        <figcaption>동기 시퀀스 GIF — 배치 완료 후 MAX_WIDTH_MM 최대 개방 동작 확인 (전체 폭)</figcaption>
+      </figure>
       <p>얇은 원통 물체는 측면 가림이 작아 실측 대비 <code>±0.4 mm</code>로 정밀했다. 단, HMI 좌/우클릭 모두 <code>EstimateGrasp(role="secondary", mode="click")</code>로 <code>SAM 2</code>를 호출해 <code>DEST place_spot</code>이 인접 드라이버 손잡이에 스냅되는 결함이 확인되었고, 배치 해제 시 <code>executor.py</code>의 <code>MAX_WIDTH_MM</code> 고정으로 그리퍼가 최대 개방되었다.</p>
     </section>
 
@@ -313,10 +325,14 @@
           <figcaption>D435i 파지 오버레이 (2차 클릭) — 실측 75.0 mm vs 추정 67.1 mm, 최소 개방 89 mm</figcaption>
         </figure>
         <figure>
-          <img src="assets/03_orange_on_floor_handover_sync.gif" alt="03_orange_on_floor_handover sync gif">
-          <figcaption>동기 시퀀스 GIF — HANDOVER 전달 및 수령 해제 시퀀스</figcaption>
+          <img src="assets/03_orange_on_floor_handover_ext_target.png" alt="03_orange_on_floor_handover external view">
+          <figcaption>Decxin 외부 시점 (타깃 시점 원본) — 바닥 오렌지 위치</figcaption>
         </figure>
       </div>
+      <figure class="wide-gif">
+        <img src="assets/03_orange_on_floor_handover_sync.gif" alt="03_orange_on_floor_handover sync gif">
+        <figcaption>동기 시퀀스 GIF — HANDOVER 전달 및 수령 해제 시퀀스 (전체 폭)</figcaption>
+      </figure>
       <p>1차 클릭이 잎 영역에 닿아 <code>W=6.0 mm</code>로 세부 부품만 분리되었다. 몸통 2차 클릭에서는 2.5D 자기 가림과 마스크 침식으로 <code>W=67.1 mm</code>(<code>-10.5%</code>)로 추정되었으나 양측 여유(<code>11 mm × 2</code>)가 더해져 정상 전달되었다.</p>
     </section>
 
@@ -331,10 +347,14 @@
           <figcaption>D435i 파지 오버레이 — 드라이버와 맞닿은 해머 자루 분리 (W=15.5~17.2 mm)</figcaption>
         </figure>
         <figure>
-          <img src="assets/04_hammer_next_to_driver_sync.gif" alt="04_hammer_next_to_driver sync gif">
-          <figcaption>동기 시퀀스 GIF — 인접 공구 간섭 없는 파지·이송·해제</figcaption>
+          <img src="assets/04_hammer_next_to_driver_ext_target.png" alt="04_hammer_next_to_driver external view">
+          <figcaption>Decxin 외부 시점 (타깃 시점 원본) — 인접 공구 배치</figcaption>
         </figure>
       </div>
+      <figure class="wide-gif">
+        <img src="assets/04_hammer_next_to_driver_sync.gif" alt="04_hammer_next_to_driver sync gif">
+        <figcaption>동기 시퀀스 GIF — 인접 공구 간섭 없는 파지·이송·해제 (전체 폭)</figcaption>
+      </figure>
       <p>해머 손잡이 끝이 드라이버와 맞닿아 있었으나 <code>SAM 2</code> + <code>local_antipodal</code>이 자루와 헤드(<code>26.0~26.9 mm</code>)를 안정적으로 분리해 전체 태스크를 완주했다. 최대 외력 <code>20.55 N</code>은 안전 상한(<code>20.0 N</code>) 경계에 근접했다.</p>
     </section>
 
