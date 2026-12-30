@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from lerobot.policies.act.modeling_act import ACTPolicy
+from lerobot.policies.act.modeling_act import ACTPolicy, ACTTemporalEnsembler
 from lerobot.policies.factory import make_pre_post_processors
 
 
@@ -48,6 +48,7 @@ def main() -> int:
     if args.temporal_ensemble_coeff is not None:
         policy.config.temporal_ensemble_coeff = float(args.temporal_ensemble_coeff)
         policy.config.n_action_steps = 1
+        policy.temporal_ensembler = ACTTemporalEnsembler(policy.config.temporal_ensemble_coeff, policy.config.chunk_size)
         policy.reset()
     policy.to(args.device)
     policy.eval()

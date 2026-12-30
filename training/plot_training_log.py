@@ -13,7 +13,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 _LINE_RE = re.compile(
-    r"step:(\d+[KMB]?)\s+smpl:(\S+)\s+ep:(\S+)\s+epch:([\d.]+)\s+loss:([\d.eE+-]+)\s+grdn:([\d.eE+-]+)\s+lr:([\d.eE+-]+)\s+upd_s:([\d.eE+-]+)\s+data_s:([\d.eE+-]+)"
+    r"step:(\d+(?:\.\d+)?[KMB]?)\s+smpl:(\S+)\s+ep:(\S+)\s+epch:([\d.]+)\s+loss:([\d.eE+-]+)\s+grdn:([\d.eE+-]+)\s+lr:([\d.eE+-]+)"
+    r"(?:.*?data_s:([\d.eE+-]+))?(?:.*?updt?_s:([\d.eE+-]+))?(?:.*?l1_loss:([\d.eE+-]+))?(?:.*?kld_loss:([\d.eE+-]+))?"
 )
 
 
@@ -43,14 +44,16 @@ def main() -> int:
             "loss": float(m.group(5)),
             "grad_norm": float(m.group(6)),
             "lr": float(m.group(7)),
-            "upd_s": float(m.group(8)),
-            "data_s": float(m.group(9)),
+            "data_s": float(m.group(8)) if m.group(8) else 0.0,
+            "upd_s": float(m.group(9)) if m.group(9) else 0.0,
+            "l1_loss": float(m.group(10)) if m.group(10) else None,
+            "kld_loss": float(m.group(11)) if m.group(11) else None,
         })
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = args.out_dir / "training_metrics.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["step", "samples", "episodes", "epoch", "loss", "grad_norm", "lr", "upd_s", "data_s"])
+        w = csv.DictWriter(f, fieldnames=["step", "samples", "episodes", "epoch", "loss", "grad_norm", "lr", "data_s", "upd_s", "l1_loss", "kld_loss"])
         w.writeheader()
         w.writerows(rows)
 
