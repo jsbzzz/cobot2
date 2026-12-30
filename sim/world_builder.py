@@ -340,8 +340,21 @@ def build_tabletop_world(
     phys_scene.CreateGravityDirectionAttr().Set(Gf.Vec3f(0.0, 0.0, -1.0))
     phys_scene.CreateGravityMagnitudeAttr().Set(9.81)
 
-    grip_mat = _create_physics_material(stage, "/World/Materials/GripFriction", 1.2, 1.0, 0.0)
-    floor_mat = _create_physics_material(stage, "/World/Materials/FloorFriction", 0.65, 0.55, 0.0)
+    from sim.sim_calibration import resolve_physics_material_params
+
+    phys_params = resolve_physics_material_params(robot_cfg, scene_cfg)
+    grip_mat = _create_physics_material(
+        stage, "/World/Materials/GripFriction", phys_params.grip_static_mu, phys_params.grip_dynamic_mu, 0.0
+    )
+    floor_mat = _create_physics_material(
+        stage, "/World/Materials/FloorFriction", phys_params.floor_static_mu, phys_params.floor_dynamic_mu, 0.0
+    )
+    print(
+        f"[INFO] Physics materials ({phys_params.source}): "
+        f"floor=({phys_params.floor_static_mu:.3f}, {phys_params.floor_dynamic_mu:.3f}) "
+        f"grip=({phys_params.grip_static_mu:.3f}, {phys_params.grip_dynamic_mu:.3f})",
+        flush=True,
+    )
 
     # Lighting
     light_cfg = scene_cfg.get("lighting", {})

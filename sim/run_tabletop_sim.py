@@ -55,6 +55,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--urdf", type=Path, default=DEFAULT_URDF)
     parser.add_argument("--pose", default="", help="Override scene robot_pose_preset")
     parser.add_argument("--duration", type=float, default=0.0, help="Seconds to run (0 = until killed)")
+    parser.add_argument(
+        "--arm-delay-s",
+        type=float,
+        default=-1.0,
+        help="Arm command transport delay [s] (<0 auto-loads robot.arm_dynamics.cmd_to_actual_lag_s, else 0.0).",
+    )
+    parser.add_argument(
+        "--ft-noise",
+        action="store_true",
+        help="Inject stationary Gaussian F/T noise from robot_cfg.ft_sensor.hf_noise_std_n onto /sim/wrist_wrench.",
+    )
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True)
     return parser.parse_args()
 
@@ -419,10 +430,25 @@ def main() -> int:
 
     obj_prims, default_obj_poses = init_rigid_objects()
 
+    from sim.sim_calibration import (
+        CommandDelayBuffer,
+        compute_arm_delay_ticks,
+        resolve_arm_delay_seconds,
+    )
+
+    sim_hz_nominal = 60.0
+    arm_delay_s = resolve_arm_delay_seconds(robot_cfg, cli_override_s=args.arm_delay_s)
+    arm_delay_ticks = compute_arm_delay_ticks(arm_delay_s, sim_hz_nominal)
+    arm_delay_buf = CommandDelayBuffer(arm_delay_ticks, init_q_rad)
+    ft_noise_cfg = (robot_cfg.get("ft_sensor") or {}).get("hf_noise_std_n", [0.0, 0.0, 0.0])
+    ft_noise_std = np.asarray(ft_noise_cfg[:3], dtype=np.float64) if args.ft_noise else np.zeros(3, dtype=np.float64)
+    ft_rng = np.random.default_rng(42)
+
     print(
         f"[INFO] SIM_READY scene={scene_cfg['scene']['name']} pose={preset_name} "
         f"floor_z={world['floor_z_m']:.3f}m objects={list(world['object_paths'].keys())} "
-        f"switches={list(world['switch_buttons'].keys())} control=SingleArticulation",
+        f"switches={list(world['switch_buttons'].keys())} control=SingleArticulation "
+        f"arm_delay={arm_delay_s*1000:.0f}ms({arm_delay_ticks}ticks) ft_noise={bool(args.ft_noise)}",
         flush=True,
     )
 
@@ -457,6 +483,7 @@ def main() -> int:
             obj_prims, default_obj_poses = init_rigid_objects()
             bridge.reset_controller_buffer()
             cmd_q_rad = init_q_rad.copy()
+            arm_delay_buf.reset(init_q_rad)
             bridge.accept_commands = True
             needs_reinit = False
             print("[INFO] SIM_REBOOT_READY", flush=True)
@@ -504,6 +531,7 @@ def main() -> int:
             bridge.rg2_target_rad = target_rg2_rad.copy()
             bridge.rg2_dirty = False
             cmd_q_rad = target_arm_rad.copy()
+            arm_delay_buf.reset(target_arm_rad)
 
             # Reset dynamic object poses via SingleRigidPrim (never mutating USD during play)
             obj_overrides = req.get("objects", {})
@@ -575,14 +603,15 @@ def main() -> int:
             })))
             continue
 
-        # Apply arm targets via PhysX runtime ArticulationAction
-        delta = bridge.arm_target_rad - cmd_q_rad
+        # Apply arm targets via optional calibrated transport delay buffer + PhysX ArticulationAction
+        delayed_arm_target = arm_delay_buf.push_and_pop(bridge.arm_target_rad)
+        delta = delayed_arm_target - cmd_q_rad
         max_d = float(np.max(np.abs(delta)))
         if max_d > 1e-4:
             if max_d > max_step_rad:
                 cmd_q_rad = cmd_q_rad + delta * (max_step_rad / max_d)
             else:
-                cmd_q_rad = bridge.arm_target_rad.copy()
+                cmd_q_rad = delayed_arm_target.copy()
             articulation.apply_action(
                 ArticulationAction(joint_positions=cmd_q_rad, joint_indices=arm_indices)
             )
@@ -627,7 +656,9 @@ def main() -> int:
             ws.header.stamp = stamp
             ws.header.frame_id = wrist_frame_id
             if wrench_buf:
-                f = np.median(np.stack(list(wrench_buf), axis=0), axis=0)
+                f = np.median(np.stack(list(wrench_buf), axis=0), axis=0).copy()
+                if args.ft_noise:
+                    f[:3] += ft_rng.normal(0.0, ft_noise_std)
                 ws.wrench.force.x = float(f[0])
                 ws.wrench.force.y = float(f[1])
                 ws.wrench.force.z = float(f[2])

@@ -10,7 +10,7 @@ robot:
   name: m0609_rg2_d435i_real
   urdf_xacro_package: m0609_rg2_bringup
   urdf_xacro_relpath: xacro/my_m0609_rg2_camera.urdf.xacro
-  generated_usd_relpath: assets/m0609_rg2_d435i.usd
+  generated_usd_relpath: assets/m0609_rg2_d435i_real_cal.usd
   base_frame: base_link
   tool_frame: tool0
   tcp_name: GripperDA_v2
