@@ -393,8 +393,7 @@ class CameraGraspPanel(ttk.LabelFrame):
         label = self.ent_label.get().strip() or "object"
 
         if mode == "dest":
-            self.bridge.send_grasp_click(u1, v1, slot="secondary", label=label, pin_click_center=True)
-            self.bridge.log("PERCEPT", f"2차/목표 지점 클릭 요청: raw=({u1}, {v1})")
+            self._set_secondary_point(u1, v1, label=label if label != "object" else "place_spot")
             return
 
         if mode == "move_above":
@@ -448,10 +447,37 @@ class CameraGraspPanel(ttk.LabelFrame):
         else:
             self.bridge.log("PERCEPT", f"파지점 클릭 요청: raw=({u1},{v1}) label='{label}'")
 
+    def _set_secondary_point(self, u: int, v: int, *, label: str = "place_spot") -> None:
+        """2차/목표 지점을 SAM/파지 추정 없이 단일 픽셀 3D 역투영으로 직접 지정합니다."""
+        self.bridge.log("PERCEPT", f"2차/목표 지점 3D 역투영 요청: raw=({u}, {v}) label='{label}'")
+
+        def _on_pt(res: Pixel3DResult) -> None:
+            if not res.ok or res.base_mm is None:
+                self.bridge.log("ERROR", f"2차/목표 지점({u},{v}) 3D 깊이 역투영 실패")
+                return
+            tgt = GraspTarget(
+                grasp_ok=True,
+                name=label or "place_spot",
+                stamp=time.time(),
+                base_mm=list(res.base_mm),
+                width_mm=0.0,
+                height_mm=0.0,
+                angle_deg=0.0,
+                side_mm=0.0,
+                score=100.0,
+                source="query_point_3d",
+            )
+            self.bridge.send_manual_target(tgt, slot="secondary")
+            self.bridge.log(
+                "PERCEPT",
+                f"2차/목표 지점 등록 완료: {tgt.name} base={list(res.base_mm)} (query_point_3d)",
+            )
+
+        self.bridge.query_pixel_3d(u, v, _on_pt)
+
     def _on_right_click(self, ev) -> None:
         u, v = self._canvas_to_raw_uv(ev.x, ev.y)
-        self.bridge.send_grasp_click(u, v, slot="secondary", label="place_spot", pin_click_center=True)
-        self.bridge.log("PERCEPT", f"우클릭 2차/목표 지점 요청: raw=({u}, {v})")
+        self._set_secondary_point(u, v, label="place_spot")
 
     def _load_current_target(self) -> None:
         with self.bridge.lock:

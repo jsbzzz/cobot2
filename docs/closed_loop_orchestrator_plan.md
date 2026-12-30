@@ -255,3 +255,41 @@
   4. **패키지·디렉터리 구조**: 통과 — E2E 스크립트·로그·산출물은 모두 미추적 `runs/unit8_full_2pc_sam2_e2e/`에 보존.
   5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건.
 - **검증 근거**: `runs/unit8_full_2pc_sam2_e2e/{summary.json, camera_lookout_rgb.png, camera_gaze_target_mark.png, grasp_overlay_cup_handover.png}`.
+
+### Phase 1 — DoF 비의존 공통 인프라·버그 수정 (`2026-12-30`)
+- **목적**: 실기 `Before` 베이스라인(`docs/experiments/baseline_before_6dof/report.md`)에서 확인된 4-DoF/6-DoF/학습 기반 공통 결함 5건 해소.
+- **구현 내용**:
+  1. **HMI 목표 지점 경로 분리 (`cobot2_hmi/camera_panel.py`)**: 좌클릭(`click_mode="dest"`)·우클릭(`_on_right_click`) 모두 `_set_secondary_point()`로 통합해 `EstimateGrasp(SAM 2)` 대신 `/cobot2/query_point_3d` → `send_manual_target(slot="secondary", source="query_point_3d", width_mm=0.0)` 경로 사용.
+  2. **단발 세그 오버레이 발행 (`cobot2_perception/grasp_estimator_node.py`)**: `seg_overlay_topic`(기본 `/seg/overlay`) 및 `/compressed` 퍼블리셔 추가, 구독자가 있을 때만 `SegmentAtPixel` 응답 마스크를 스냅샷 RGB에 합성해 발행.
+  3. **로컬 지지면 추정 및 박스 충돌 방지 (`grasp_geometry.py`, `grasp_estimator_node.py`, `planners.py`)**:
+     - `estimate_local_support_z_m()`: 물체 주변 XY 링(`15~65 mm`) Z 히스토그램(`bin_m=6 mm`) 최빈 평면 중앙값으로 로컬 지지면을 추정해 반투명 뚜껑 하부 노이즈 및 가장자리 바닥 점군에 의한 높이 `H` 과대·과소 추정을 방지.
+     - `_backproject_roi_around_mask()`: `SegmentAtPixel` 스냅샷 깊이에서 마스크 주변 ROI를 `base_link` 점군으로 역투영해 `all_roi_base`로 전달.
+     - `compute_pick_plan()`: `support_z_mm = max(floor_z, spot[2] - height)`와 `top_z_mm = max(floor_z + height, spot[2])`를 반영해 받침대 위 물체의 `grip_z`·`above_z` 충돌 위험 제거.
+  4. **해제·복구 개방 폭 클램핑 (`cobot2_control/executor.py`)**: `_safe_release_width_mm()`로 실측 폭 기준 해제(`place_open`: `actual_w + 30 mm`, `recover_open`: `actual_w + 35 mm`, 상한 `MAX_WIDTH_MM`, 미측정 시 `MAX_WIDTH_MM` 폴백) 적용. `GRASP_MISSED`의 `missed_reopen`은 기존 Wave 1 계약(`>= 100 mm`) 유지.
+  5. **IK 도달 가능성 사전 검사 (`cobot2_control/m0609_arm.py`, `executor.py`, `fake_backends.py`)**: `M0609Arm.check_pose_reachable()`(`/dsr01/dsr_controller2/motion/ikin`, 후보 `sol_space=(2, 0)`)를 `APPROACH` 이전(`pick_above`, `pick_grip`)에 호출해 도달 불가 포즈를 `0 mm` 이동 상태에서 `UNREACHABLE_POSE`로 차단.
+- **검증 결과** (`ROS_DOMAIN_ID=99`, `LOCALHOST` 격리):
+  - `colcon build --symlink-install --packages-select cobot2_perception cobot2_control cobot2_hmi`: 통과.
+  - `pytest tests/test_phase1_infra.py tests/test_pick_guards.py tests/test_segment_action.py tests/test_wave1_tasks.py -k "not test_ros2_combined_mock_e2e_and_mcap_roundtrip" -v`: **`38 passed, 1 deselected` (`64.39 s`)**. *(참고: `test_ros2_combined_mock_e2e_and_mcap_roundtrip`은 기존 누락 모듈 `test_robot_tasks` import로 미실행.)*
+  - 실기 스냅샷(`bag/baseline_before_6dof/{01..04}`) 오프라인 Before/After 비교:
+    - `01_banana_on_box`: `support_z=81.82 mm` (링 `1,907` pts), **`H: 116.0 → 35.6 mm`**, **`plan grip_z: 70.5 → 92.0 mm`** (박스 상면 대비 `-11.3 mm` 침범 해소 → `+10.2 mm` 상방).
+    - `02_marker_on_floor` / `03_orange_on_floor_handover` / `04_hammer_next_to_driver`: 모두 `support_z=3.60 mm`(바닥), `grip_z=37.5 mm`로 기존 대비 변화 없음.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — 순수 기하(`grasp_geometry.py`), 계획(`planners.py`), ROS 2 노드/어댑터(`grasp_estimator_node.py`, `m0609_arm.py`), HMI(`camera_panel.py`) 경계 유지.
+  2. **프로세스·제어권 경계**: 통과 — IK 검사·해제 폭 제한 모두 `cobot2_control` 내부 수행, HMI는 `query_point_3d`·`manual_target` 클라이언트만 호출.
+  3. **표준 인터페이스 계약**: 통과 — 기존 `cobot2_msgs`(`QueryPoint3D`, `EstimateGrasp`, `SegmentAtPixel`) 및 공식 `/dsr01/dsr_controller2/motion/ikin`, `/seg/overlay` 토픽 사용.
+  4. **패키지·디렉터리 구조**: 통과 — 변경은 표준 ROS 2 패키지(`cobot2_perception`, `cobot2_control`, `cobot2_hmi`)와 `tests/test_phase1_infra.py`에 국한; 검증 산출물은 미추적 `runs/phase1_verify/`에 보존.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(이식성 검사 통과: `/home/`, `/dev/shm`, `subprocess`, `sys.path`, `exec`/`eval` 미포함.)*
+- **검증 근거**: `runs/phase1_verify/{before_metrics.json, after_metrics.json, 01_banana_on_box_after_support.png, 02_marker_on_floor_after_support.png, 03_orange_on_floor_handover_after_support.png, 04_hammer_next_to_driver_after_support.png}`.
+
+### Phase 1 보강 — HMI 홈/관찰 자세 분리 및 개발/테스트용 티칭 포즈 저장·이동 (`2026-12-30`)
+- **구현 내용**:
+  - `cobot2_hmi/taught_poses.py`: `rclpy`·GUI 비의존 순수 Python 유틸 (`HOME_JOINTS_DEG=(0,0,90,0,90,0)`, `TaughtPose`, XDG 설정 경로 `~/.config/cobot2/taught_poses.json` 기반 CRUD + 원자적 쓰기 + 손상 JSON 복원).
+  - `cobot2_hmi/ros_bridge.py`: 기존 `ManualMove.action`(`command_type="move_joints"`)용 타입 지정 메서드 `send_move_joints()` 추가 (`joint_speed_deg_s=None` 시 `0.0` 전달로 서버 Dynamic Parameter 단일 진실 공급원 유지).
+  - `cobot2_hmi/manual_panel.py`: 기존 `"홈/관찰 자세"` 단일 버튼을 `관찰 자세 (LOOKOUT)`과 `홈 자세 [0,0,90,0,90,0]`으로 분리하고, 개발/테스트용 티칭 포즈 저장·선택·이동(`MoveJ`/`MoveL`)·삭제 UI 추가.
+- **검증 결과**: `colcon build --symlink-install --packages-select cobot2_hmi` 통과 (`2.36 s`), `pytest tests/test_phase1_infra.py -v` **`6 passed` (`7.00 s`)**.
+- **5대 항목 점검 결과**:
+  1. **계층 분리**: 통과 — `taught_poses.py` 순수 Python 분리, ROS 통신은 `ros_bridge.py`에만 집중.
+  2. **프로세스·제어권 경계**: 통과 — 로봇 이동은 모두 기존 `ManualMove` Action 경유.
+  3. **표준 인터페이스 계약**: 통과 — 신규 JSON 토픽 없이 기존 `ManualMove(command_type="move_joints" | "move_pose" | "lookout")` 재사용.
+  4. **패키지·디렉터리 구조**: 통과 — 사용자 저장 티칭 포즈는 XDG 설정 경로에 분리해 저장소 작업 트리 비오염.
+  5. **신규 기술 부채 (`Zero-New-Debt`)**: `0`건. *(이식성 검사 통과.)*

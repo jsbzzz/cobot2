@@ -182,6 +182,16 @@ class TaskExecutor:
         if ctx.recorder is not None:
             ctx.recorder.record_task_event(ev.to_dict())
 
+    def _safe_release_width_mm(self, margin_mm: float = 30.0) -> float:
+        """현재 실측 파지 폭 기준으로 안전 해제 개방 폭을 산출합니다 (측정 불가 시 MAX_WIDTH_MM)."""
+        try:
+            cur_w = self.gripper.get_width_mm()
+        except Exception:
+            cur_w = None
+        if cur_w is not None and float(cur_w) > 0.5:
+            return min(float(MAX_WIDTH_MM), float(cur_w) + float(margin_mm))
+        return float(MAX_WIDTH_MM)
+
     def _safe_stop_arm(self) -> None:
         try:
             self.arm.stop(stop_mode=2, timeout=2.0)
@@ -547,6 +557,18 @@ class TaskExecutor:
         )
         ctx.tip_above_table_mm = float(plan["tip_above_table_mm"])
 
+        # 0) APPROACH 이동 전 IK 도달 가능성 사전 확인 (0 mm 이동 상태에서 UNREACHABLE_POSE 차단)
+        ik_checker = getattr(self.arm, "check_pose_reachable", None)
+        if callable(ik_checker):
+            for lbl, pose in (("pick_above", plan["above"]), ("pick_grip", plan["grip"])):
+                ok_ik, ik_reason = ik_checker(pose, ref=0)
+                if not ok_ik:
+                    raise TaskExecutionError(
+                        "UNREACHABLE_POSE",
+                        f"{lbl} 목표 포즈에 도달할 수 없습니다 ({ik_reason}) | "
+                        f"xyz={[round(float(v), 1) for v in pose[:3]]}",
+                    )
+
         # 1) 좁은 그리퍼 폭으로 Transit 준비 (넓게 벌린 채 이동 금지 -> 스윕 볼륨 최소화)
         transit_w = float(plan["transit_width_mm"])
         cur_grip_w = None
@@ -881,16 +903,17 @@ class TaskExecutor:
         ctx.step_history.append(descend_outcome)
 
         # 3) 그리퍼 해제
+        release_w = self._safe_release_width_mm(margin_mm=30.0)
         self._emit_event(
             ctx,
             TaskPhase.RELEASE,
             f"{step_prefix}_release",
-            {"descend_terminated_by": descend_outcome.terminated_by},
+            {"descend_terminated_by": descend_outcome.terminated_by, "release_width_mm": round(release_w, 1)},
         )
         ctx.step_history.append(
             self.execute_grip_step(
                 GripStep(
-                    width_mm=MAX_WIDTH_MM,
+                    width_mm=release_w,
                     force_n=ctx.constraints.grip_force_n,
                     expect_object=None,
                     label=f"{step_prefix}_open",
@@ -1198,9 +1221,10 @@ class TaskExecutor:
         )
         try:
             self._emit_event(ctx, TaskPhase.RECOVER, "recover_release_start")
+            recover_w = self._safe_release_width_mm(margin_mm=35.0)
             ctx.step_history.append(
                 self.execute_grip_step(
-                    GripStep(width_mm=MAX_WIDTH_MM, force_n=constraints.grip_force_n, label="recover_open"),
+                    GripStep(width_mm=recover_w, force_n=constraints.grip_force_n, label="recover_open"),
                     cancel_event=cancel_event,
                     recorder=recorder,
                 )

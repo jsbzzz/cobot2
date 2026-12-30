@@ -121,6 +121,7 @@ class GraspEstimatorNode(Node):
         self.declare_parameter("primary_target_topic", "/cobot2/primary_target")
         self.declare_parameter("secondary_target_topic", "/cobot2/secondary_target")
         self.declare_parameter("overlay_topic", "/cobot2/grasp_overlay")
+        self.declare_parameter("seg_overlay_topic", "/seg/overlay")
         self.declare_parameter("overlay_hz", 10.0)
         self.declare_parameter("use_compressed", False)
 
@@ -188,6 +189,13 @@ class GraspEstimatorNode(Node):
         )
         self.overlay_comp_pub = self.create_publisher(
             CompressedImage, f"{overlay_topic}/compressed", qos_profile_sensor_data
+        )
+        seg_overlay_topic = str(self.get_parameter("seg_overlay_topic").value)
+        self.seg_overlay_pub = self.create_publisher(
+            Image, seg_overlay_topic, qos_profile_sensor_data
+        )
+        self.seg_overlay_comp_pub = self.create_publisher(
+            CompressedImage, f"{seg_overlay_topic}/compressed", qos_profile_sensor_data
         )
         self.sf_markers_pub = self.create_publisher(MarkerArray, "/cobot2/self_filter_markers", 10)
         self.sf_cloud_pub = self.create_publisher(PointCloud2, "/cobot2/self_filter_cloud", 10)
@@ -809,6 +817,107 @@ class GraspEstimatorNode(Node):
             source="segment_action_failed",
         )
 
+    def _backproject_roi_around_mask(
+        self,
+        depth_msg: Image,
+        info_msg: CameraInfo,
+        mask_msg: Optional[Image],
+        T_base_cam: np.ndarray,
+        *,
+        margin_px: int = 96,
+        stride: int = 2,
+    ) -> Optional[np.ndarray]:
+        """스냅샷 깊이의 마스크 주변 ROI를 `base_link` 점군으로 역투영해 로컬 지지면 추정에 전달합니다."""
+        try:
+            enc = str(depth_msg.encoding or "").lower()
+            if enc == "16uc1" and depth_msg.data:
+                d_raw = np.frombuffer(depth_msg.data, dtype=np.uint16).reshape(depth_msg.height, depth_msg.width)
+                dm = depth_image_to_meters(d_raw)
+            elif enc == "32fc1" and depth_msg.data:
+                d_raw = np.frombuffer(depth_msg.data, dtype=np.float32).reshape(depth_msg.height, depth_msg.width)
+                dm = depth_image_to_meters(d_raw)
+            else:
+                return None
+            h, w = dm.shape[:2]
+            u0, v0, u1, v1 = 0, 0, w, h
+            if mask_msg is not None and mask_msg.data and mask_msg.height > 0 and mask_msg.width > 0:
+                m_arr = np.frombuffer(mask_msg.data, dtype=np.uint8).reshape(mask_msg.height, mask_msg.width)
+                ys, xs = np.nonzero(m_arr > 0)
+                if ys.size > 0:
+                    sx = float(w) / float(mask_msg.width)
+                    sy = float(h) / float(mask_msg.height)
+                    u0 = max(0, int(math.floor(float(xs.min()) * sx)) - margin_px)
+                    u1 = min(w, int(math.ceil(float(xs.max()) * sx)) + margin_px + 1)
+                    v0 = max(0, int(math.floor(float(ys.min()) * sy)) - margin_px)
+                    v1 = min(h, int(math.ceil(float(ys.max()) * sy)) + margin_px + 1)
+            sub = dm[v0:v1:stride, u0:u1:stride]
+            valid = np.isfinite(sub) & (sub >= 0.12) & (sub <= 2.5)
+            if not np.any(valid):
+                return None
+            fx, fy, cx, cy = float(info_msg.k[0]), float(info_msg.k[4]), float(info_msg.k[2]), float(info_msg.k[5])
+            if fx <= 1e-6 or fy <= 1e-6:
+                return None
+            uu, vv = np.meshgrid(np.arange(u0, u1, stride, dtype=np.float64), np.arange(v0, v1, stride, dtype=np.float64))
+            z = np.where(valid, sub, 0.0)
+            pc = np.stack([(uu - cx) * z / fx, (vv - cy) * z / fy, z], axis=-1)[valid]
+            return (pc @ T_base_cam[:3, :3].T) + T_base_cam[:3, 3]
+        except Exception:
+            return None
+
+    def _publish_seg_overlay(
+        self,
+        rgb_msg: Image,
+        mask_msg: Optional[Image],
+        *,
+        u: int,
+        v: int,
+        label: str,
+        cam_frame: str,
+    ) -> None:
+        """단발 `SegmentAtPixel` 응답 마스크를 스냅샷 RGB에 합성해 `/seg/overlay`로 발행합니다."""
+        want_raw = self.seg_overlay_pub.get_subscription_count() > 0
+        want_comp = self.seg_overlay_comp_pub.get_subscription_count() > 0
+        if not want_raw and not want_comp:
+            return
+        if mask_msg is None or not mask_msg.data or mask_msg.height <= 0 or mask_msg.width <= 0:
+            return
+        try:
+            import cv2
+
+            rgb = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="rgb8").copy()
+            h, w = rgb.shape[:2]
+            m_arr = np.frombuffer(mask_msg.data, dtype=np.uint8).reshape(mask_msg.height, mask_msg.width)
+            if m_arr.shape[:2] != (h, w):
+                m_arr = cv2.resize(m_arr, (w, h), interpolation=cv2.INTER_NEAREST)
+            fg = m_arr > 0
+            if np.any(fg):
+                tint = np.array([0.0, 235.0, 110.0], dtype=np.float32)
+                rgb[fg] = np.clip(rgb[fg].astype(np.float32) * 0.62 + tint * 0.38, 0, 255).astype(np.uint8)
+                contours, _ = cv2.findContours(fg.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(rgb, contours, -1, (0, 255, 140), 2)
+            cv2.drawMarker(rgb, (int(u), int(v)), (255, 230, 40), cv2.MARKER_CROSS, 18, 2)
+            tag = f"seg:{label or 'object'} ({int(np.count_nonzero(fg))} px)"
+            cv2.putText(rgb, tag, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(rgb, tag, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 255, 140), 2, cv2.LINE_AA)
+
+            now_msg = self.get_clock().now().to_msg()
+            if want_raw:
+                out_msg = self.bridge.cv2_to_imgmsg(rgb, encoding="rgb8")
+                out_msg.header.stamp = now_msg
+                out_msg.header.frame_id = cam_frame
+                self.seg_overlay_pub.publish(out_msg)
+            if want_comp:
+                ok, enc = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok:
+                    cmsg = CompressedImage()
+                    cmsg.header.stamp = now_msg
+                    cmsg.header.frame_id = cam_frame
+                    cmsg.format = "jpeg"
+                    cmsg.data = enc.tobytes()
+                    self.seg_overlay_comp_pub.publish(cmsg)
+        except Exception as exc:
+            self.get_logger().warning(f"[SegmentAction] seg overlay 발행 실패: {exc}")
+
     def _estimate_via_segment_action(
         self,
         *,
@@ -944,12 +1053,15 @@ class GraspEstimatorNode(Node):
         pts_base = (pts_cam @ T_base_cam[:3, :3].T) + T_base_cam[:3, 3]
         est_label = (res.label or label or "object").strip()
         score_pct = round(float(res.score) * 100.0, 1) if res.score > 0.0 else 85.0
+        self._publish_seg_overlay(rgb_msg, res.mask, u=int(u), v=int(v), label=est_label, cam_frame=cam_frame)
+        all_roi_base = self._backproject_roi_around_mask(depth_msg, info_msg, res.mask, T_base_cam)
         est = estimate_grasp_from_cloud_base(
             pts_base,
             floor_z_m=self.floor_z_m,
             label=est_label,
             source=f"segment_action:{self.segment_action_name}",
             score=score_pct,
+            all_roi_base=all_roi_base,
             override_width_m=override_width_m,
             override_grasp_z_m=override_grasp_z_m,
             override_quat_xyzw=override_quat_xyzw,
