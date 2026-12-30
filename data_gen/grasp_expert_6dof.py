@@ -169,6 +169,7 @@ def sample_6dof_grasp(
     style: str = "top",  # "top" | "oblique" | "side"
     max_tilt_deg: float = 28.0,
     force_tilt_deg: Optional[float] = None,
+    azimuth_jitter_deg: float = 0.0,
     approach_distance_m: float = 0.115,
     rng: Optional[random.Random] = None,
 ) -> GraspCandidate6DoF:
@@ -185,11 +186,12 @@ def sample_6dof_grasp(
     pos = np.asarray(obj_pos_m, dtype=np.float64).copy()
 
     if style == "side":
-        # Radial-horizontal approach from the robot toward the object (clean M0609 IK, zero drawer clash)
-        tilt_deg = float(force_tilt_deg) if force_tilt_deg is not None else r.uniform(78.0, 86.0)
+        # Radial-horizontal approach with bounded azimuth jitter (preserves M0609 IK & drawer clearance)
+        tilt_deg = float(force_tilt_deg) if force_tilt_deg is not None else r.uniform(76.0, 86.0)
         tilt_deg = max(72.0, min(89.0, tilt_deg))
         tilt_rad = math.radians(tilt_deg)
-        az = math.atan2(pos[1], max(0.15, pos[0]))
+        az_jit = math.radians(r.uniform(-azimuth_jitter_deg, azimuth_jitter_deg)) if azimuth_jitter_deg > 0.0 else 0.0
+        az = math.atan2(pos[1], max(0.15, pos[0])) + az_jit
         approach_axis = np.array([
             math.sin(tilt_rad) * math.cos(az),
             math.sin(tilt_rad) * math.sin(az),
@@ -201,10 +203,11 @@ def sample_6dof_grasp(
         grasp_z_m = sup_z + (spec.side_grasp_z_mm if spec.side_grasp_z_mm > 0.0 else spec.grasp_z_above_floor_mm) * 0.001
         grasp_z_m = max(sup_z + 0.028, grasp_z_m)  # clear lower RG2 jaw housing from support surface
     elif style == "oblique":
-        tilt_deg = float(force_tilt_deg) if force_tilt_deg is not None else r.uniform(42.0, 58.0)
+        tilt_deg = float(force_tilt_deg) if force_tilt_deg is not None else r.uniform(40.0, 60.0)
         tilt_deg = max(35.0, min(65.0, tilt_deg))
         tilt_rad = math.radians(tilt_deg)
-        az = math.atan2(pos[1], max(0.15, pos[0]))
+        az_jit = math.radians(r.uniform(-azimuth_jitter_deg, azimuth_jitter_deg)) if azimuth_jitter_deg > 0.0 else 0.0
+        az = math.atan2(pos[1], max(0.15, pos[0])) + az_jit
         approach_axis = np.array([
             math.sin(tilt_rad) * math.cos(az),
             math.sin(tilt_rad) * math.sin(az),

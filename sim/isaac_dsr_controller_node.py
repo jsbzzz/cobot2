@@ -350,7 +350,7 @@ def main() -> None:
                         p_cur = self.kin.fk_tcp(self.q_rad)[:3, 3]
                         pos_err_mm = float(np.linalg.norm(p_goal - p_cur)) * 1000.0
                         self.settle_ticks += 1
-                        if (err_deg <= 0.25 and pos_err_mm <= 1.2) or self.settle_ticks >= int(self.control_hz * 6.0):
+                        if (err_deg <= 0.25 and pos_err_mm <= 1.2) or self.settle_ticks >= int(self.control_hz * 12.0):
                             self.motion.done_event.set()
                             self.motion = None
                             self.settle_ticks = 0

@@ -29,7 +29,7 @@ object_sets:
       support: table
       xy_m: [0.35, 0.08]
       yaw_deg: 65.0
-      style: oblique
+      style: top
 
   pantry_shelf:
     cracker_box:
@@ -104,11 +104,11 @@ static_fixtures:
     color_rgb: [0.90, 0.88, 0.84]
     collider: false
 
-  # Tabletop top surface Z = 0.099 m; rear edge X = 0.160 m clears M0609 link_1 swing radius.
+  # Tabletop top surface Z = 0.099 m; rear edge X = 0.210 m clears M0609 link_1/link_2 skirt through +/-50 deg.
   - name: assistive_table
     shape: box
-    size_m: [0.68, 1.04, 0.030]
-    position_m: [0.50, 0.0, 0.084]
+    size_m: [0.63, 1.04, 0.030]
+    position_m: [0.525, 0.0, 0.084]
     collider: true
     material_pbr:
       diffuse_texture: assets/external/textures/WallWood_Color.png
@@ -219,7 +219,7 @@ static_fixtures:
 # Spring-loaded physical switch panel on +Y far corner (out of drawer/side-approach lane)
 switch_panel:
   enabled: true
-  position_m: [0.255, 0.335, 0.099]
+  position_m: [0.285, 0.335, 0.099]
   housing_size_m: [0.11, 0.17, 0.050]
   housing_color_rgb: [0.26, 0.28, 0.32]
   spring_stiffness: 1100.0

@@ -16,6 +16,8 @@ import json
 import math
 from pathlib import Path
 import random
+import shutil
+import subprocess
 import time
 from typing import Any, Optional
 import urllib.request
@@ -124,6 +126,7 @@ class PolicyEvalNode(Node):
         self.rg2_q_rad: float = 0.0
         self.rt_force: np.ndarray = np.zeros(3, dtype=np.float32)
         self.object_poses: dict[str, list[float]] = {}
+        self.object_states: dict[str, dict[str, list[float]]] = {}
         self.reset_ack: Optional[dict[str, Any]] = None
 
         self.create_subscription(Image, "/camera/color/image_raw", self._on_wrist, qos_profile_sensor_data)
@@ -132,6 +135,7 @@ class PolicyEvalNode(Node):
         self.create_subscription(JointState, "/sim/rg2/joint_states", self._on_rg2_js, 10)
         self.create_subscription(Float64MultiArray, "/rt_topic/external_tcp_force", self._on_force, 10)
         self.create_subscription(String, "/sim/debug/object_poses", self._on_obj, 10)
+        self.create_subscription(String, "/sim/debug/object_states", self._on_obj_states, 10)
         self.create_subscription(String, "/sim/reset_done", self._on_reset_done, 10)
 
         self.arm_cmd_pub = self.create_publisher(JointState, "/sim/robot/joint_cmd", 10)
@@ -172,6 +176,12 @@ class PolicyEvalNode(Node):
         except Exception:
             pass
 
+    def _on_obj_states(self, msg: String) -> None:
+        try:
+            self.object_states = json.loads(msg.data)
+        except Exception:
+            pass
+
     def _on_reset_done(self, msg: String) -> None:
         try:
             self.reset_ack = json.loads(msg.data)
@@ -198,6 +208,8 @@ class PolicyEvalNode(Node):
             if self.reset_ack is not None and self.reset_ack.get("request_id") == req_id:
                 if "objects" in self.reset_ack:
                     self.object_poses = dict(self.reset_ack["objects"])
+                if "object_states" in self.reset_ack:
+                    self.object_states = dict(self.reset_ack["object_states"])
                 t_flush = time.monotonic() + 0.4
                 while time.monotonic() < t_flush:
                     rclpy.spin_once(self, timeout_sec=0.05)
@@ -221,27 +233,86 @@ def _save_png(path: Path, rgb: Optional[np.ndarray]) -> None:
         cv2.imwrite(str(path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
 
 
+def _write_mp4(frames_rgb: list[np.ndarray], out_path: Path, fps: float) -> None:
+    if not frames_rgb:
+        return
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames_rgb[0].shape[:2]
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is not None:
+        cmd = [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{w}x{h}", "-r", f"{fps:.2f}",
+            "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-preset", "veryfast",
+            str(out_path),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        for fr in frames_rgb:
+            proc.stdin.write(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
+        proc.stdin.close()
+        if proc.wait() == 0:
+            return
+    writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for fr in frames_rgb:
+        writer.write(cv2.cvtColor(fr, cv2.COLOR_RGB2BGR))
+    writer.release()
+
+
+def _annotate_eval_frame(wrist: np.ndarray, top: np.ndarray, header: str, footer: str) -> np.ndarray:
+    canvas = np.concatenate([wrist, top], axis=1).copy()
+    bar = np.zeros((42, canvas.shape[1], 3), dtype=np.uint8)
+    bar[:] = (24, 28, 34)
+    cv2.putText(bar, header, (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (240, 244, 248), 1, cv2.LINE_AA)
+    cv2.putText(bar, footer, (8, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (180, 230, 190), 1, cv2.LINE_AA)
+    return np.concatenate([bar, canvas], axis=0)
+
+
+def _quat_world_z_tilt_deg(q1_xyzw: list[float], q2_xyzw: list[float]) -> float:
+    from scipy.spatial.transform import Rotation
+    z1 = Rotation.from_quat(q1_xyzw).as_matrix()[:, 2]
+    z2 = Rotation.from_quat(q2_xyzw).as_matrix()[:, 2]
+    c = float(np.clip(np.dot(z1, z2), -1.0, 1.0))
+    return math.degrees(math.acos(c))
+
+
+def _task_one_hot(task_kind: str) -> list[float]:
+    return [
+        1.0 if task_kind == "pick_and_place" else 0.0,
+        1.0 if task_kind == "pick_and_handover" else 0.0,
+        1.0 if task_kind == "clear_obstacle" else 0.0,
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--policy-url", default="http://127.0.0.1:18765")
     parser.add_argument("--scene-config", type=Path, required=True)
-    parser.add_argument("--episodes", type=int, default=4)
-    parser.add_argument("--max-steps", type=int, default=600)
+    parser.add_argument("--tasks", default="pick_and_place,pick_and_handover,clear_obstacle")
+    parser.add_argument("--episodes", type=int, default=6)
+    parser.add_argument("--max-steps", type=int, default=650)
     parser.add_argument("--fps", type=float, default=10.0)
     parser.add_argument("--img-width", type=int, default=320)
     parser.add_argument("--img-height", type=int, default=240)
     parser.add_argument("--max-arm-step-rad", type=float, default=0.25, help="Per-tick safety clamp matching robot_safety_filter")
     parser.add_argument("--safety-max-force-n", type=float, default=60.0)
     parser.add_argument("--min-disp-mm", type=float, default=80.0)
+    parser.add_argument("--min-handover-lift-mm", type=float, default=50.0)
     parser.add_argument("--max-goal-xy-err-mm", type=float, default=90.0)
     parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--randomize-dr", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--save-videos-dir", type=Path, default=None, help="Optional dir to save side-by-side H.264 MP4 rollout videos")
+    parser.add_argument("--video-stride", type=int, default=2)
     parser.add_argument("--out-root", type=Path, default=Path("runs/eval"))
     args = parser.parse_args()
 
     health = _http_json(f"{args.policy_url}/health")
-    print(f"[EVAL] Policy health: {health}", flush=True)
+    env_state_dim = int(health.get("env_state_dim", 4))
+    tasks = [s.strip() for s in args.tasks.split(",") if s.strip()]
+    print(f"[EVAL] Policy health: {health} | tasks={tasks} env_state_dim={env_state_dim}", flush=True)
 
     scfg = yaml.safe_load(args.scene_config.read_text(encoding="utf-8")) or {}
     floor_z_m = float(scfg.get("scene", {}).get("floor_z_m", 0.099))
@@ -265,26 +336,48 @@ def main() -> int:
         rclpy.shutdown()
         return 1
 
-    # Zero-noise baseline object order matching verify_drawer_sets_v9
+    # Zero-noise or DR multi-task evaluation matching collect_lerobot_demos.py contracts
     summary_rows: list[dict[str, Any]] = []
     for ep in range(args.episodes):
         set_name = set_names[ep % len(set_names)]
         active_set = scene_sets[set_name]
         set_objs = list(active_set.keys())
         target_obj = set_objs[(ep // len(set_names)) % len(set_objs)]
+        task_kind = tasks[(ep + ep // len(set_names)) % len(tasks)]
         entry = active_set[target_obj]
         sup_z = drawer_top_z_m if str(entry.get("support", "table")) == "drawer" else floor_z_m
+        on_drawer = sup_z > floor_z_m + 0.05
         style = str(entry.get("style", "top"))
+        spec_o = OBJECT_GEOM_SPECS[target_obj]
 
-        tx = 0.49 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
-        ty = -0.24 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
-        if style in ("side", "oblique"):
-            tz = drop_top_z_m + max(0.032, OBJECT_GEOM_SPECS[target_obj].side_grasp_z_mm * 0.001) + 0.012
-            yaw_deg = 0.0
+        if task_kind == "pick_and_handover":
+            tx = 0.46 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+            ty = -0.04 + (rng.uniform(-0.05, 0.05) if args.randomize_dr else 0.0)
+            tz = 0.44
+            yaw_deg = math.degrees(math.atan2(ty, max(0.15, tx)))
+        elif task_kind == "clear_obstacle":
+            if on_drawer and style in ("side", "oblique"):
+                tx = 0.44 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                ty = -0.29 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                tz = drop_top_z_m + max(0.032, spec_o.side_grasp_z_mm * 0.001) + 0.012
+                yaw_deg = 0.0
+            else:
+                tx = 0.27 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                ty = -0.12 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                tz = floor_z_m + spec_o.grasp_z_above_floor_mm * 0.001 + 0.012
+                yaw_deg = rng.uniform(-20.0, 20.0) if args.randomize_dr else 0.0
         else:
-            tz = drop_top_z_m + OBJECT_GEOM_SPECS[target_obj].grasp_z_above_floor_mm * 0.001 + 0.012
-            yaw_deg = rng.uniform(-25.0, 25.0) if args.randomize_dr else 0.0
-        env_state = [round(tx, 4), round(ty, 4), round(tz, 4), round(math.radians(yaw_deg), 4)]
+            if on_drawer and style in ("side", "oblique"):
+                tx = 0.53 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                ty = -0.20 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                tz = drop_top_z_m + max(0.032, spec_o.side_grasp_z_mm * 0.001) + 0.012
+                yaw_deg = 0.0
+            else:
+                tx = 0.27 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                ty = -0.22 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                tz = floor_z_m + spec_o.grasp_z_above_floor_mm * 0.001 + 0.012
+                yaw_deg = rng.uniform(-20.0, 20.0) if args.randomize_dr else 0.0
+        goal4 = [round(tx, 4), round(ty, 4), round(tz, 4), round(math.radians(yaw_deg), 4)]
 
         rst_payload = _build_set_reset_payload(rng, active_set, all_objs, floor_z_m, drawer_top_z_m, args.randomize_dr)
         if not node.reset_scene(rst_payload):
@@ -293,16 +386,22 @@ def main() -> int:
         _http_json(f"{args.policy_url}/reset", {})
 
         obj_before = dict(node.object_poses)
+        states_before = {k: {"pos_m": list(v["pos_m"]), "quat_xyzw": list(v["quat_xyzw"])} for k, v in node.object_states.items()}
         p_b = obj_before[target_obj]
+        if env_state_dim == 10:
+            env_state = _task_one_hot(task_kind) + goal4 + [round(float(p_b[0]), 4), round(float(p_b[1]), 4), round(float(p_b[2]), 4)]
+        else:
+            env_state = goal4
         max_obj_z = float(p_b[2])
         peak_force = 0.0
         abort_reason = ""
-        ep_dir = out_dir / f"ep_{ep:04d}_{target_obj}"
+        ep_dir = out_dir / f"ep_{ep:04d}_{task_kind}_{target_obj}"
         ep_dir.mkdir(parents=True, exist_ok=True)
         _save_png(ep_dir / "start_top.png", node.top_rgb)
         _save_png(ep_dir / "start_wrist.png", node.wrist_rgb)
 
         traj_rows: list[dict[str, Any]] = []
+        vid_frames: list[np.ndarray] = []
         prev_cmd: Optional[np.ndarray] = None
         max_cmd_dq = 0.0
         infer_ms_list: list[float] = []
@@ -346,6 +445,10 @@ def main() -> int:
                 _save_png(ep_dir / "third_wrist.png", node.wrist_rgb)
             elif step == (2 * args.max_steps) // 3:
                 _save_png(ep_dir / "twothirds_top.png", node.top_rgb)
+            if args.save_videos_dir is not None and (step % max(1, args.video_stride) == 0):
+                hdr = f"EVAL ACT ep{ep:02d} | {task_kind} | {target_obj} ({style})"
+                ftr = f"s={step}/{args.max_steps} F={fn:.1f}N dq={step_jump:.3f} infer={infer_ms:.1f}ms | g=({tx:.2f},{ty:.2f},{tz:.2f})"
+                vid_frames.append(_annotate_eval_frame(node.wrist_rgb, node.top_rgb, hdr, ftr))
 
             traj_rows.append({
                 "step": step,
@@ -372,8 +475,26 @@ def main() -> int:
         p_a = node.object_poses.get(target_obj, p_b)
         disp_mm = math.dist(p_b[:2], p_a[:2]) * 1000.0
         lift_mm = (max_obj_z - float(p_b[2])) * 1000.0
-        goal_err_mm = math.dist(p_a[:2], env_state[:2]) * 1000.0
-        ok = (not abort_reason) and (disp_mm >= args.min_disp_mm) and (goal_err_mm <= args.max_goal_xy_err_mm)
+        goal_err_mm = math.dist(p_a[:2], goal4[:2]) * 1000.0 if task_kind != "pick_and_handover" else -1.0
+        max_other_disp_mm = 0.0
+        max_other_tilt_deg = 0.0
+        for name, sb in states_before.items():
+            if name == target_obj or float(sb["pos_m"][0]) > 1.2:
+                continue
+            sa = node.object_states.get(name)
+            if sa is None:
+                continue
+            max_other_disp_mm = max(max_other_disp_mm, math.dist(sb["pos_m"][:2], sa["pos_m"][:2]) * 1000.0)
+            max_other_tilt_deg = max(max_other_tilt_deg, _quat_world_z_tilt_deg(sb["quat_xyzw"], sa["quat_xyzw"]))
+
+        if task_kind == "pick_and_handover":
+            ok = (not abort_reason) and ((lift_mm >= args.min_handover_lift_mm) or (disp_mm >= args.min_disp_mm))
+        else:
+            ok = (not abort_reason) and (disp_mm >= args.min_disp_mm) and (goal_err_mm <= args.max_goal_xy_err_mm)
+
+        if args.save_videos_dir is not None and vid_frames:
+            tag = "PASS" if ok else "FAIL"
+            _write_mp4(vid_frames, args.save_videos_dir / f"eval_ep{ep:02d}_{tag}_{task_kind}_{target_obj}.mp4", args.fps)
 
         with (ep_dir / "trajectory.csv").open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(traj_rows[0].keys()))
@@ -383,13 +504,16 @@ def main() -> int:
         row = {
             "episode": ep,
             "scene_set": set_name,
+            "task": task_kind,
             "object": target_obj,
             "style": style,
             "ok": ok,
             "abort_reason": abort_reason,
             "disp_mm": round(disp_mm, 1),
             "lift_mm": round(lift_mm, 1),
-            "goal_xy_err_mm": round(goal_err_mm, 1),
+            "goal_xy_err_mm": round(goal_err_mm, 1) if goal_err_mm >= 0.0 else None,
+            "max_other_disp_mm": round(max_other_disp_mm, 1),
+            "max_other_tilt_deg": round(max_other_tilt_deg, 1),
             "peak_force_n": round(peak_force, 2),
             "max_cmd_dq_rad": round(max_cmd_dq, 4),
             "infer_ms_mean": round(float(np.mean(infer_ms_list)), 2) if infer_ms_list else 0.0,
@@ -397,9 +521,11 @@ def main() -> int:
             "env_state": env_state,
         }
         summary_rows.append(row)
+        gstr = f"{goal_err_mm:.1f}mm" if goal_err_mm >= 0.0 else "n/a"
         print(
-            f"[EP {ep}] {'PASS' if ok else 'FAIL'} {target_obj} ({style}) "
-            f"disp={disp_mm:.1f}mm lift={lift_mm:.1f}mm goal_err={goal_err_mm:.1f}mm "
+            f"[EP {ep}] {'PASS' if ok else 'FAIL'} {task_kind}/{target_obj} ({style}) "
+            f"disp={disp_mm:.1f}mm lift={lift_mm:.1f}mm goal_err={gstr} "
+            f"other={max_other_disp_mm:.1f}mm/{max_other_tilt_deg:.1f}deg "
             f"peakF={peak_force:.1f}N max_dq={max_cmd_dq:.3f}rad infer={row['infer_ms_mean']:.1f}ms {abort_reason}",
             flush=True,
         )
@@ -409,13 +535,21 @@ def main() -> int:
             w = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
             w.writeheader()
             w.writerows(summary_rows)
+    valid_errs = [r["goal_xy_err_mm"] for r in summary_rows if r["goal_xy_err_mm"] is not None]
     metrics = {
         "run_id": args.run_id,
         "episodes": len(summary_rows),
         "success_count": sum(1 for r in summary_rows if r["ok"]),
         "success_rate": round(sum(1 for r in summary_rows if r["ok"]) / max(1, len(summary_rows)), 4),
-        "mean_goal_xy_err_mm": round(float(np.mean([r["goal_xy_err_mm"] for r in summary_rows])), 1) if summary_rows else None,
+        "mean_goal_xy_err_mm": round(float(np.mean(valid_errs)), 1) if valid_errs else None,
         "mean_infer_ms": round(float(np.mean([r["infer_ms_mean"] for r in summary_rows])), 2) if summary_rows else None,
+        "by_task": {
+            tk: {
+                "n": sum(1 for r in summary_rows if r["task"] == tk),
+                "ok": sum(1 for r in summary_rows if r["task"] == tk and r["ok"]),
+            }
+            for tk in sorted({r["task"] for r in summary_rows})
+        },
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     print("[EVAL DONE]", json.dumps(metrics), flush=True)

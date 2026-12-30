@@ -333,6 +333,54 @@ def _build_set_reset_payload(
     return payload
 
 
+def _task_one_hot(task_kind: str) -> list[float]:
+    return [
+        1.0 if task_kind == "pick_and_place" else 0.0,
+        1.0 if task_kind == "pick_and_handover" else 0.0,
+        1.0 if task_kind == "clear_obstacle" else 0.0,
+    ]
+
+
+def _quat_world_z_tilt_deg(q1_xyzw: list[float], q2_xyzw: list[float]) -> float:
+    from scipy.spatial.transform import Rotation
+    z1 = Rotation.from_quat(q1_xyzw).as_matrix()[:, 2]
+    z2 = Rotation.from_quat(q2_xyzw).as_matrix()[:, 2]
+    return math.degrees(math.acos(float(np.clip(np.dot(z1, z2), -1.0, 1.0))))
+
+
+def _check_non_target_disturbance(
+    states_before: dict[str, dict[str, list[float]]],
+    states_after: dict[str, dict[str, list[float]]],
+    target_obj: str,
+) -> tuple[float, float, str]:
+    """Return `(max_disp_mm, max_tilt_deg, worst_name)` across active non-target objects."""
+    max_d = 0.0
+    max_t = 0.0
+    worst = ""
+    for name, sb in states_before.items():
+        if name == target_obj:
+            continue
+        pb = sb.get("pos_m", [])
+        if len(pb) < 3 or float(pb[0]) > 1.2:
+            # Skip objects parked out of view behind the back wall (X=1.85 m)
+            continue
+        sa = states_after.get(name)
+        if sa is None or len(sa.get("pos_m", [])) < 3:
+            continue
+        pa = sa["pos_m"]
+        d_mm = math.dist(pb[:2], pa[:2]) * 1000.0
+        qb, qa = sb.get("quat_xyzw"), sa.get("quat_xyzw")
+        t_deg = _quat_world_z_tilt_deg(qb, qa) if (qb and qa and len(qb) == 4 and len(qa) == 4) else 0.0
+        if d_mm > max_d:
+            max_d = d_mm
+            worst = name
+        if t_deg > max_t:
+            max_t = t_deg
+            if not worst:
+                worst = name
+    return max_d, max_t, worst
+
+
 def _save_audit_png(path: Path, rgb: Optional[np.ndarray]) -> None:
     if rgb is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -354,6 +402,10 @@ def main() -> int:
     parser.add_argument("--scene-config", type=Path, default=None, help="Optional scene YAML defining object_sets & drawer_top_z_m")
     parser.add_argument("--rotate-sets", action="store_true", help="Rotate through object_sets from --scene-config")
     parser.add_argument("--max-tilt-deg", type=float, default=26.0, help="Max 6-DoF approach tilt for expert_6dof")
+    parser.add_argument("--azimuth-jitter-deg", type=float, default=8.0, help="Azimuth jitter (deg) for side/oblique 6-DoF sampling")
+    parser.add_argument("--env-state-mode", choices=("v1_goal4", "v2_task_goal_target10"), default="v2_task_goal_target10")
+    parser.add_argument("--max-other-disp-mm", type=float, default=25.0, help="Reject episode if any non-target object shifts more than this (mm)")
+    parser.add_argument("--max-other-tilt-deg", type=float, default=15.0, help="Reject episode if any non-target object tilts more than this (deg)")
     parser.add_argument("--force-tilt-deg", type=float, default=None, help="Pin exact tilt angle (deg) for verification")
     parser.add_argument("--min-disp-mm", type=float, default=80.0, help="Min XY displacement for tabletop placement tasks")
     parser.add_argument("--max-goal-xy-err-mm", type=float, default=90.0, help="Max XY error to destination_pose for tabletop placement tasks")
@@ -423,10 +475,12 @@ def main() -> int:
             entry = active_set[target_obj]
             support_z_m = drawer_top_z_m if str(entry.get("support", "table")) == "drawer" else args.floor_z_m
             style_hint = str(entry.get("style", "top"))
+            # Decorrelate task from scene_set (prevents gcd(len(sets), len(tasks)) spurious coupling)
+            task_kind = tasks[(attempts + attempts // len(set_names)) % len(tasks)]
         else:
             target_obj = objects[attempts % len(objects)]
+            task_kind = tasks[attempts % len(tasks)]
         eff_style = style_hint if args.grasp_style == "auto" else args.grasp_style
-        task_kind = tasks[attempts % len(tasks)]
         attempts += 1
         reset_payload, ros_action, instruction, env_state, dest_xyz_yaw = _sample_episode_spec(
             rng, task_kind, target_obj, args.floor_z_m, args.randomize_dr
@@ -440,19 +494,43 @@ def main() -> int:
                 drawer_top_z_m,
                 args.randomize_dr,
             )
-        # Route PLACE_AT onto the raised drop tray whenever the scene defines drop_top_z_m
-        # (prevents tabletop-picked objects from colliding with drop_counter_base & keeps side/oblique upright).
-        if active_set_name and ros_action == "PLACE_AT" and target_obj in OBJECT_GEOM_SPECS:
-            tx = 0.49 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
-            ty = -0.24 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
-            if eff_style in ("side", "oblique"):
-                tz = drop_top_z_m + max(0.032, OBJECT_GEOM_SPECS[target_obj].side_grasp_z_mm * 0.001) + 0.012
-                yaw_deg = 0.0
-            else:
-                tz = drop_top_z_m + OBJECT_GEOM_SPECS[target_obj].grasp_z_above_floor_mm * 0.001 + 0.012
-                yaw_deg = rng.uniform(-25.0, 25.0) if args.randomize_dr else 0.0
-            dest_xyz_yaw = [tx, ty, tz, yaw_deg]
-            env_state = [round(tx, 4), round(ty, 4), round(tz, 4), round(math.radians(yaw_deg), 4)]
+        # Compute IK-verified, spatially separated destinations per task & support height.
+        if active_set_name and target_obj in OBJECT_GEOM_SPECS:
+            spec_o = OBJECT_GEOM_SPECS[target_obj]
+            on_drawer = (support_z_m > args.floor_z_m + 0.05)
+            if task_kind == "pick_and_handover":
+                ux = 0.46 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                uy = -0.04 + (rng.uniform(-0.05, 0.05) if args.randomize_dr else 0.0)
+                uz = 0.44
+                uyaw_deg = math.degrees(math.atan2(uy, max(0.15, ux)))
+                dest_xyz_yaw = [ux, uy, uz, uyaw_deg]
+                env_state = [round(ux, 4), round(uy, 4), round(uz, 4), round(math.radians(uyaw_deg), 4)]
+            elif task_kind == "clear_obstacle":
+                if on_drawer and eff_style in ("side", "oblique"):
+                    tx = 0.44 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                    ty = -0.29 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                    tz = drop_top_z_m + max(0.032, spec_o.side_grasp_z_mm * 0.001) + 0.012
+                    yaw_deg = 0.0
+                else:
+                    tx = 0.27 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                    ty = -0.12 + (rng.uniform(-0.02, 0.02) if args.randomize_dr else 0.0)
+                    tz = args.floor_z_m + spec_o.grasp_z_above_floor_mm * 0.001 + 0.012
+                    yaw_deg = rng.uniform(-20.0, 20.0) if args.randomize_dr else 0.0
+                dest_xyz_yaw = [tx, ty, tz, yaw_deg]
+                env_state = [round(tx, 4), round(ty, 4), round(tz, 4), round(math.radians(yaw_deg), 4)]
+            elif ros_action == "PLACE_AT":
+                if on_drawer and eff_style in ("side", "oblique"):
+                    tx = 0.53 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                    ty = -0.20 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                    tz = drop_top_z_m + max(0.032, spec_o.side_grasp_z_mm * 0.001) + 0.012
+                    yaw_deg = 0.0
+                else:
+                    tx = 0.27 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                    ty = -0.22 + (rng.uniform(-0.025, 0.025) if args.randomize_dr else 0.0)
+                    tz = args.floor_z_m + spec_o.grasp_z_above_floor_mm * 0.001 + 0.012
+                    yaw_deg = rng.uniform(-20.0, 20.0) if args.randomize_dr else 0.0
+                dest_xyz_yaw = [tx, ty, tz, yaw_deg]
+                env_state = [round(tx, 4), round(ty, 4), round(tz, 4), round(math.radians(yaw_deg), 4)]
 
         # 1) Fast PhysX reset
         if not node.reset_scene(reset_payload):
@@ -460,9 +538,17 @@ def main() -> int:
             continue
 
         obj_before = dict(node.object_poses)
+        states_before = {k: {"pos_m": list(v["pos_m"]), "quat_xyzw": list(v["quat_xyzw"])} for k, v in node.object_states.items()}
         if target_obj not in obj_before:
             print(f"[ATTEMPT {attempts}] SKIP missing object '{target_obj}'", flush=True)
             continue
+        if args.env_state_mode == "v2_task_goal_target10":
+            tb = obj_before[target_obj]
+            env_state = _task_one_hot(task_kind) + list(env_state[:4]) + [
+                round(float(tb[0]), 4),
+                round(float(tb[1]), 4),
+                round(float(tb[2]), 4),
+            ]
 
         # 2) Compute GraspTarget (either privileged 6-DoF sim expert OR GT-free 4-DoF perception baseline)
         tilt_deg = 0.0
@@ -484,6 +570,7 @@ def main() -> int:
                 style=eff_style,
                 max_tilt_deg=args.max_tilt_deg,
                 force_tilt_deg=args.force_tilt_deg,
+                azimuth_jitter_deg=args.azimuth_jitter_deg,
                 rng=rng,
             )
             tilt_deg = cand.tilt_deg
@@ -562,7 +649,7 @@ def main() -> int:
             gp.pose.position.x = float(dest_xyz_yaw[0])
             gp.pose.position.y = float(dest_xyz_yaw[1])
             gp.pose.position.z = float(dest_xyz_yaw[2])
-            if eff_style in ("side", "oblique") and ros_action == "PLACE_AT":
+            if eff_style in ("side", "oblique") and ros_action in ("PLACE_AT", "HANDOVER"):
                 dest_tilt = 88.0 if eff_style == "side" else 52.0
                 qx, qy, qz, qw = upright_side_dest_quat_xyzw((dest_xyz_yaw[0], dest_xyz_yaw[1]), tilt_deg=dest_tilt)
             else:
@@ -633,6 +720,9 @@ def main() -> int:
         while time.monotonic() < t_flush:
             rclpy.spin_once(node, timeout_sec=0.04)
         obj_after = dict(node.object_poses)
+        states_after = {k: {"pos_m": list(v["pos_m"]), "quat_xyzw": list(v["quat_xyzw"])} for k, v in node.object_states.items()}
+        max_other_disp_mm, max_other_tilt_deg, worst_other = _check_non_target_disturbance(states_before, states_after, target_obj)
+        other_collided = (max_other_disp_mm > float(args.max_other_disp_mm)) or (max_other_tilt_deg > float(args.max_other_tilt_deg))
         p_b = obj_before[target_obj]
         p_a = obj_after.get(target_obj, p_b)
         disp_mm = math.dist(p_b[:2], p_a[:2]) * 1000.0
@@ -650,6 +740,9 @@ def main() -> int:
         else:
             geom_ok = (lift_dz_mm >= float(args.min_handover_lift_mm)) or (disp_mm >= float(args.min_disp_mm))
             geom_err = "NO_LIFT" if not geom_ok else ""
+        if geom_ok and other_collided:
+            geom_ok = False
+            geom_err = f"COLLISION_OTHER({worst_other})"
         ep_ok = (res.status == "SUCCEEDED") and geom_ok and (len(states) >= 10)
 
         rec = {
@@ -671,6 +764,9 @@ def main() -> int:
             "xy_disp_mm": round(disp_mm, 1),
             "lift_dz_mm": round(lift_dz_mm, 1),
             "goal_xy_err_mm": round(goal_xy_err_mm, 1) if goal_xy_err_mm >= 0.0 else None,
+            "max_other_disp_mm": round(max_other_disp_mm, 1),
+            "max_other_tilt_deg": round(max_other_tilt_deg, 1),
+            "worst_other": worst_other,
             "env_state": env_state,
         }
         csv_rows.append(rec)
@@ -733,7 +829,11 @@ def main() -> int:
         "fps": args.fps,
         "img_size_wh": list(img_size_wh),
         "state_names": [*ARM_JOINTS, "rg2_finger_joint"],
-        "env_state_names": ["goal_x_m", "goal_y_m", "goal_z_m", "goal_yaw_rad"],
+        "env_state_names": (
+            ["t_pick_place", "t_handover", "t_clear", "goal_x_m", "goal_y_m", "goal_z_m", "goal_yaw_rad", "target_x_m", "target_y_m", "target_z_m"]
+            if args.env_state_mode == "v2_task_goal_target10"
+            else ["goal_x_m", "goal_y_m", "goal_z_m", "goal_yaw_rad"]
+        ),
         "saved_episodes": saved,
         "total_attempts": attempts,
         "success_rate": round(saved / max(1, attempts), 4),

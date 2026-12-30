@@ -71,11 +71,13 @@ def main() -> int:
 
         def do_GET(self) -> None:
             if self.path == "/health":
+                env_feat = policy.config.env_state_feature
                 self._send_json(200, {
                     "ok": True,
                     "chunk_size": int(policy.config.chunk_size),
                     "n_action_steps": int(policy.config.n_action_steps),
                     "temporal_ensemble_coeff": policy.config.temporal_ensemble_coeff,
+                    "env_state_dim": int(env_feat.shape[0]) if env_feat is not None else 0,
                 })
             else:
                 self._send_json(404, {"ok": False, "error": "not_found"})
