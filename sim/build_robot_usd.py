@@ -186,8 +186,10 @@ def main() -> int:
 
     wrist_xf = UsdGeom.Xformable(wrist_cam.GetPrim())
     wrist_xf.ClearXformOpOrder()
-    wrist_xf.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, float(cam_cfg["optical_z_offset_m"])))
-    wrist_xf.AddRotateXYZOp().Set(Gf.Vec3f(180.0, 0.0, 0.0))
+    offset_xyz = cam_cfg.get("offset_xyz_m", [0.0, 0.0, float(cam_cfg.get("optical_z_offset_m", 0.015))])
+    rot_xyz_deg = cam_cfg.get("rotate_xyz_deg", [180.0, 0.0, 0.0])
+    wrist_xf.AddTranslateOp().Set(Gf.Vec3d(float(offset_xyz[0]), float(offset_xyz[1]), float(offset_xyz[2])))
+    wrist_xf.AddRotateXYZOp().Set(Gf.Vec3f(float(rot_xyz_deg[0]), float(rot_xyz_deg[1]), float(rot_xyz_deg[2])))
 
     drives = robot_cfg["drive_defaults"]
     n_drives = configure_arm_drives(
