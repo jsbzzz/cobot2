@@ -1,5 +1,15 @@
 # Round 2 Multi-Task 6-DoF Data Collection & ACT Retraining Report
 
+> [!NOTE]
+> **문서 상태 — 파이프라인 검증 파일럿 아카이브 (`2026-12-31` 마감)**  
+> 본 실험(`drawer_mt_act_v2`, `act_mt_v2`)은 `수집 → 감사 → LeRobot v3 변환 → 학습 → 폐루프 평가` 전 구간 파이프라인 검증을 완료한 뒤 아카이브되었습니다. 이후 본 개발은 [`dl_rl_execution_plan.md`](dl_rl_execution_plan.md)의 `cobot2` 정합 로드맵(물리 보정 → Phase 2/3 → `COMPLIANCE`/`SERVO_STREAM` → 서브스킬 IL/RL)으로 전환합니다.  
+> **영상 검토 및 사후 점검에서 확인된 제한사항 (차기 재발 방지 기준)**:
+> 1. `env_state[7:10]`에 시뮬 중심 GT(`/sim/debug/object_poses`)가 주입되어 실기 D435i 표면점 노이즈와 괴리 존재.
+> 2. `pick_and_place`/`clear_obstacle` 종료 필터에 `Z`·직립·정지 조건이 빠져 있고, `handover`의 `lift >= 50 mm OR disp >= 80 mm` 허점으로 미이송 낙하 2건(`ep_0018`, `ep_0024`)이 저장셋에 유입됨.
+> 3. `run_tabletop_sim.py` RG2 스텝 입력(`max_dq=0.927 rad`), 기본 `contactOffset` 갭, `j5≈0°` 특이점 손목 급변(`joint_4/6 p99 dq=0.16 rad`), `arm_delay=0 ms`/`ft_noise=False` 미적용 상태.
+> 4. `ep_0005`/`0006` 등 하드코딩 목표 위치와 `left`/`right`/`aside` 텍스트 의미 불일치, 탈락 미보충으로 인한 객체 불균형(`mustard_bottle=2`).
+> 5. 에피소드 리셋 교차 토픽 stale 명령 버그는 `37cb170`에서 수정 완료.
+
 ## 1. 목적 및 배경
 
 1차 파일럿(`drawer_6dof_pilot_v1`, `13` 에피소드, `pick_and_place` 단일 태스크)을 통해 `데이터 수집 → 감사 → LeRobot v3 변환 → ACT 학습 → Isaac Sim 폐루프 평가` 전 구간 파이프라인 관통을 확인했으나, 아래 3가지 구조적 병목이 드러났다.

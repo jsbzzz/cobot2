@@ -1,5 +1,9 @@
 # 딥러닝(IL · VLA) 및 강화학습(RL) 기반 범용 로봇 스킬 학습 · 시나리오 통합 리서치
 
+> [!NOTE]
+> **문서 성격 — 알고리즘·논문 레퍼런스 아카이브 (`2026-12-31` 정합 안내)**  
+> 본 문서는 IL/VLA/RL 방법론과 논문 조사를 보존한 참고 문서입니다. 본문 내 `common_ros_ws/ExecuteSkill`·`RunScenario` 표기는 초기 탐색 당시의 개념도이며, 실제 통합 실행 계약과 단계별 우선순위는 **`cobot2_msgs` / `ArmStep` / `StopFlags` / `BagRecorder` MCAP 단일 기준**인 [`dl_rl_execution_plan.md`](dl_rl_execution_plan.md) 및 [`multimodal_affordance_learning_roadmap.md`](multimodal_affordance_learning_roadmap.md)를 따릅니다.
+
 본 문서는 `cobot2`의 알고리즘 기반 태스크(`cobot2_control`: 2-Step Closed-Loop `PLACE_AT`, `HANDOVER`, `TIDY`, `PRESS`, `PUSH_SLIDE`)와 `common_ros_ws`(`lerobot_ros2_policy`, `robot_safety_filter`, `robot_skill_interfaces`, `robot_scenario_manager`) 및 **Isaac Sim 5.1.0 / Isaac Lab** 환경을 결합해, **단위 스킬을 빠르게 수렴·일반화시키고 최종 복합 시나리오로 조립하는 실무 방법론과 주요 논문·사례**를 정리합니다.
 
 ---

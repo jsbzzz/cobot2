@@ -39,7 +39,7 @@ from sim.kinematics import (
 from sim.world_builder import build_tabletop_world, load_yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ROBOT_CFG = REPO_ROOT / "configs" / "robot" / "m0609_rg2_d435i.yaml"
+DEFAULT_ROBOT_CFG = REPO_ROOT / "configs" / "robot" / "m0609_rg2_d435i_real.yaml"
 DEFAULT_SCENE_CFG = REPO_ROOT / "configs" / "scenes" / "assistive_room.yaml"
 DEFAULT_URDF = REPO_ROOT / "assets" / "m0609_rg2_d435i.urdf"
 RG2_JOINT_NAMES = tuple(RG2_MIMIC_MAP.keys())
@@ -63,8 +63,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ft-noise",
-        action="store_true",
-        help="Inject stationary Gaussian F/T noise from robot_cfg.ft_sensor.hf_noise_std_n onto /sim/wrist_wrench.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Inject stationary Gaussian F/T noise from robot_cfg.ft_sensor.hf_noise_std_n onto /sim/wrist_wrench (default: True for real_cal).",
+    )
+    parser.add_argument(
+        "--rg2-max-speed-rad-s",
+        type=float,
+        default=-1.0,
+        help="RG2 finger angular speed cap [rad/s] (<0 auto-loads gripper.closing_speed_m_s or calibrated ~0.567 rad/s; 0 disables ramp).",
     )
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True)
     return parser.parse_args()
@@ -452,12 +459,18 @@ def main() -> int:
         CommandDelayBuffer,
         compute_arm_delay_ticks,
         resolve_arm_delay_seconds,
+        resolve_rg2_max_step_rad,
+        step_toward_target,
     )
 
     sim_hz_nominal = 60.0
     arm_delay_s = resolve_arm_delay_seconds(robot_cfg, cli_override_s=args.arm_delay_s)
     arm_delay_ticks = compute_arm_delay_ticks(arm_delay_s, sim_hz_nominal)
     arm_delay_buf = CommandDelayBuffer(arm_delay_ticks, init_q_rad)
+    rg2_max_step_rad = resolve_rg2_max_step_rad(
+        robot_cfg, sim_hz_nominal, cli_override_rad_s=args.rg2_max_speed_rad_s
+    )
+    cmd_rg2_rad = init_rg2_q.copy()
     ft_noise_cfg = (robot_cfg.get("ft_sensor") or {}).get("hf_noise_std_n", [0.0, 0.0, 0.0])
     ft_noise_std = np.asarray(ft_noise_cfg[:3], dtype=np.float64) if args.ft_noise else np.zeros(3, dtype=np.float64)
     ft_rng = np.random.default_rng(42)
@@ -466,7 +479,8 @@ def main() -> int:
         f"[INFO] SIM_READY scene={scene_cfg['scene']['name']} pose={preset_name} "
         f"floor_z={world['floor_z_m']:.3f}m objects={list(world['object_paths'].keys())} "
         f"switches={list(world['switch_buttons'].keys())} control=SingleArticulation "
-        f"arm_delay={arm_delay_s*1000:.0f}ms({arm_delay_ticks}ticks) ft_noise={bool(args.ft_noise)}",
+        f"arm_delay={arm_delay_s*1000:.0f}ms({arm_delay_ticks}ticks) "
+        f"rg2_step={rg2_max_step_rad:.4f}rad/tick ft_noise={bool(args.ft_noise)}",
         flush=True,
     )
 
@@ -501,6 +515,7 @@ def main() -> int:
             obj_prims, default_obj_poses = init_rigid_objects()
             bridge.reset_controller_buffer()
             cmd_q_rad = init_q_rad.copy()
+            cmd_rg2_rad = init_rg2_q.copy()
             arm_delay_buf.reset(init_q_rad)
             bridge.accept_commands = True
             needs_reinit = False
@@ -586,6 +601,7 @@ def main() -> int:
             bridge.rg2_target_rad = target_rg2_rad.copy()
             bridge.rg2_dirty = False
             cmd_q_rad = target_arm_rad.copy()
+            cmd_rg2_rad = target_rg2_rad.copy()
             arm_delay_buf.reset(target_arm_rad)
             n_post_drain = drain_bridge(bridge, max_iters=2048)
             bridge.accept_commands = True
@@ -647,8 +663,18 @@ def main() -> int:
                 ArticulationAction(joint_positions=cmd_q_rad, joint_indices=arm_indices)
             )
 
-        if bridge.rg2_dirty:
-            active_targets = bridge.rg2_target_rad[list(RG2_ACTIVE_INDICES_IN_RG2)]
+        if rg2_max_step_rad > 0.0:
+            next_rg2, rg2_moved = step_toward_target(cmd_rg2_rad, bridge.rg2_target_rad, rg2_max_step_rad)
+            if rg2_moved or bridge.rg2_dirty:
+                cmd_rg2_rad = next_rg2
+                active_targets = cmd_rg2_rad[list(RG2_ACTIVE_INDICES_IN_RG2)]
+                articulation.apply_action(
+                    ArticulationAction(joint_positions=active_targets, joint_indices=rg2_active_indices)
+                )
+                bridge.rg2_dirty = False
+        elif bridge.rg2_dirty:
+            cmd_rg2_rad = bridge.rg2_target_rad.copy()
+            active_targets = cmd_rg2_rad[list(RG2_ACTIVE_INDICES_IN_RG2)]
             articulation.apply_action(
                 ArticulationAction(joint_positions=active_targets, joint_indices=rg2_active_indices)
             )

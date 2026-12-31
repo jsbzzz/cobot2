@@ -156,26 +156,87 @@ def plan_cartesian_trajectory(
         q_sol, pe, re, ok = kin.ik_tcp(p_k, R_k, q_seed, max_iters=iters, pos_tol_m=tol_p, rot_tol_rad=tol_r)
         if not ok:
             # Never loosen the final waypoint past ReachPose (2.0 mm) tolerance.
-            # Retry with tighter damping (0.01) so trajectories crossing wrist singularity (j5 ~ 0 deg) converge cleanly.
+            # Near wrist singularity (j5 ~ 0 deg), pick the lowest weighted wrist-jump solution
+            # across higher damping (0.05 smooths J4/J6 whips) and small J5 seeds.
             retry_p = 8e-4 if k == n_steps else 3e-3
             retry_r = 3e-3 if k == n_steps else 1.5e-2
-            q_sol, pe, re, ok = kin.ik_tcp(
-                p_k, R_k, q_seed, max_iters=400, pos_tol_m=retry_p, rot_tol_rad=retry_r, damping=0.01
-            )
-            if not ok and abs(float(q_seed[4])) < math.radians(5.0):
+            wrist_w = np.array([1.0, 1.0, 1.0, 2.5, 1.5, 2.5], dtype=np.float64)
+            cands: List[tuple[float, np.ndarray]] = []
+            for damp in (0.05, 0.01):
+                qc, _, _, okc = kin.ik_tcp(
+                    p_k, R_k, q_seed, max_iters=400, pos_tol_m=retry_p, rot_tol_rad=retry_r, damping=damp
+                )
+                if okc:
+                    cands.append((float(np.sum(wrist_w * np.abs(qc - q_seed))), qc))
+            if abs(float(q_seed[4])) < math.radians(5.0):
                 for j5_kick_deg in (-6.0, 6.0):
                     q_kick = q_seed.copy()
                     q_kick[4] = float(np.clip(q_kick[4] + math.radians(j5_kick_deg), kin.lower_limits[4], kin.upper_limits[4]))
-                    q_sol, pe, re, ok = kin.ik_tcp(
-                        p_k, R_k, q_kick, max_iters=400, pos_tol_m=retry_p, rot_tol_rad=retry_r, damping=0.01
+                    qc, _, _, okc = kin.ik_tcp(
+                        p_k, R_k, q_kick, max_iters=400, pos_tol_m=retry_p, rot_tol_rad=retry_r, damping=0.05
                     )
-                    if ok:
-                        break
-            if not ok:
+                    if okc:
+                        cands.append((float(np.sum(wrist_w * np.abs(qc - q_seed))), qc))
+            if not cands:
                 return None
+            cands.sort(key=lambda item: item[0])
+            q_sol = cands[0][1]
         waypoints.append(q_sol)
         q_seed = q_sol
     return waypoints
+
+
+def solve_ik_with_sol_space(
+    kin: M0609Kinematics,
+    pose_mm_deg: Sequence[float],
+    *,
+    sol_space: int = 2,
+    ref: int = 0,
+    q_cur_rad: Optional[np.ndarray] = None,
+    pos_tol_m: float = 2.0e-3,
+    rot_tol_rad: float = 1.0e-2,
+) -> tuple[List[float], bool]:
+    """Pure-Python M0609 IK solver implementing `dsr_msgs2/srv/Ikin` semantics.
+
+    Returns `(conv_posj_deg[6], success)`. Different `sol_space` values select deterministic
+    elbow/wrist seeds so callers (`solve_ik_deg`, `check_pose_reachable`) can search multiple
+    valid branches while rejecting solutions beyond joint limits.
+    """
+    if int(ref) not in (0, 2):
+        return [0.0] * 6, False
+    T_goal = doosan_zyz_to_matrix(pose_mm_deg)
+    p_des = T_goal[:3, 3]
+    R_des = T_goal[:3, :3]
+
+    nominal = np.radians([0.0, -5.0, 80.0, 0.0, 105.0, 0.0]).astype(np.float64)
+    q_cur = np.asarray(q_cur_rad, dtype=np.float64) if q_cur_rad is not None else nominal
+    seed_table = {
+        0: [q_cur, np.radians([0.0, 15.0, -80.0, 0.0, -105.0, 0.0])],
+        1: [np.radians([0.0, 20.0, 65.0, 0.0, 95.0, 0.0]), q_cur],
+        2: [nominal, q_cur],
+        3: [np.radians([0.0, -10.0, 95.0, 0.0, 85.0, 0.0]), q_cur],
+        4: [np.radians([0.0, 25.0, -65.0, 0.0, -95.0, 0.0]), q_cur],
+    }
+    seeds = seed_table.get(int(sol_space) % 5, [q_cur, nominal])
+
+    wrist_w = np.array([1.0, 1.0, 1.0, 2.5, 1.5, 2.5], dtype=np.float64)
+    best: Optional[tuple[float, np.ndarray]] = None
+    for sd in seeds:
+        for damp in (0.04, 0.01):
+            q_sol, pe, re, ok = kin.ik_tcp(
+                p_des, R_des, sd, max_iters=350, pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, damping=damp
+            )
+            if not ok or pe > pos_tol_m or re > rot_tol_rad:
+                continue
+            q_deg = np.degrees(q_sol)
+            if abs(float(q_deg[2])) > 149.0 or np.any(q_sol < kin.lower_limits - 1e-4) or np.any(q_sol > kin.upper_limits + 1e-4):
+                continue
+            cost = float(np.sum(wrist_w * np.abs(q_sol - q_cur)))
+            if best is None or cost < best[0]:
+                best = (cost, q_deg)
+    if best is None:
+        return [0.0] * 6, False
+    return [float(v) for v in best[1]], True
 
 
 @dataclass
@@ -199,6 +260,7 @@ def main() -> None:
         GetRobotMode,
         GetRobotState,
         GetToolForce,
+        Ikin,
         MoveJoint,
         MoveLine,
         MoveStop,
@@ -273,11 +335,12 @@ def main() -> None:
             self.rt_posj_pub = self.create_publisher(Float64MultiArray, f"{rt_prefix}/actual_joint_position", 10)
             self.rt_state_pub = self.create_publisher(Float64MultiArray, f"{rt_prefix}/robot_state", 10)
 
-            # 10 dsr_msgs2 services expected by m0609_arm.py
+            # 11 dsr_msgs2 services expected by m0609_arm.py (including motion/ikin for Phase 1/2 IK filtering)
             self.create_service(MoveLine, srv_prefix + "motion/move_line", self._cb_move_line, callback_group=self.cb)
             self.create_service(MoveJoint, srv_prefix + "motion/move_joint", self._cb_move_joint, callback_group=self.cb)
             self.create_service(MoveStop, srv_prefix + "motion/move_stop", self._cb_move_stop, callback_group=self.cb)
             self.create_service(CheckMotion, srv_prefix + "motion/check_motion", self._cb_check_motion, callback_group=self.cb)
+            self.create_service(Ikin, srv_prefix + "motion/ikin", self._cb_ikin, callback_group=self.cb)
             self.create_service(GetCurrentPosx, srv_prefix + "aux_control/get_current_posx", self._cb_get_posx, callback_group=self.cb)
             self.create_service(GetCurrentPosj, srv_prefix + "aux_control/get_current_posj", self._cb_get_posj, callback_group=self.cb)
             self.create_service(GetToolForce, srv_prefix + "aux_control/get_tool_force", self._cb_get_force, callback_group=self.cb)
@@ -453,6 +516,20 @@ def main() -> None:
                 busy = self.motion is not None
             res.status = DR_STATE_BUSY if busy else DR_STATE_IDLE
             res.success = True
+            return res
+
+        def _cb_ikin(self, req: Ikin.Request, res: Ikin.Response):
+            with self.lock:
+                q_cur = self.q_rad.copy()
+            conv_deg, ok = solve_ik_with_sol_space(
+                self.kin,
+                req.pos,
+                sol_space=int(req.sol_space),
+                ref=int(req.ref),
+                q_cur_rad=q_cur,
+            )
+            res.conv_posj = conv_deg
+            res.success = bool(ok)
             return res
 
         def _cb_get_posx(self, _req: GetCurrentPosx.Request, res: GetCurrentPosx.Response):

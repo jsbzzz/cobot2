@@ -60,6 +60,24 @@ def _bind_physics_material(prim, mat) -> None:
     )
 
 
+def _apply_tight_collision_offsets(
+    prim,
+    contact_offset_m: float = 0.002,
+    rest_offset_m: float = 0.0,
+) -> int:
+    """Apply tight PhysX contact/rest offsets on `prim` and colliding descendants to eliminate hover gaps."""
+    from pxr import PhysxSchema, Usd, UsdPhysics
+
+    updated = 0
+    for p in Usd.PrimRange(prim):
+        if p.HasAPI(UsdPhysics.CollisionAPI) or p.HasAPI(PhysxSchema.PhysxCollisionAPI):
+            capi = PhysxSchema.PhysxCollisionAPI.Apply(p)
+            capi.CreateContactOffsetAttr(float(contact_offset_m))
+            capi.CreateRestOffsetAttr(float(rest_offset_m))
+            updated += 1
+    return updated
+
+
 def _create_pbr_material(stage, path: str, mat_cfg: dict[str, Any], repo_root: Path):
     """Create a standard OpenUSD UsdPreviewSurface material with optional local PBR textures."""
     from pxr import Gf, Sdf, UsdShade
@@ -413,11 +431,12 @@ def build_tabletop_world(
     robot_xform = UsdGeom.Xform.Define(stage, "/World/Robot")
     robot_xform.GetPrim().GetReferences().AddReference(str(usd_path))
 
-    # Apply high friction to RG2 finger pads for reliable grasping
+    # Apply high friction and tight PhysX contact offsets to RG2 finger pads for realistic grasping
     for finger_name in ("rg2_left_inner_finger", "rg2_right_inner_finger"):
         fprim = find_prim_by_name(stage, finger_name)
         if fprim is not None:
             _bind_physics_material(fprim, grip_mat)
+            _apply_tight_collision_offsets(fprim, contact_offset_m=0.002, rest_offset_m=0.0)
 
     cam_prim = find_prim_by_name(stage, robot_cfg["camera"]["prim_name"])
     if cam_prim is None:
@@ -441,6 +460,9 @@ def build_tabletop_world(
         )
 
     # Spawn dynamic tabletop objects
+    phys_cfg = scene_cfg.get("physics") or {}
+    obj_contact_offset_m = float(phys_cfg.get("contact_offset_m", 0.002))
+    obj_rest_offset_m = float(phys_cfg.get("rest_offset_m", 0.0))
     object_paths: dict[str, str] = {}
     for spec in scene_cfg.get("objects", []):
         name = spec["name"]
@@ -451,6 +473,7 @@ def build_tabletop_world(
             mass_api = UsdPhysics.MassAPI.Apply(geom.GetPrim())
             mass_api.CreateMassAttr(float(spec.get("mass_kg", 0.15)))
             _bind_physics_material(geom.GetPrim(), grip_mat)
+            _apply_tight_collision_offsets(geom.GetPrim(), obj_contact_offset_m, obj_rest_offset_m)
         else:
             geom = _define_primitive(stage, path, spec)
             UsdPhysics.RigidBodyAPI.Apply(geom.GetPrim())
@@ -458,6 +481,7 @@ def build_tabletop_world(
             mass_api = UsdPhysics.MassAPI.Apply(geom.GetPrim())
             mass_api.CreateMassAttr(float(spec.get("mass_kg", 0.15)))
             _bind_physics_material(geom.GetPrim(), grip_mat)
+            _apply_tight_collision_offsets(geom.GetPrim(), obj_contact_offset_m, obj_rest_offset_m)
             if "material_pbr" in spec:
                 mat = _create_pbr_material(stage, f"/World/Materials/Mat_{name}", spec["material_pbr"], repo_root)
                 from pxr import UsdShade

@@ -18,6 +18,9 @@ import numpy as np
 
 DEFAULT_GRIP_MU: Tuple[float, float] = (1.2, 1.0)
 DEFAULT_FLOOR_MU: Tuple[float, float] = (0.65, 0.55)
+# Measured OnRobot RG2 closing speed at ~15 N (42.0 mm/s) across ~1.35 rad / 0.100 m stroke
+RG2_RAD_PER_METER: float = 13.5
+DEFAULT_RG2_SPEED_RAD_S: float = 0.0420 * RG2_RAD_PER_METER  # ~0.567 rad/s (~0.0095 rad/tick @ 60 Hz)
 
 
 @dataclass(frozen=True)
@@ -142,3 +145,52 @@ class CommandDelayBuffer:
             return arr.copy()
         self._buf.append(arr.copy())
         return self._buf.popleft()
+
+
+def resolve_rg2_max_step_rad(
+    robot_cfg: Dict[str, Any],
+    sim_hz: float,
+    cli_override_rad_s: float = -1.0,
+) -> float:
+    """Return max RG2 finger angular step [rad/tick] at ``sim_hz``.
+
+    ``cli_override_rad_s == 0`` disables ramping (instant step); ``< 0`` auto-reads
+    ``gripper.closing_speed_m_s * RG2_RAD_PER_METER`` when present or falls back to
+    ``DEFAULT_RG2_SPEED_RAD_S`` (~42 mm/s measured physical OnRobot RG2 speed at 15 N).
+    """
+    if sim_hz <= 0.0:
+        raise ValueError(f"sim_hz must be > 0, got {sim_hz}")
+    if float(cli_override_rad_s) == 0.0:
+        return 0.0
+    if float(cli_override_rad_s) > 0.0:
+        return float(cli_override_rad_s) / float(sim_hz)
+    grip = robot_cfg.get("gripper") or {}
+    spd_m_s = grip.get("closing_speed_m_s")
+    rad_s = float(spd_m_s) * RG2_RAD_PER_METER if spd_m_s is not None else DEFAULT_RG2_SPEED_RAD_S
+    return max(1e-4, rad_s / float(sim_hz))
+
+
+def step_toward_target(
+    cur_q: Sequence[float],
+    target_q: Sequence[float],
+    max_step_rad: float,
+) -> Tuple[np.ndarray, bool]:
+    """Rate-limit joint vector move toward ``target_q`` with uniform max-axis scaling.
+
+    Returns ``(next_q, moved)`` where ``moved`` is ``True`` if any axis changed by ``> 1e-5 rad``.
+    """
+    cur = np.asarray(cur_q, dtype=np.float64)
+    tgt = np.asarray(target_q, dtype=np.float64)
+    if cur.shape != tgt.shape or cur.ndim != 1:
+        raise ValueError(f"Shape mismatch: cur={cur.shape}, tgt={tgt.shape}")
+    if not (np.all(np.isfinite(cur)) and np.all(np.isfinite(tgt))):
+        raise ValueError("cur_q and target_q must be finite")
+    if max_step_rad < 0.0:
+        raise ValueError(f"max_step_rad must be >= 0, got {max_step_rad}")
+    delta = tgt - cur
+    max_d = float(np.max(np.abs(delta))) if delta.size else 0.0
+    if max_d <= 1e-5:
+        return tgt.copy(), False
+    if max_step_rad == 0.0 or max_d <= max_step_rad:
+        return tgt.copy(), True
+    return cur + delta * (max_step_rad / max_d), True

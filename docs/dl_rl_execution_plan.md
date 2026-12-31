@@ -1,145 +1,100 @@
-# DL(IL · VLA) 및 RL 기반 스킬 학습 패러다임 비교와 실행 계획
+# DL / RL 전환 실행 계획 (cobot2 정합 단일 기준선)
 
-본 문서는 보조공학 조작 시나리오(물체 특성별 적응 파지, 가변 위치 이동, 사용자 전달 후 수령 대기, 가려진 물체 탐색을 위한 방해물 치우기, 스위치/얇은 물체 접촉 조작)를 구현할 때 **① 개별 동작 분리 학습**, **② 가변 목표(`env_state`) 태스크 단위 E2E + `DL+F/T` 하이브리드 + 접촉 RL**, **③ 순수 Long-Horizon 단일 E2E**의 기술적 유불리를 비교하고, `cobot2_isaac` + `common_ros_ws` + 실사 PBR YCB 씬(`assistive_room_pbr.yaml`) 위에서의 실행·검증 계획을 정의합니다.
-
----
-
-## 1. 학습 패러다임 비교 분석: 동작 분리 vs 가변 목표 태스크 E2E vs Long-Horizon E2E
-
-검토 대상 아키텍처는 다음 세 가지로 구분된다.
-- **방식 A (개별 동작 별도 모델 분리)**: `pick`, `move/place`, `press` 등 단계마다 별도 네트워크를 학습해 상위 FSM으로 연결
-- **방식 B (가변 목표 태스크 단위 E2E + `DL+F/T` 하이브리드 + 접촉 RL + System 2 플래너)** *(채택 기준)*
-- **방식 C (순수 Long-Horizon 단일 E2E)**: "방해물 치우기 → 타겟 탐색 → 집기 → 전달 위치 이동 → 수령 대기 및 개방" 전체를 하나의 연속 정책으로 학습
-
-| 평가 축 | 방식 A: 개별 동작 별도 모델 | **방식 B: 가변 목표 태스크 E2E + `DL+F/T` + RL (채택)** | 방식 C: 순수 Long-Horizon E2E |
-|---|---|---|---|
-| **동작 연결 자연스러움** | `pick`→`place` 전환 지점 단절 | **접근~파지~목적지 이동~안착을 단일 6~12초 궤적으로 학습해 매끄럽게 연결** | 단일 궤적 내는 매끄러우나 중간 실수 시 복구 불가 |
-| **가변 목표 / 사용자 방향** | 이동 모듈을 별도로 호출해야 함 | **`wrist`+`top` 듀얼 카메라 + `params_json.env_state` 조건으로 가변 `xyz`/`yaw` 직접 반영** | 조합 폭발 $O(N \times M \times K)$ |
-| **물체 특성별 파지 디테일** | 파지 모델 내에서만 학습 | **실사 PBR YCB 메쉬 + 단일 멀티태스크 백본 공동 학습으로 형상 일반화 우수** | 긴 이동 구간에 모델 용량 분산 |
-| **버튼 누르기 (`PRESS`)** | 별도 정책/규칙 필요 | **DL이 정면/수직 `3~6 cm` 앞 정렬 접근 + `F/T ForceExceed` 종료 게이트 결합** | 과압(`20 N` 초과) 위험 증가 |
-| **비결정적 대기 HRI** (`받을 때까지 대기`) | 외부 게이트로 안정 처리 | **전달 자세 정지까지 E2E, 수령 개방은 결정론적 외력(`|ΔF| ≥ 4 N`)/음성 게이트 분리** | **취약**: 임의 대기 시간(2~20초) 동안 조기 개방·드리프트 발생 |
-| **가려짐 해소** (`치우고 찾기`) | 상위 플래너가 분기 | **System 2(`robot_scenario_manager`)가 `clear_obstacle` → 재관측 → 본 태스크 순으로 호출** | **취약**: 가려진 동안 비마르코프 목표 망각 |
-| **연속 힘 유지 RL** (`flat_card`) | 단기 접촉 구간 수렴 빠름 | **바닥 수직력 유지가 필수인 2~4초 슬라이드 접촉에만 PPO/Residual RL 집중** | **수렴 붕괴**: 장기 보상 신용 할당 실패 |
-
-### 채택 근거 요약 (5대 핵심 원리)
-
-1. **가변 목표 태스크 E2E (`env_state` + 듀얼 카메라)**
-   - `common_ros_ws`의 `lerobot_ros2_policy`는 `ExecuteSkill.params_json["env_state"]` → `observation.environment_state` 바인딩과 손목(`wrist`) + 조망(`top`) 다중 카메라 입력을 이미 지원한다.
-   - 따라서 `pick`과 `place/transport`를 인위적으로 쪼개지 않고 **`pick_and_place(env_state=목표 xyz)`**, **`pick_and_handover(env_state=사용자 xyz/방향)`**, **`clear_obstacle(env_state=치울 방향)`**을 6~12초 단일 태스크 E2E로 학습한다.
-2. **시각 Sim-to-Real Gap 차단 (실사 PBR YCB 에셋 + DR + Co-training)**
-   - 단색 기하 프록시(`box`/`cylinder`/`sphere`)는 파이프라인(Sim-to-Sim) 검증에만 제한하고, 본 학습에서는 `assistive_room_pbr.yaml`(공식 Isaac Sim 5.1.0 YCB `Axis_Aligned` 텍스처 메쉬 + 나무/마루 PBR 텍스처 + `convexDecomposition`/`convexHull` 충돌체)과 조명·배경·마찰 도메인 랜덤화(DR)를 사용한다.
-   - 실기 전이 단계에서는 시뮬 대량 학습 모델 위에 실기 M0609+RG2+D435i 소량 데모(20~50개)를 혼합 파인튜닝(Co-training)한다.
-3. **일반 버튼 누르기는 `DL + F/T 종료 게이트` 하이브리드**
-   - 단순 정면/수직 스위치(`call_button`, `lamp_switch`)는 연속 순응 제어가 필요 없으므로, DL이 그리퍼를 닫고 버튼 정면 `3~6 cm` 앞까지 자세를 맞춰 접근한 뒤 **저속 전진 + `ForceExceed("z", touch_force_n)` 감지 시 즉시 정지·후퇴**하도록 구성한다.
-4. **연속 힘 유지 접촉만 RL / Residual RL 집중**
-   - `flat_card` 슬라이드 파지처럼 바닥 수직력($F_z \in [3, 8]\,\text{N}$)을 **지속 유지하며 이동**해야 하는 2~4초 구간에만 PPO / Residual RL($a_t = a_t^{\text{base}} + \Delta a_t^{\text{res}}$)을 사용한다.
-5. **시간 비결정성과 POMDP 분리**
-   - 사람이 언제 받을지 모르는 대기(`wait_handover_release`)는 외력 당김(`|ΔF| >= 4 N`) / 음성 확인 게이트에, 가려진 목표물 재탐색은 System 2(`robot_scenario_manager`)에 분리한다.
+> **기준일 / 기준 커밋**: 2026-12-31 · `upstream/main` (`d304d4e`)  
+> **단일 계약 기준**: 본 문서는 `cobot2_isaac`의 시뮬·학습·평가 작업을 원본 `cobot2`의 정식 아키텍처([`interface_contract.md`](interface_contract.md), [`closed_loop_orchestrator_plan.md`](closed_loop_orchestrator_plan.md), [`multimodal_affordance_learning_roadmap.md`](multimodal_affordance_learning_roadmap.md))에 **갈아엎기 없이 1:1 정합**시키기 위한 실행 기준서입니다.  
+> **이전 실험 분류**: Round 1/2의 통째 `pick→transport→place` `ACT` 파일럿(`drawer_6dof_pilot_v1`, `drawer_mt_act_v2`)은 **파이프라인 관통 검증 아카이브**([`act_multitask_round2_plan_and_report.md`](act_multitask_round2_plan_and_report.md))로 마감합니다.
 
 ---
 
-## 2. 목표 통합 아키텍처 (`cobot2_isaac` + `common_ros_ws`)
+## 1. 핵심 아키텍처 결정: 통째 E2E 폐기 → 계층형 슬롯 교체
 
-```text
-[System 2: 상위 시나리오 추론 · 작업 기억 · 가려짐/HRI 분기]
-  시선(/gaze/ray) + 음성 의도 + 세그 가시성(detections_3d) 판단
-  (예: 타겟 가려짐/회랑 부족 시 clear_obstacle 선행, 전달 후 HRI 외력 대기)
-                         │
-                         ▼  RunScenario.action / 동적 스킬 디스패치
-[오케스트레이션 & 안전 경계 (common_ros_ws 표준 계약)]
-  robot_scenario_manager  ──(ExecuteSkill.action)──▶  스킬 서버 라우팅
-                                                        │
-        ┌───────────────────────────────────────────────┼──────────────────────────────────────────┐
-        ▼                                               ▼                                          ▼
-[System 1-A: 멀티태스크 IL/VLA]              [System 1-B: 접촉 특화 RL]                 [결정론적 HRI / 안전 게이트]
- lerobot_ros2_policy (ACT / SmolVLA)          isaac_rl_skill_node (PPO / Residual)       cobot2_control 프리미티브
- + universal_seg_tools (타겟 어텐션 마스크)    + 6축 외력(/rt_topic/external_tcp_force)   - wait_handover_release (4N 당김)
- - pick_object (형상별 파지 디테일)           - press_switch (스프링 버튼 컴플라이언스)  - lookout / 비상 외력 정지
- - clear_obstacle (방해물 옆으로 치우기)      - slide_pick_thin (6mm 카드 슬라이드)
- - place_on_target / move_to_handover         - residual_place (정밀 접촉 안착 보정)
-        │                                               │                                          │
-        └───────────────────────┬───────────────────────┘                                          │
-                                ▼                                                                  │
-                  robot_safety_filter (N-DoF 관절 스텝 · 리미트 · NaN 클램프)                      │
-                                │                                                                  │
-                                └───────────────────────┬──────────────────────────────────────────┘
-                                                        ▼
-             [공용 하위 HAL — 실기 M0609+RG2 / Gazebo / Isaac Sim 5.1.0 드롭인 브리지]
-```
+원본 `cobot2`의 제어·안전·데이터 계층을 버리지 않고, **알고리즘이 약한 병목 슬롯만 단계적으로 VLM / IL / Residual RL로 교체**합니다.
+
+| 구간 | 담당 계층 | 채택 이유 |
+| :--- | :--- | :--- |
+| **장거리 이동 · `TRANSPORT` · `LOOKOUT` · 정지** | **알고리즘 유지** (`amovel` / `MoveIt 2` + `ArmStep`) | 목적지 하드코딩·모드 평균화 원천 차단, `IK`·충돌·작업반경 안전 보장 |
+| **대상 지목 · 부위 어포던스 · 가림 해소** | **멀티모달(음성+시선) + Zero-shot VLM (`MOKA` / `ReKep`)** | 제어 코드 무수정으로 미등록 물체·부위 선택(`body` vs `handle`)·`PEEK_AROUND`/`CLEAR_BLOCKER` 확장 |
+| **비정형·연질 파지 / 동적 핸드오버** (`3~5 s`) | **모방학습 서브스킬** (`ACT` / `Diffusion Policy` / `DP3` / `SmolVLA`) | 짧은 시각-운동 구간에 모델 용량 집중, `ControllerType.SERVO_STREAM` 슬롯으로 이식 |
+| **연속 힘 유지 접촉 조작** (`2~4 s`) | **Residual RL + `HIL-SERL`** (`a = a_base + clip(Δa_RL, ±6 mm)`) | `SLIDE_TO_EDGE_PICK`·`PULL_ARTICULATED`·`INSERT_DOCK`의 마찰·끼임 반력 흡수 (`COMPLIANCE` 위 구동) |
+| **수령 대기 · 안전 정지 · 비상 개방** | **결정론적 하드 안전 게이트** (`StopFlags` · `Fail-Hold` · `|ΔF| >= 4 N`) | 비결정적 대기 시간·오탐·폭주로부터 실기 하드웨어 보호 |
+
+### 절대 불변식 (전 단계 공통)
+1. **단일 제어권**: 실기·Gazebo·Isaac Sim 모두 로봇·그리퍼 명령은 `cobot2_control/task_executor_node`(`ExecuteTask`, `ManualMove`, `/cobot2/emergency_stop`, `ArmStep`, `StopFlags`)를 경유한다. 정책 추론 노드가 `/sim/robot/joint_cmd`로 직결하는 경로는 오프라인 프로토타입 외에 금지한다.
+2. **실기 가능 입력 전용 (GT 격리)**: 학생 모델(IL/RL) 입력에는 **실제 로봇 센서로 계산 가능한 값**(D435i RGB-D, 픽셀/마스크, 표면 3D 점+노이즈, 관절 `q`, RG2 폭, 손목 F/T, 시선/음성 조건)만 허용한다. `/sim/debug/object_states` 중심 좌표와 `grasp_expert_6dof.py`는 **하네스/검증/Teacher 전용**으로 격리한다.
+3. **단일 데이터 스키마**: 실기·Gazebo·Isaac Sim 에피소드는 `BagRecorder(profile="train")` **Raw MCAP**을 단일 원본으로 삼고, 단일 변환기(`mcap_to_lerobot.py`)로 LeRobot v3 등 학습 포맷에 적재한다.
+4. **실측 캘리브레이션 우선 3-프로파일 분리**: Isaac Sim은 12-30 실측 완료된 [`m0609_rg2_d435i_real.yaml`](../configs/robot/m0609_rg2_d435i_real.yaml)(`real_cal`, 기본 ON: `170 ms` 지연 · `42 mm/s` RG2 · `0.05~0.07 N` F/T · 마찰 중앙값 `0.75/0.525`)을 기본으로 사용하고, Gazebo 공용 [`sim_noise_conservative.yaml`](../src/cobot2_sim/config/sim_noise_conservative.yaml)(`conservative`)은 미실측 최악 조건 스트레스 테스트에만 선택 적용한다(`ideal`은 디버그용).
 
 ---
 
-## 3. 원자 스킬 명세 및 입출력 설계
+## 2. 기존 브랜치 자산 분류 (혼선 · 중복 방지)
 
-### 3.1 공통 상태 · 행동 공간 (IL / VLA 트랙)
-- **제어 주기**: 정책 추론 및 명령 갱신 `10 Hz` (하위 Isaac Sim `SingleArticulation` 및 `robot_safety_filter`는 `50~60 Hz` 보간 구동)
-- **관측(Observation)**:
-  - `observation.images.wrist`: 손목 D435i RGB (`320×240` 또는 `640×480`, `rgb8`) + 선택적 `universal_seg_tools` 타겟 마스크 어텐션 바이어스(`attn_bias_mild`)
-  - `observation.images.top`: 작업대 전체 조망 RGB (`320×240` 이상, `rgb8` — 목적지·방해물·사용자 방향 문맥 유지용)
-  - `observation.state` (`float32[7]`): `[joint_1..joint_6 (rad), rg2_finger_joint (rad)]` (선택 확장: `external_tcp_force` `Fx, Fy, Fz`)
-  - `observation.environment_state` (`float32[4]`): 가변 목표 조건 `[goal_x_m, goal_y_m, goal_z_m, approach_yaw_rad]` (`ExecuteSkill.params_json["env_state"]`로 직결)
-  - `task` (`string`): 자연어 태스크 지시어 (예: `"pick up the banana and place it at the target position"`, `"pick up the mug and hand it over"`, `"press the call_button"`)
-- **행동(Action)**:
-  - `action` (`float32[7]`): 6-DoF 목표 관절 위치 청크 (`chunk_size = 20`, 2.0초 미래 궤적 예측 + `TemporalEnsembler`)
-
-### 3.2 태스크 카탈로그 (가변 목표 E2E + `DL+F/T` + RL)
-| 태스크 ID | 학습 방식 | `env_state` / 입력 조건 | 시작 → 종료 판정 |
-|---|---|---|---|
-| `pick_and_place` | Multi-Task IL/VLA (E2E) | `[goal_x, goal_y, goal_z, yaw]` (고정 구역 또는 가변 시선 좌표) | 관찰/임의 공중 자세 → 파지 → 목표 이동 → 안착·개방 (`6~12 s`) |
-| `pick_and_handover` | Multi-Task IL/VLA (E2E) | `[user_x, user_y, user_z, user_yaw]` (기본 `user_handover`, `ry≈135°`) | 관찰/임의 공중 자세 → 파지 → 사용자 방향 틸트 자세 도달·정지 |
-| `clear_obstacle` | Multi-Task IL/VLA (E2E) | `[drop_x, drop_y, drop_z, 0.0]` | 방해물 접근 → 파지 → 타겟 회랑 밖(`>= 10 cm`) 이동·개방 |
-| `press_button` | `DL + F/T` 하이브리드 | `[btn_x, btn_y, btn_z, normal_yaw]` | DL이 닫힌 그리퍼로 정면 `3~6 cm` 앞 정렬 접근 → 저속 전진 + `ForceExceed("z", 8.0 N)` 정지·후퇴 |
-| `wait_handover_release` | 결정론적 HRI 게이트 | `release_mode=hybrid` | `pick_and_handover` 정지 후 `|ΔF_tcp| >= 4.0 N` 당김 감지 또는 음성 확인 시 개방 |
-| `slide_pick_thin` | PPO / Residual RL | 저차원 22차원 상태 + 6축 F/T | 바닥 수직력($F_z \in [3, 8]\,\text{N}$) 유지 슬라이드 파지 (`2~4 s`) |
+| 경로 | 현재 역할 | 향후 취급 |
+| :--- | :--- | :--- |
+| `src/` (`cobot2_msgs`, `perception`, `control`, `orchestrator`, `hmi`, `sim`, `universal_seg_tools`) | 원본 `cobot2` 정본 (`upstream/main` `d304d4e`와 동일) | **단일 정본 유지** — Phase B/C PR 승격 대상 |
+| `sim/` (`run_tabletop_sim.py`, `isaac_dsr_controller_node.py`, `sim_calibration.py`, `world_builder.py`) | Isaac Sim 5.1.0 드롭인 하네스 | **유지 · 고도화** (Phase A 물리·`motion/ikin` 보강) |
+| `configs/robot/m0609_rg2_d435i_real.yaml` | 2026-12-30 실기 SysID/Hand-Eye/RG2 속도 프로파일 | **유지 · 기본 활성화** |
+| `launch/cobot2_isaac.launch.py`, `eval/verify_isaac_e2e.py` | Isaac Sim ↔ `cobot2` 스택 통합 런치/검증 | **유지 · 정합 갱신** (`SegmentAtPixel`·보수적 F/T·`enable_closed_loop_refine=false`) |
+| `adapters/grasp_pipeline.py`, `adapters/isaac_robot_driver.py` | 초기 Phase 0 프로토타입 (`cobot2_control` 우회) | **동결 (레거시 참고)** — 신규 기능 추가 금지 |
+| `data_gen/*`, `training/*`, `eval/act_policy_http_server.py`, `eval/eval_act_closed_loop.py` | Round 1/2 `ACT` 통째 E2E 파일럿 (`common_ros_ws`/`.npz`/HTTP 직결) | **동결 (파일럿 아카이브)** — Phase C 이후 MCAP 변환·서브스킬 평가기로 대체 |
 
 ---
 
-## 4. 단계별 구체 실행 계획 (Sprint 1 ~ 4)
+## 3. 단계별 실행 로드맵 및 의무 정합성 게이트
 
-### Sprint 1. 자동 시드 데이터 수집기 & 가변 목표 멀티태스크 `ACT` 파일럿
-1. **실사 PBR 환경 (`assistive_room_pbr.yaml`) 정리 & `Before` 기준선 고정 (`runs/baseline_algorithm/`)**
-   - `scripts/fetch_isaac_assets.py`로 수집한 공식 Isaac Sim 5.1.0 YCB `Axis_Aligned` 텍스처 에셋 + 나무/마루 PBR 작업대에서 `mug`, `banana`, `pudding_box`, `large_marker`, `call_button` 시야·간격·파지 여유(`grip_depth`)를 정돈한다.
-   - 학습 모델 도입 전, 고정 시드 평가셋에서 현행 `cobot2_perception` + `cobot2_control` 기준선을 `runs/baseline_algorithm/`에 먼저 보존한다.
-2. **가변 목표 태스크 E2E 자동 수집기 구현 (`data_gen/collect_lerobot_demos.py`)**
-   - `cobot2_control`의 6-DoF 플래너(`GraspTarget.quat_xyzw` 경사 접근, `ExecutionJitter` DART, `HANDOVER` `ry=135°`)를 전문가(Expert)로 돌려 텔레옵 없이 시드 데모를 자동 생성한다.
-   - 매 에피소드마다 물체 위치(`XY ±8 cm`), 회전(`Yaw ±90°`), 목표 좌표(`env_state=[goal_x, goal_y, goal_z, yaw]`), 조명 강도(`±25%`), 시작 팔 자세(홈 50% + 공중 임의 자세 50%)를 무작위화하고 **물리 성공 에피소드만 LeRobot 데이터셋으로 기록**한다.
-3. **1차 학습 및 폐루프 추론 연결**
-   - `pick_and_place` (120 ep) + `pick_and_handover` (60 ep) + `clear_obstacle` (60 ep) 파일럿 240 에피소드로 **`ACT` (`chunk_size=20`, `observation.environment_state` 포함)** 학습
-   - `common_ros_ws`의 `lerobot_ros2_policy` (`ExecuteSkill.action`, `params_json["env_state"]`) + `robot_safety_filter` → Isaac Sim 브리지로 폐루프 성공률 측정
+> **작업 원칙**: 각 단계 종료 시마다 **① 문서↔코드 정합성, ② 시나리오·데이터 흐름 일치, ③ `interface_contract.md` 5대 체크(`Zero-New-Debt`)**를 함께 점검하고 기록합니다.
 
-### Sprint 2. `SmolVLA` + 세그멘테이션 어텐션 개입 + `DL+F/T` 버튼 누르기 확장
-1. `assistive_room_pbr.yaml` 전체 YCB 에셋 + 조명/배경/마찰 도메인 랜덤화(DR)로 데이터셋 확장 (~600 에피소드)
-2. `press_button` 태스크(`DL 정면 3~6 cm 앞 정렬 접근 + ForceExceed("z", 8.0 N) 안전 정지·후퇴`)를 멀티태스크 데이터셋 및 실행기에 추가
-3. `SmolVLA` (~450M) 파인튜닝 및 `universal_seg_tools` (`attn_bias_mild`) 연동으로 미학습 배치/텍스처(OOD) 일반화 비교 + 실기 소량 데모(20~50개) Co-training 검증
+### Phase A. Isaac Sim 물리 충실도 보정 & 실기 동일 계약 검증장 정렬
+*선행 목표: 실기·Gazebo와 동일한 물리·노이즈·인터페이스 계약으로 검증 기반을 고정한다.*
 
-### Sprint 3. 연속 힘 유지 접촉 특화 RL / Residual RL (`slide_pick_thin`)
-1. **경량 접촉 RL 환경 (`sim/rl_contact_env.py`)**
-   - 관측(저차원 상태 + 외력, 총 22차원): `q(7) + q_dot(7) + tcp_to_target_est(3) + F_ext(3) + gripper_w(1) + contact_flag(1)`
-   - 행동(4차원): `[Δx, Δy, Δz, Δgrip]` (`±1.0 cm/step` 클램프, `robot_safety_filter` 한계 내)
-   - 보상 함수:
-     - `slide_pick_thin` (Residual RL): 알고리즘 접근 궤적 위에 테이블 수직 접촉력($F_z \in [3, 8]\,\text{N}$)을 유지하며 카드를 손가락 안으로 밀어 넣는 잔차 행동 학습
-2. 학습된 MLP 정책(수백 KB)을 `ExecuteSkill.action` 호환 ROS 2 노드로 감싸 `lerobot_ros2_policy`와 동일한 시나리오 매니저에서 호출 가능하게 통합
+1. **물리·궤적 보정 (`sim/run_tabletop_sim.py`, `sim/isaac_dsr_controller_node.py`)**
+   - **RG2 속도 램프**: 스텝 점프(`max_dq=0.927 rad`) 제거 → `m0609_rg2_d435i_real.yaml` 실측 속도(`close 42.0 mm/s`, `open 37.2 mm/s`) 기반 틱당 스텝 클램프.
+   - **접촉 갭 해소**: 오브젝트 및 RG2 핑거 패드 `contactOffset` / `restOffset` 축소(예: `2 mm / 0 mm`) 및 충돌 메쉬 점검.
+   - **손목 특이점 완화**: `side`/`oblique` 접근·이송 시 `j5 ≈ 0°` 통과로 인한 `joint_4/6` 급변(`p99 dq=0.16 rad`, 팔의 6~10배) 완화.
+   - **보수적 노이즈/지연 기본화**: `sim_calibration.py`(`arm_delay=170 ms`, `ft_noise`, `depth_near=0.28 m`, 마찰 DR) 옵션을 `sim_profile=conservative`로 Gazebo와 기준 정렬.
+2. **`motion/ikin` 서비스 구현 (`sim/isaac_dsr_controller_node.py`)**
+   - 현재 미구현으로 `check_pose_reachable()`가 `ikin_unavailable`로 우회 중 → `dsr_msgs2/srv/Ikin` 서비스를 `M0609Kinematics`로 구현해 Phase 1 사전 검사와 Phase 2 다중 후보 IK 필터를 Isaac Sim에서도 동일하게 구동.
+3. **GT 배제 풀스택 검증 (`launch/cobot2_isaac.launch.py`, `eval/verify_isaac_e2e.py`)**
+   - `SegmentAtPixel.action`(`16UC1`) + `grasp_estimator_node` + `task_orchestrator_node` + `task_executor_node` 연결.
+   - `baseline_before_6dof`의 4개 대표 상황(박스 위 원거리 바나나, 바닥 마커, 오렌지, 인접 공구)을 Isaac Sim에 대응 재현.
 
-### Sprint 4. 가려짐 해소 · 수령 대기 포함 복합 시나리오 E2E 조립
-- 상위 디스패처(`adapters/hierarchical_scenario_runner.py` + `robot_scenario_manager`) 구현:
-  1. 목표 물체 가시성 및 주변 장애물 회랑(`detections_3d` 거리 `< 8 cm` 또는 가려짐) 확인
-  2. 방해물 존재 시 `ExecuteSkill(clear_obstacle)` 자동 선행 → 재관측 루프(최대 2회)
-  3. 타겟 확보 시 목적에 따라:
-     - `PLACE`: `ExecuteSkill(pick_and_place, params_json={"env_state": [...]})`
-     - `HANDOVER`: `ExecuteSkill(pick_and_handover, params_json={"env_state": [...]})` → `wait_handover_release`(외력 당김 `|ΔF| >= 4 N` 대기)
-     - `PRESS`: `ExecuteSkill(press_button)` (`DL + F/T 종료 게이트`)
-     - `SLIDE_CARD`: `ExecuteSkill(slide_pick_thin)` (RL 서버 호출)
+- **Phase A 정합성 게이트**: GT 토픽 의존 `0`건 · `motion/ikin` 동작 확인 · RG2/손목/갭 Before-After 개별 원본 영상 확인 · `cobot2_control` `StopFlags` 무우회.
+
+### Phase B. 원본 `cobot2` Phase 2 (6-DoF 다중 후보) & Phase 3 (`Active Viewpoint`) 구현·검증
+*선행 목표: `baseline_before_6dof/report.md`의 다음 공식 마일스톤을 Isaac Sim에서 검증 후 `upstream` PR로 승격한다.*
+
+- **현재 구현 상태 확인 (`2026-12-31`)**:
+  - **Phase 2 (다중 후보 6-DoF 충돌/IK 필터)**: ThinkBook `feat/robot-tasks` (`bc643dd..f745d28`, **`upstream/main` 미푸시**)에서 **Step 2-A/2-B/2-C 구현 완료**(`grasp_6dof_selector.py`, `surface_normal.py`, `grasp_refine.py` 6-DoF 유지, `solve_ik_deg` 벽면 `PRESS`, Gazebo 4개 씬). `cobot2_isaac`에서는 **재구현하지 않고 `upstream/main` 푸시 후 머지**하며, 선행으로 겹치지 않는 `sim/isaac_dsr_controller_node.py`의 `motion/ikin` 서비스를 구현한다.
+  - **Phase 3 (`Viewpoint-Aligned Active Grasp` / NBV BT)**: 설계 완료(`needs_nbv` 훅만 존재), 구현 대기.
+- **검증 시나리오**: `01_banana_on_box` 원거리·단차 완주, 지지면 충돌 `0`건, `03_orange` 폭 오차 축소, `02_marker`/`04_hammer` 회귀 없음.
+
+- **Phase B 정합성 게이트**: `GraspTarget` / `EstimateGrasp` 계약 확장 시 `interface_contract.md` 선갱신 · `src/` 순수 도메인/ROS 노드 분리 유지 · 실기 `Before` 대비 1:1 지표 비교 리포트.
+
+### Phase C. 제어 슬롯 개방 & 단일 데이터 파이프라인 구축
+*선행 목표: 학습 정책이 `cobot2_control` 안전 래퍼 안으로 정식 들어올 입구를 만든다.*
+
+1. **`m0609_arm.py` 제어 슬롯 실제 구현**: 예약만 된 `ControllerType.COMPLIANCE`(`task_compliance_ctrl`, `set_desired_force`) 및 `ControllerType.SERVO_STREAM`(`servol_stream`, `speedl_stream`) 어댑터 추가 (실기·Gazebo·Isaac Sim 동일 계약).
+2. **`mcap_to_lerobot.py` 단일 변환기**: `BagRecorder(profile="train")` Raw MCAP → LeRobot v3 변환기 구현(실기/Gazebo/Isaac Sim 공통 스키마).
+3. **`ObjectAffordanceResolver` 경계 분리 & `GazeSnapshot` 스키마**: `robot_tasks.py`의 평탄 프리셋을 플러그인 함수로 분리해 S2(YAML) → S3(MOKA VLM) 교체를 단순화.
+4. **엄격한 에피소드 품질/버킷 게이트** (Round 2 결함 재발 방지):
+   - 배치 태스크(`place_at`, `clear_obstacle`): `XY` + **`Z` 안착 오차 + 직립(`tilt_deg`) + 정지 속도 + 그리퍼 개방** 동시 검증.
+   - `handover`: `lift >= 50 mm OR disp >= 80 mm` 폐기 → **해제 직전 시점 `goal_xyz` 3D 반경 내 + 실제 파지 유지(`grip_detected`/폭)** 검증.
+   - `(task, object, style)` **버킷별 목표 건수 쿼터** + 실패 자동 재시도 보충.
+   - `clear_obstacle` / `place_at` 자연어 문구(`left`/`right`/`aside`)와 실제 목표 좌표 의미 일치.
+
+- **Phase C 정합성 게이트**: `COMPLIANCE`/`SERVO_STREAM` 경계 단위 테스트 · MCAP 왕복 검증 · 불량(`ep_0018/0024` 유형) 차단 테스트 통과.
+
+### Phase D. 3-트랙 DL/RL 선택적 투입 (서브스킬 한정)
+1. **트랙 1 — Zero-shot VLM 어포던스 & 능동 탐색**: `MOKA` 시각 마크 부위 선택 + `Proto-B`(2.5D 가림 그림자 `PEEK_AROUND`) + `Proto-C`(`CLEAR_BLOCKER` → 기존 `PLACE_AT`/`PUSH_SLIDE` 재조합).
+2. **트랙 2 — 서브스킬 IL (`ACT` / `Diffusion Policy` / `DP3`)**: `3~5 s` 비정형·연질 파지 및 동적 핸드오버 구간만 **실기 가능 입력**으로 학습 → `SERVO_STREAM` 슬롯으로 구동 (`StopFlags` 상시 감시).
+3. **트랙 3 — 접촉 Residual RL + `HIL-SERL`**: `SLIDE_TO_EDGE_PICK`·`PULL_ARTICULATED`·`INSERT_DOCK` (`2~4 s`)만 `COMPLIANCE` 위 `|Δp| <= 6 mm` 잔차 보정으로 Isaac Sim/Lab 사전학습 → 실기 HMI 개입 MCAP으로 온라인 미세조정.
 
 ---
 
-## 5. 검증 · 관측 계획 (Verification & Observability Gate)
+## 4. 단위 작업 체크리스트 (매 작업 완료 시 갱신)
 
-1. **`Before` 기준선 포착 (`runs/baseline_algorithm/`)**
-   - 학습 정책 도입 전, 고정 시드 평가셋(물체별 10회: 단일 파지 / 인접 방해물 배치 / 스위치 누름 / 얇은 카드)에서 현재 알고리즘 스택(`cobot2_control`)의 성공률, 평균 완료 시간(`s`), 피크 외력(`N`), 배치 오차(`mm`), 실패 원인을 `metrics.json`·`summary.csv` 및 케이스별 원본 해상도 PNG로 먼저 보존한다.
-2. **내부 중간 상태 노출 및 개별 원본 산출물 (`runs/<sprint_id>/`)**
-   - **데이터셋 감사 (`runs/dataset_audit/`)**: 수집된 에피소드의 관절 속도·외력 분포 히스토그램 CSV/PNG 및 에피소드별 시작/접촉/종료 원본 프레임 PNG(단일 저해상도 그리드 병합 대신 개별 원본 우선 보존).
-   - **IL/VLA 진단**: `lerobot_ros2_policy`의 `telemetry` (`infer_ms`, `target_attention`, `distractor_attention`), 어텐션 오버레이(`attn/wrist/image_raw`) 개별 PNG, 청크 전환 시점의 관절 명령 불연속량(`max |Δq| rad`) 시계열 CSV.
-   - **RL 진단**: 학습 스텝별 성공률·보상·피크 외력 곡선 CSV/PNG 및 테스트 실행 시 `시간 vs (TCP Z, 버튼 변위 mm, 외력 Fz N)` 시계열 리포트.
-3. **모듈 경계(Seam) 및 다회차 리셋 오염 검증**
-   - **경계 계약 테스트**: `cobot2` (`joint_1..6` + `rg2`, `rad`, `rgb8`) ↔ `lerobot_ros2_policy` ↔ `robot_safety_filter` 간 관절 인덱스 순서·단위·이미지 채널 일치 단위 테스트, 비정상 입력(빈 세그 마스크, NaN 깊이, 타임아웃 취소) 방어 테스트.
-   - **연속 에피소드 상태 오염 검증**: 시뮬레이터 재기동 없이 `Episode 1 → Reset → Episode 2 ... → Episode 10` 연속 실행 시 `TemporalEnsembler` 버퍼, `tf2` 캐시, F/T 센서 영점(`tare`)이 누적 오차 없이 초기화되는지 검증한다.
+- [x] **Phase A-1**: `sim/run_tabletop_sim.py` RG2 속도 램프(`0.567 rad/s`, `max Δq/0.1s: 0.927→0.057 rad`) · `contactOffset=2mm/restOffset=0mm` · `isaac_dsr_controller_node.py` `j5` 특이점 최소 변위 선택 & `motion/ikin` 서비스 구현 *(단위 `10/10`, 라이브 `runs/phase_a1_verify/` 검증 완료; 보수적 노이즈/지연 기본화 CLI 연결은 Phase A-2와 병행)*
+- [ ] **Phase A-2**: `launch/cobot2_isaac.launch.py` 정합화 (`enable_closed_loop_refine=false`, `remote_seg_fallback_local=false`, 보수적 F/T 인자) + `SegmentAtPixel` E2E 재검증
+- [ ] **Phase B-1**: Phase 2 다중 후보 6-DoF 샘플링 + 7-link RG2 지지면 충돌 + `/motion/ikin` 필터
+- [ ] **Phase B-2**: Phase 3 `Viewpoint-Aligned Active Grasp` (`Coarse → Look-at → Fine → TOOL Z`)
+- [ ] **Phase C**: `COMPLIANCE`/`SERVO_STREAM` 구현 + `mcap_to_lerobot.py` + `ObjectAffordanceResolver` + 엄격 성공 필터/쿼터
+- [ ] **Phase D**: VLM 어포던스 / `PEEK_AROUND` / 서브스킬 IL / 접촉 Residual RL 순차 적용

@@ -21,8 +21,9 @@ from pathlib import Path
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -30,21 +31,29 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def generate_launch_description() -> LaunchDescription:
     urdf_default = str(REPO_ROOT / "assets" / "m0609_rg2_d435i.urdf")
     dsr_script = str(REPO_ROOT / "sim" / "isaac_dsr_controller_node.py")
+    conservative_yaml = PathJoinSubstitution([
+        FindPackageShare("cobot2_sim"), "config", "sim_noise_conservative.yaml"
+    ])
 
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
 
     args = [
         DeclareLaunchArgument("urdf_path", default_value=urdf_default),
-        DeclareLaunchArgument("tcp_z_mm", default_value="222.0"),
+        DeclareLaunchArgument("tcp_z_mm", default_value="210.43", description="210.43 (real GripperDA_v2) | 222.0 (legacy sim)"),
         DeclareLaunchArgument("floor_z_m", default_value="0.099"),
         DeclareLaunchArgument("zones_config", default_value=""),
-        DeclareLaunchArgument("perception_mode", default_value="rgbd_click"),
+        DeclareLaunchArgument("sim_profile", default_value="real_cal", description="real_cal | conservative | ideal"),
+        DeclareLaunchArgument("perception_mode", default_value="auto", description="auto | local_rgbd_pca | remote_seg"),
+        DeclareLaunchArgument("remote_seg_fallback_local", default_value="false"),
         DeclareLaunchArgument("self_filter_mode", default_value="urdf_mesh"),
         DeclareLaunchArgument("start_estimator", default_value="true"),
         DeclareLaunchArgument("start_executor", default_value="true"),
         DeclareLaunchArgument("auto_move_lookout", default_value="false"),
-        DeclareLaunchArgument("enable_closed_loop_refine", default_value="true"),
+        DeclareLaunchArgument("enable_closed_loop_refine", default_value="false"),
+        DeclareLaunchArgument("record_bag", default_value="false"),
+        DeclareLaunchArgument("bag_profile", default_value="debug", description="debug | train"),
+        DeclareLaunchArgument("bag_dir", default_value=""),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
     ]
 
@@ -84,7 +93,12 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
     )
 
-    gz_ft_bridge = Node(
+    # sim_profile:
+    #   - real_cal (default): Isaac Sim injects measured 12-30 HF F/T noise + 170 ms arm delay + 42 mm/s RG2;
+    #     avoid double-injecting Gazebo's 12-29 worst-case 0.5 N noise on top.
+    #   - conservative: additionally layers cobot2_sim/config/sim_noise_conservative.yaml (stress test).
+    #   - ideal: clean zero-bias/latency bridge (use with --no-ft-noise --arm-delay-s 0.0 on sim).
+    gz_ft_bridge_base = Node(
         package="cobot2_sim",
         executable="gz_ft_and_button_bridge",
         name="gz_ft_and_button_bridge",
@@ -92,6 +106,21 @@ def generate_launch_description() -> LaunchDescription:
             "auto_register_tcp": False,
             "use_sim_time": LaunchConfiguration("use_sim_time"),
         }],
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration("sim_profile"), "' != 'conservative'"])),
+        output="screen",
+    )
+    gz_ft_bridge_conservative = Node(
+        package="cobot2_sim",
+        executable="gz_ft_and_button_bridge",
+        name="gz_ft_and_button_bridge",
+        parameters=[
+            conservative_yaml,
+            {
+                "auto_register_tcp": False,
+                "use_sim_time": LaunchConfiguration("use_sim_time"),
+            },
+        ],
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration("sim_profile"), "' == 'conservative'"])),
         output="screen",
     )
 
@@ -101,6 +130,7 @@ def generate_launch_description() -> LaunchDescription:
         name="cobot2_grasp_estimator",
         parameters=[{
             "perception_mode": LaunchConfiguration("perception_mode"),
+            "remote_seg_fallback_local": LaunchConfiguration("remote_seg_fallback_local"),
             "self_filter_mode": LaunchConfiguration("self_filter_mode"),
             "floor_z_m": LaunchConfiguration("floor_z_m"),
             "use_sim_time": LaunchConfiguration("use_sim_time"),
@@ -121,6 +151,9 @@ def generate_launch_description() -> LaunchDescription:
             "rg2_probe_timeout_s": 3.0,
             "auto_move_lookout": LaunchConfiguration("auto_move_lookout"),
             "enable_closed_loop_refine": LaunchConfiguration("enable_closed_loop_refine"),
+            "record_bag": LaunchConfiguration("record_bag"),
+            "bag_profile": LaunchConfiguration("bag_profile"),
+            "bag_dir": LaunchConfiguration("bag_dir"),
             "use_sim_time": LaunchConfiguration("use_sim_time"),
         }],
         condition=IfCondition(LaunchConfiguration("start_executor")),
@@ -132,7 +165,8 @@ def generate_launch_description() -> LaunchDescription:
         d435i_static_tf,
         isaac_dsr_ctrl,
         gz_rg2_bridge,
-        gz_ft_bridge,
+        gz_ft_bridge_base,
+        gz_ft_bridge_conservative,
         grasp_estimator,
         task_executor,
     ])
