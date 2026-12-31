@@ -1,0 +1,122 @@
+# Permanent regression & OOD benchmark scene modeled after:
+#   docs/experiments/baseline_before_6dof/report.md (2026-12-30 real hardware Before baseline)
+# Aligned with src/cobot2_control/config/zones_real.yaml (floor_z_m = 0.0295 m).
+#
+# Reused across:
+#   - Phase B: 6-DoF multi-candidate IK/collision & Viewpoint-Aligned Active Grasp Before/After
+#   - Phase D: Out-of-distribution edge-case evaluation for learned IL / RL policies
+scene:
+  name: baseline_before_6dof
+  up_axis: Z
+  meters_per_unit: 1.0
+  robot_pose_preset: lookout
+  floor_z_m: 0.0295
+  use_default_tabletop: false
+
+lighting:
+  dome_intensity: 800.0
+  key_intensity: 1400.0
+  key_rotate_xyz_deg: [38.0, 0.0, 28.0]
+
+overview_camera:
+  enabled: true
+  position_m: [1.35, 0.95, 0.88]
+  target_m: [0.42, 0.18, 0.08]
+  width: 960
+  height: 720
+  focal_length_mm: 20.0
+
+static_fixtures:
+  - name: room_floor
+    shape: box
+    size_m: [4.0, 4.0, 0.04]
+    position_m: [0.0, 0.0, -0.62]
+    collider: true
+    material_pbr:
+      diffuse_texture: assets/external/textures/Parquet_Color.png
+      normal_texture: assets/external/textures/Parquet_Normal.png
+      roughness_texture: assets/external/textures/Parquet_Rough.png
+      uv_scale: [0.8, 0.8]
+
+  - name: robot_pedestal
+    shape: box
+    size_m: [0.30, 0.30, 0.60]
+    position_m: [0.0, 0.0, -0.30]
+    color_rgb: [0.28, 0.30, 0.34]
+    collider: true
+
+  # Workbench top surface at Z = 0.0295 m (matches zones_real.yaml floor_z_mm = 29.5)
+  - name: workbench
+    shape: box
+    size_m: [1.20, 1.30, 0.040]
+    position_m: [0.42, 0.10, 0.0095]
+    collider: true
+    material_pbr:
+      diffuse_texture: assets/external/textures/WallWood_Color.png
+      normal_texture: assets/external/textures/WallWood_Normal.png
+      roughness_texture: assets/external/textures/WallWood_Rough.png
+      uv_scale: [1.2, 1.2]
+
+  - name: robot_mount_plate
+    shape: box
+    size_m: [0.22, 0.22, 0.002]
+    position_m: [0.0, 0.0, 0.0305]
+    color_rgb: [0.72, 0.74, 0.76]
+    collider: false
+
+  # Case 01 support: storage box elevating distant banana (r ~= 639.9 mm, top Z = 0.1015 m)
+  - name: storage_box
+    shape: box
+    size_m: [0.24, 0.24, 0.072]
+    position_m: [0.4744, 0.4295, 0.0655]
+    color_rgb: [0.68, 0.71, 0.75]
+    collider: true
+
+objects:
+  # Case 01: distant banana on elevated storage box (real ref: base=[474.4, 429.5, 119.6] mm, r=639.9 mm)
+  - name: banana
+    shape: usd
+    usd_path: assets/external/ycb/011_banana.usd
+    position_m: [0.4744, 0.4295, 0.1015]
+    yaw_deg: -79.0
+    place_on_floor: true
+    place_on_floor_z: 0.1015
+    collider_mode: convexDecomposition
+    mass_kg: 0.12
+
+  # Case 02: thin board marker on workbench (real ref: [467.2, 110.7] mm, width=17.5 mm)
+  - name: large_marker
+    shape: usd
+    usd_path: assets/external/ycb/040_large_marker.usd
+    position_m: [0.4672, 0.1107, 0.0295]
+    yaw_deg: 25.0
+    place_on_floor: true
+    place_on_floor_z: 0.0295
+    collider_mode: convexHull
+    mass_kg: 0.04
+
+  # Case 03: round orange on workbench (real ref: [296.1, 62.8] mm, diameter=75.0 mm)
+  - name: orange
+    shape: sphere
+    radius_m: 0.0375
+    position_m: [0.2961, 0.0628, 0.0670]
+    color_rgb: [0.95, 0.45, 0.05]
+    mass_kg: 0.16
+
+  # Case 04: hammer adjacent to screwdriver (real ref: handle [466.8, 84.0], head [553.4, 67.6] mm)
+  # Shifted slightly in -Y relative to marker so marker and tool pair don't physically intersect.
+  - name: hammer_proxy
+    shape: box
+    size_m: [0.200, 0.026, 0.026]
+    position_m: [0.510, -0.020, 0.0425]
+    yaw_deg: -11.0
+    color_rgb: [0.20, 0.34, 0.40]
+    mass_kg: 0.35
+
+  - name: driver_proxy
+    shape: box
+    size_m: [0.165, 0.018, 0.018]
+    position_m: [0.505, -0.052, 0.0385]
+    yaw_deg: -11.0
+    color_rgb: [0.88, 0.72, 0.12]
+    mass_kg: 0.09

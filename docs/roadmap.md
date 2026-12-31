@@ -39,7 +39,7 @@
 - [x] `sim/run_tabletop_sim.py`: RG2 실측 속도(`42 / 37.2 mm/s`) 램프, `contactOffset=0.002 m / restOffset=0.0 m` 적용 (`runs/phase_a1_verify/` 확인)
 - [x] `sim/isaac_dsr_controller_node.py`: `j5 ≈ 0°` 특이점 최소 변위 선택 + **`motion/ikin` (`Ikin`) 서비스 구현** (`runs/phase_a1_verify/` 확인)
 - [x] `launch/cobot2_isaac.launch.py`: `sim_profile:=real_cal` 기본(`tcp_z_mm=210.43`), `enable_closed_loop_refine:=false`, `remote_seg_fallback_local:=false`, `BagRecorder` MCAP 연결 및 `banana` `PLACE_AT` 풀스택 `SUCCEEDED` (`runs/phase_a2_e2e_v3/`, 배치 오차 `1.9 mm`)
-- [ ] `baseline_before_6dof` 4개 대표 상황(박스 위 원거리 바나나, 바닥 마커, 오렌지, 인접 공구) Isaac Sim 재현 검증
+- [x] `baseline_before_6dof` 4개 대표 상황 상시 회귀/OOD 평가 씬 및 하네스 구축 (`configs/scenes/baseline_before_6dof.yaml`, `eval/verify_baseline_before_6dof.py`, `runs/baseline_before_6dof_isaac/`: 오렌지 폭 `66.1 mm` vs 실기 `67.1 mm` `-1.0 mm` 정합, 마커 `H=15.4 mm`, 해머/드라이버 분리 `W=25.9 mm`, 원거리 바나나 `r=639.9 mm` `lookout` 시야 밖 검출)
 
 ### Phase B. 원본 `cobot2` Phase 2 · Phase 3 · `MoveIt 2` 검토 머지 및 검증
 - [ ] Phase 2: ThinkBook `feat/robot-tasks` 6-DoF 샘플링 + 7-link RG2 지지면 충돌 필터 + `/motion/ikin` + 벽면 `PRESS` 머지·검증 *(알고리즘 Teacher 고도화; `MoveIt 2` 연동 검토 결과 포함)*
