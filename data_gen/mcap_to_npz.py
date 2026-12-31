@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
 from pathlib import Path
 from typing import Any, Optional
 
@@ -38,6 +39,32 @@ from data_gen.mcap_sync import (
     parse_episode_meta,
     resample_episode_streams,
 )
+from data_gen.target_vec import (
+    TARGET_VEC7_NAMES,
+    TargetNoiseConfig,
+    compute_target_vec7,
+    quat_xyzw_to_approach_axis,
+)
+
+
+def _load_attempts_ledger(paths: list[Path]) -> dict[str, tuple[bool, str]]:
+    """Map `<run_id>_ep<attempt:04d>` -> `(ok, error_code)` from harness `attempts.jsonl` files."""
+    out: dict[str, tuple[bool, str]] = {}
+    for p in paths:
+        rp = p.expanduser().resolve()
+        if not rp.is_file():
+            raise FileNotFoundError(f"attempts ledger not found: {rp}")
+        run_id = rp.parent.name
+        for line in rp.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if "attempt" not in rec:
+                continue
+            tid = str(rec.get("task_id") or f"{run_id}_ep{int(rec['attempt']):04d}")
+            out[tid] = (bool(rec.get("ok", False)), str(rec.get("error", "") or "REJECTED"))
+    return out
 
 
 def _discover_bag_dirs(inputs: list[Path]) -> list[Path]:
@@ -240,6 +267,25 @@ def main() -> int:
         default="abs_q",
         help="Action encoding written into `.npz`: abs_q (default) | delta_q | delta_tcp (SE(3) base-frame)",
     )
+    parser.add_argument(
+        "--attempts-jsonl",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional sim-harness attempts.jsonl file(s) to drop slips/GOAL_MISS/DISTURBANCE missed by sensor-only checks",
+    )
+    parser.add_argument(
+        "--env-state-mode",
+        choices=("legacy10", "target_vec7", "none"),
+        default="legacy10",
+        help="Conditioning vector stored in `env_state`: legacy10 | target_vec7 (TCP-relative) | none (0-D)",
+    )
+    parser.add_argument("--target-bias-pos-m", type=float, default=0.0, help="Episode-fixed position bias radius [m]")
+    parser.add_argument("--target-bias-rot-deg", type=float, default=0.0, help="Episode-fixed approach tilt bias [deg]")
+    parser.add_argument("--target-jitter-pos-m", type=float, default=0.0, help="Per-step small position jitter radius [m]")
+    parser.add_argument("--target-jitter-rot-deg", type=float, default=0.0, help="Per-step small angular jitter [deg]")
+    parser.add_argument("--target-dropout-prob", type=float, default=0.0, help="Episode probability of zeroing target_vec7")
+    parser.add_argument("--noise-seed", type=int, default=42, help="RNG seed for offline target_vec7 noise injection")
     args = parser.parse_args()
 
     bag_dirs = _discover_bag_dirs(args.bag_root)
@@ -271,6 +317,20 @@ def main() -> int:
     has_top_count = 0
     quota = BucketQuotaTracker(default_target=int(args.max_per_bucket))
     quality_th = QualityThresholds(max_force_n=float(args.max_force_n) if args.max_force_n > 0 else QualityThresholds().max_force_n)
+    ledger_map = _load_attempts_ledger(args.attempts_jsonl) if args.attempts_jsonl else {}
+    noise_cfg = TargetNoiseConfig(
+        bias_pos_m=float(args.target_bias_pos_m),
+        bias_rot_deg=float(args.target_bias_rot_deg),
+        jitter_pos_m=float(args.target_jitter_pos_m),
+        jitter_rot_deg=float(args.target_jitter_rot_deg),
+        dropout_prob=float(args.target_dropout_prob),
+    )
+    noise_rng = random.Random(int(args.noise_seed))
+    env_state_names = (
+        TARGET_VEC7_NAMES
+        if args.env_state_mode == "target_vec7"
+        else (() if args.env_state_mode == "none" else ENV_STATE10_NAMES)
+    )
 
     for bag_dir in bag_dirs:
         resolved_wrist = _resolve_wrist_topic(bag_dir, args.wrist_topic)
@@ -294,6 +354,12 @@ def main() -> int:
             cfg=cfg,
         )
         drop_reason = ep.drop_reason
+        if not drop_reason and ledger_map:
+            lentry = ledger_map.get(meta.task_id)
+            if lentry is None:
+                drop_reason = f"HARNESS_MISSING({meta.task_id})"
+            elif not lentry[0]:
+                drop_reason = f"HARNESS_REJECT({lentry[1]})"
         if not drop_reason and args.strict_quality:
             outcome = extract_sensor_outcome(
                 action=meta.action,
@@ -365,6 +431,23 @@ def main() -> int:
             except ValueError as exc:
                 drop_reason = f"ACTION_ENCODE_ERR({exc})"
 
+        vec_diag: dict[str, Any] = {}
+        if not drop_reason:
+            if args.env_state_mode == "target_vec7":
+                t_z = meta.target_grasp_z_m if meta.target_grasp_z_m is not None else meta.target_base_m[2]
+                t_pos = (meta.target_base_m[0], meta.target_base_m[1], t_z)
+                app_dir = quat_xyzw_to_approach_axis(meta.target_quat_xyzw)
+                env_out, vec_diag = compute_target_vec7(
+                    tcp_out,
+                    t_pos,
+                    app_dir,
+                    meta.target_width_m,
+                    noise_cfg=noise_cfg,
+                    rng=noise_rng,
+                )
+            elif args.env_state_mode == "none":
+                env_out = np.zeros((state_out.shape[0], 0), dtype=np.float32)
+
         bucket_key = quota.key(meta.action, meta.target_name, "unspecified")
         kept = quota.record(bucket_key, accepted=not bool(drop_reason), drop_reason=drop_reason)
         if not drop_reason and not kept:
@@ -385,6 +468,9 @@ def main() -> int:
             "has_wrist": (wrist_out is not None) if not drop_reason else False,
             "has_top": (top_out is not None) if not drop_reason else False,
             "phases": ",".join(ph_vocab_out) if not drop_reason else "",
+            "bias_pos_mm": vec_diag.get("bias_pos_mm", ""),
+            "bias_rot_deg": vec_diag.get("bias_rot_deg", ""),
+            "vec_dropped": vec_diag.get("dropped", ""),
         }
         summary_rows.append(row)
 
@@ -454,7 +540,17 @@ def main() -> int:
         "state_names": list(ARM_STATE_NAMES),
         "action_space": str(args.action_space),
         "action_names": list(action_names_for(args.action_space)),
-        "env_state_names": list(ENV_STATE10_NAMES),
+        "env_state_mode": str(args.env_state_mode),
+        "env_state_names": list(env_state_names),
+        "target_noise_config": {
+            "bias_pos_m": noise_cfg.bias_pos_m,
+            "bias_rot_deg": noise_cfg.bias_rot_deg,
+            "jitter_pos_m": noise_cfg.jitter_pos_m,
+            "jitter_rot_deg": noise_cfg.jitter_rot_deg,
+            "dropout_prob": noise_cfg.dropout_prob,
+            "noise_seed": int(args.noise_seed),
+        },
+        "attempts_jsonl": [str(p) for p in args.attempts_jsonl],
         "force_names": ["fx_n", "fy_n", "fz_n"],
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

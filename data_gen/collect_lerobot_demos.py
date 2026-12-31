@@ -408,9 +408,12 @@ def main() -> int:
         default="off",
         help="Optional uniform solid-angle 6-DoF cone sampling + support/neighbor/IK/|j5| filters",
     )
-    parser.add_argument("--cone-half-angle-deg", type=float, default=32.0)
+    parser.add_argument("--cone-half-angle-deg", type=float, default=22.0)
     parser.add_argument("--cone-samples", type=int, default=32)
     parser.add_argument("--cone-min-j5-deg", type=float, default=8.0)
+    parser.add_argument("--cone-surface-anchor", choices=("object_frame", "none"), default="object_frame")
+    parser.add_argument("--cone-approach-min-m", type=float, default=0.115)
+    parser.add_argument("--cone-approach-max-m", type=float, default=0.155)
     parser.add_argument("--scene-config", type=Path, default=None, help="Optional scene YAML defining object_sets & drawer_top_z_m")
     parser.add_argument("--rotate-sets", action="store_true", help="Rotate through object_sets from --scene-config")
     parser.add_argument("--max-tilt-deg", type=float, default=26.0, help="Max 6-DoF approach tilt for expert_6dof")
@@ -602,7 +605,9 @@ def main() -> int:
                     mode=args.cone_mode,
                     half_angle_deg=float(args.cone_half_angle_deg),
                     num_samples=int(args.cone_samples),
+                    surface_anchor_mode=str(args.cone_surface_anchor),
                     min_j5_deg=float(args.cone_min_j5_deg),
+                    approach_distance_range_m=(float(args.cone_approach_min_m), float(args.cone_approach_max_m)),
                 )
                 cand, rej, n_ok = pick_cone_6dof_grasp(
                     target_obj,

@@ -86,11 +86,12 @@ def main() -> int:
         "shape": (state_dim,),
         "names": state_names,
     }
-    features["observation.environment_state"] = {
-        "dtype": "float32",
-        "shape": (env_dim,),
-        "names": env_names,
-    }
+    if env_dim > 0:
+        features["observation.environment_state"] = {
+            "dtype": "float32",
+            "shape": (env_dim,),
+            "names": env_names,
+        }
     if has_force:
         features["observation.force"] = {
             "dtype": "float32",
@@ -143,10 +144,11 @@ def main() -> int:
         for i in range(n_frames):
             frame: dict = {
                 "observation.state": state[i],
-                "observation.environment_state": env_state[i],
                 "action": action[i],
                 "task": task_str,
             }
+            if env_dim > 0:
+                frame["observation.environment_state"] = env_state[i]
             if wrist_rgb is not None:
                 frame["observation.images.wrist"] = wrist_rgb[i]
             if top_rgb is not None:
@@ -167,8 +169,8 @@ def main() -> int:
     print(
         f"[VERIFY] readback len={len(ds_check)} keys={sorted(item0.keys())} "
         f"state_shape={tuple(item0['observation.state'].shape)} "
-        f"env_shape={tuple(item0['observation.environment_state'].shape)} "
-        f"action_shape={tuple(item0['action'].shape)}"
+        + (f"env_shape={tuple(item0['observation.environment_state'].shape)} " if env_dim > 0 else "env_shape=none ")
+        + f"action_shape={tuple(item0['action'].shape)}"
         + (f" force_shape={tuple(item0['observation.force'].shape)}" if has_force else ""),
         flush=True,
     )

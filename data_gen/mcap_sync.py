@@ -79,6 +79,9 @@ class EpisodeMeta:
     status: str = "UNKNOWN"  # SUCCEEDED | FAILED | CANCELED | UNKNOWN
     error_code: str = ""
     target_base_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    target_grasp_z_m: Optional[float] = None
+    target_quat_xyzw: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
+    target_width_m: float = 0.0
     goal_base_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     destination_zone: str = ""
     max_force_n: float = 0.0
@@ -131,6 +134,15 @@ def parse_episode_meta(
     target_source = str(tgt.get("from", tgt.get("source", ""))).strip()
     t_mm = _finite_vec(tgt.get("base_mm"), 3, 0.0)
     target_m = (t_mm[0] * 0.001, t_mm[1] * 0.001, t_mm[2] * 0.001)
+    raw_gz = tgt.get("grasp_z_mm")
+    target_grasp_z_m = (float(raw_gz) * 0.001) if (raw_gz is not None and math.isfinite(float(raw_gz))) else None
+    q_raw = _finite_vec(tgt.get("quat_xyzw"), 4, 0.0)
+    if sum(v * v for v in q_raw) < 1e-8:
+        target_quat = (1.0, 0.0, 0.0, 0.0)
+    else:
+        target_quat = (q_raw[0], q_raw[1], q_raw[2], q_raw[3])
+    raw_w = tgt.get("width_mm")
+    target_width_m = (float(raw_w) * 0.001) if (raw_w is not None and math.isfinite(float(raw_w))) else 0.0
 
     dest = ctx.get("destination") or {}
     dest_zone = str(dest.get("zone") or "").strip()
@@ -189,6 +201,9 @@ def parse_episode_meta(
         status=status,
         error_code=err_code,
         target_base_m=target_m,
+        target_grasp_z_m=target_grasp_z_m,
+        target_quat_xyzw=target_quat,
+        target_width_m=target_width_m,
         goal_base_m=goal_m,
         destination_zone=dest_zone,
         env_state10=env_vec,

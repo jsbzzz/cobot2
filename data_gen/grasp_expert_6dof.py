@@ -318,9 +318,12 @@ class ConeSampleConfig:
     """Parameters for uniform solid-angle 6-DoF cone sampling + safety filters."""
 
     mode: str = "hybrid"  # "camera_cone" | "world_z_cone" | "hybrid"
-    half_angle_deg: float = 32.0
+    half_angle_deg: float = 22.0
     num_samples: int = 32
+    surface_anchor_mode: str = "object_frame"  # "object_frame" | "none"
     anchor_z_jitter_m: float = 0.012
+    box_major_span_m: float = 0.018  # offset strictly along object's own major axis (never camera plane)
+    mug_rim_azimuth_span_deg: float = 32.0  # angular span along mug's circular rim
     closing_yaw_jitter_deg: float = 12.0
     floor_gap_m: float = 0.008
     pad_half_width_m: float = 0.014
@@ -329,6 +332,7 @@ class ConeSampleConfig:
     corridor_radius_m: float = 0.048
     min_j5_deg: float = 8.0
     approach_distance_m: float = 0.125
+    approach_distance_range_m: Optional[tuple[float, float]] = None  # e.g. (0.115, 0.155)
     ik_pos_tol_m: float = 0.003
     ik_rot_tol_rad: float = 0.035
 
@@ -447,13 +451,21 @@ def sample_cone_6dof_grasps(
         top_margin_m = 0.012 if spec.height_mm >= 35.0 else 0.005
         grasp_z_m = min(top_z_m - top_margin_m, grasp_z_m)
 
+        use_obj_surface = str(cfg.surface_anchor_mode).strip().lower() == "object_frame"
+        if cfg.approach_distance_range_m is not None:
+            lo_d, hi_d = float(cfg.approach_distance_range_m[0]), float(cfg.approach_distance_range_m[1])
+            eff_app_dist = r.uniform(min(lo_d, hi_d), max(lo_d, hi_d))
+        else:
+            eff_app_dist = float(cfg.approach_distance_m)
+
         if spec.mode == "symmetric":
             close_yaw = r.uniform(0.0, math.pi)
             closing_hint = np.array([math.cos(close_yaw), math.sin(close_yaw), 0.0], dtype=np.float64)
             anchor = pos.copy()
         elif spec.mode == "mug_rim" and tilt_deg < 38.0:
             side = r.choice([-1.0, 1.0])
-            rim_yaw = major_yaw_rad + side * (math.pi * 0.5)
+            rim_jit = math.radians(r.uniform(-cfg.mug_rim_azimuth_span_deg, cfg.mug_rim_azimuth_span_deg)) if use_obj_surface else 0.0
+            rim_yaw = major_yaw_rad + side * (math.pi * 0.5) + rim_jit
             radial = np.array([math.cos(rim_yaw), math.sin(rim_yaw), 0.0], dtype=np.float64)
             anchor = pos + (spec.rim_radius_mm * 0.001) * radial
             closing_hint = radial
@@ -462,6 +474,11 @@ def sample_cone_6dof_grasps(
             base_yaw = major_yaw_rad if spec.closing_along_major else (major_yaw_rad + math.pi * 0.5)
             closing_hint = np.array([math.cos(base_yaw + yaw_jit), math.sin(base_yaw + yaw_jit), 0.0], dtype=np.float64)
             anchor = pos.copy()
+            # Slide strictly along the object's own local major axis when object is elongated & top/oblique
+            if use_obj_surface and not spec.closing_along_major and name in ("banana", "pudding_box"):
+                span = cfg.box_major_span_m if name == "banana" else min(0.008, cfg.box_major_span_m)
+                maj_dir = np.array([math.cos(major_yaw_rad), math.sin(major_yaw_rad), 0.0], dtype=np.float64)
+                anchor = anchor + r.uniform(-span, span) * maj_dir
 
         anchor[2] = grasp_z_m
         R_grasp = _build_grasp_rotmat(app_ax, closing_hint)
@@ -474,11 +491,11 @@ def sample_cone_6dof_grasps(
         if clearance_m < cfg.floor_gap_m:
             rejects["SUPPORT_CLEARANCE"] += 1
             if out_trace is not None:
-                out_trace.append({"idx": idx, "src": src_tag, "status": "SUPPORT_CLEARANCE", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": (anchor - app_ax * cfg.approach_distance_m).tolist(), "tilt_deg": round(tilt_deg, 2), "clearance_m": round(clearance_m, 4)})
+                out_trace.append({"idx": idx, "src": src_tag, "status": "SUPPORT_CLEARANCE", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": (anchor - app_ax * eff_app_dist).tolist(), "tilt_deg": round(tilt_deg, 2), "clearance_m": round(clearance_m, 4)})
             continue
 
         # 2) Neighbor obstacle approach-corridor check
-        pre_pt = anchor - app_ax * cfg.approach_distance_m
+        pre_pt = anchor - app_ax * eff_app_dist
         hit_neighbor = False
         for obs_pos, obs_r in obstacles:
             d_seg = _point_to_segment_dist(np.asarray(obs_pos, dtype=np.float64), anchor, pre_pt)
@@ -531,7 +548,7 @@ def sample_cone_6dof_grasps(
                 width_m=float(eff_width_mm) * 0.001,
                 height_m=float(top_z_m - floor_z_m),
                 grasp_z_m=float(grasp_z_m),
-                approach_distance_m=float(cfg.approach_distance_m),
+                approach_distance_m=float(eff_app_dist),
                 tilt_deg=round(tilt_deg, 2),
                 label=name,
                 style=src_tag,
