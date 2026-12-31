@@ -10,8 +10,10 @@ from data_gen.episode_quality import (
     EpisodeOutcomeInput,
     QualityThresholds,
     check_instruction_goal_consistency,
+    compute_sustained_force_duration_s,
     evaluate_episode_quality,
     extract_sensor_outcome,
+    resolve_force_limit_n,
 )
 
 
@@ -149,6 +151,48 @@ def test_extract_sensor_outcome_anchors_before_release_phase():
     assert out.pre_release_rg2_rad == pytest.approx(0.35)
     assert out.release_delta_rg2_rad == pytest.approx(0.33)
     assert evaluate_episode_quality(out, QualityThresholds()).accepted is True
+
+
+def test_two_stage_force_gate_and_object_action_overrides():
+    th = QualityThresholds(
+        max_force_n=50.0,
+        sustained_force_n=35.0,
+        sustained_duration_s=0.25,
+        per_object_max_force_n={"fragile_glass": 22.0},
+        per_action_max_force_n={"PRESS": 30.0},
+    )
+    assert resolve_force_limit_n(th, action="PLACE_AT", target_name="fragile_glass") == pytest.approx(22.0)
+    assert resolve_force_limit_n(th, action="PRESS", target_name="call_button") == pytest.approx(30.0)
+    assert resolve_force_limit_n(th, action="PLACE_AT", target_name="banana") == pytest.approx(50.0)
+
+    # Single 1-frame 42 N spike (< 50 N hard limit, < 0.25 s sustained) is accepted for rigid objects
+    dur_short, peak_short = compute_sustained_force_duration_s(
+        [0.0, 0.1, 0.2, 0.3], [10.0, 42.0, 12.0, 10.0], 35.0
+    )
+    assert dur_short == pytest.approx(0.0) and peak_short == pytest.approx(42.0)
+    v_ok = evaluate_episode_quality(
+        EpisodeOutcomeInput(action="PLACE_AT", status="SUCCEEDED", target_name="banana", peak_force_n=42.0, sustained_exceed_duration_s=dur_short),
+        th,
+    )
+    assert v_ok.accepted is True
+
+    # Sustained 0.30 s above 35 N is rejected even when below 50 N hard-spike limit
+    dur_long, _ = compute_sustained_force_duration_s(
+        [0.0, 0.1, 0.2, 0.3, 0.4, 0.5], [10.0, 38.0, 39.0, 38.5, 40.0, 10.0], 35.0
+    )
+    assert dur_long == pytest.approx(0.30)
+    v_sus = evaluate_episode_quality(
+        EpisodeOutcomeInput(action="PLACE_AT", status="SUCCEEDED", target_name="banana", peak_force_n=40.0, sustained_exceed_duration_s=dur_long),
+        th,
+    )
+    assert not v_sus.accepted and any("SUSTAINED_FORCE_EXCEEDED" in r for r in v_sus.reasons)
+
+    # Object override rejects fragile_glass at 25 N
+    v_obj = evaluate_episode_quality(
+        EpisodeOutcomeInput(action="PLACE_AT", status="SUCCEEDED", target_name="fragile_glass", peak_force_n=25.0),
+        th,
+    )
+    assert not v_obj.accepted and any("FORCE_EXCEEDED" in r for r in v_obj.reasons)
 
 
 def test_bucket_quota_tracker_balances_and_caps():

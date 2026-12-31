@@ -39,7 +39,11 @@ PUSH_ACTIONS: frozenset[str] = frozenset({"PUSH_SLIDE"})
 class QualityThresholds:
     """SI thresholds for strict episode acceptance."""
 
-    max_force_n: float = 30.0
+    max_force_n: float = 50.0  # generous hard-spike ceiling (blocks collisions while allowing heavy/tactile grasps)
+    sustained_force_n: float = 35.0  # 2-stage sustained force limit (ignored if time-series unavailable)
+    sustained_duration_s: float = 0.25
+    per_object_max_force_n: Mapping[str, float] = field(default_factory=dict)
+    per_action_max_force_n: Mapping[str, float] = field(default_factory=dict)
     max_goal_xy_err_m: float = 0.060
     max_goal_z_err_m: float = 0.025
     max_tilt_deg: float = 25.0
@@ -75,6 +79,7 @@ class EpisodeOutcomeInput:
 
     action: str
     status: str
+    target_name: str = ""
     instruction: str = ""
     target_base_m: Optional[tuple[float, float, float]] = None
     goal_base_m: Optional[tuple[float, float, float]] = None
@@ -91,6 +96,8 @@ class EpisodeOutcomeInput:
     release_delta_rg2_rad: Optional[float] = None
     holding_at_end: Optional[bool] = None
     peak_force_n: float = 0.0
+    max_sustained_force_n: Optional[float] = None
+    sustained_exceed_duration_s: float = 0.0
     xy_displacement_m: Optional[float] = None
     button_triggered: Optional[bool] = None
     error_code: str = ""
@@ -137,6 +144,52 @@ def check_instruction_goal_consistency(
     return True, ""
 
 
+def compute_sustained_force_duration_s(
+    timestamps_s: Sequence[float],
+    force_norms_n: Sequence[float],
+    threshold_n: float,
+) -> tuple[float, float]:
+    """Return `(longest_consecutive_exceed_s, peak_n)` above `threshold_n`."""
+    if threshold_n <= 0.0 or len(force_norms_n) == 0:
+        peak = float(max(force_norms_n)) if len(force_norms_n) else 0.0
+        return 0.0, peak
+    peak = float(max(force_norms_n))
+    n = min(len(timestamps_s), len(force_norms_n))
+    if n < 2:
+        return 0.0, peak
+    longest = 0.0
+    run_start: Optional[float] = None
+    for i in range(n):
+        t = float(timestamps_s[i])
+        if float(force_norms_n[i]) > float(threshold_n):
+            if run_start is None:
+                run_start = t
+            elif t >= run_start:
+                longest = max(longest, t - run_start)
+        else:
+            run_start = None
+    return longest, peak
+
+
+def resolve_force_limit_n(
+    th: QualityThresholds,
+    *,
+    action: str,
+    target_name: str = "",
+) -> float:
+    """Resolve hard-spike force limit: object override -> action override -> default `max_force_n`."""
+    t_key = str(target_name).strip().lower()
+    if t_key:
+        for k, v in th.per_object_max_force_n.items():
+            if str(k).strip().lower() == t_key:
+                return float(v)
+    a_key = str(action).strip().upper()
+    for k, v in th.per_action_max_force_n.items():
+        if str(k).strip().upper() == a_key:
+            return float(v)
+    return float(th.max_force_n)
+
+
 def evaluate_episode_quality(
     outcome: EpisodeOutcomeInput,
     th: QualityThresholds = QualityThresholds(),
@@ -150,8 +203,19 @@ def evaluate_episode_quality(
     if status != "SUCCEEDED":
         suffix = f"({outcome.error_code})" if outcome.error_code else ""
         reasons.append(f"STATUS_{status}{suffix}")
-    if th.max_force_n > 0.0 and float(outcome.peak_force_n) > float(th.max_force_n):
-        reasons.append(f"FORCE_EXCEEDED({outcome.peak_force_n:.1f}N>{th.max_force_n:.1f}N)")
+    spike_limit_n = resolve_force_limit_n(th, action=action, target_name=outcome.target_name)
+    metrics["force_limit_n"] = round(spike_limit_n, 2)
+    if spike_limit_n > 0.0 and float(outcome.peak_force_n) > spike_limit_n:
+        reasons.append(f"FORCE_EXCEEDED({outcome.peak_force_n:.1f}N>{spike_limit_n:.1f}N)")
+    if (
+        th.sustained_force_n > 0.0
+        and th.sustained_duration_s > 0.0
+        and float(outcome.sustained_exceed_duration_s) >= float(th.sustained_duration_s)
+    ):
+        metrics["sustained_exceed_duration_s"] = round(float(outcome.sustained_exceed_duration_s), 3)
+        reasons.append(
+            f"SUSTAINED_FORCE_EXCEEDED({outcome.sustained_exceed_duration_s:.2f}s>={th.sustained_duration_s:.2f}s@{th.sustained_force_n:.1f}N)"
+        )
 
     if th.check_instruction_direction and action in PLACE_ACTIONS | PUSH_ACTIONS:
         ok_dir, dir_reason = check_instruction_goal_consistency(
@@ -246,6 +310,10 @@ def extract_sensor_outcome(
     tcp_pose: np.ndarray,
     holding: np.ndarray,
     peak_force_n: float,
+    target_name: str = "",
+    ext_force: Optional[np.ndarray] = None,
+    timestamps_s: Optional[np.ndarray] = None,
+    sustained_threshold_n: float = 35.0,
     phase_index: Optional[np.ndarray] = None,
     phase_vocab: Sequence[str] = (),
 ) -> EpisodeOutcomeInput:
@@ -284,9 +352,15 @@ def extract_sensor_outcome(
             else:
                 release_delta = 0.0
 
+    sustained_dur_s = 0.0
+    if ext_force is not None and timestamps_s is not None and ext_force.shape[0] >= 2 and ext_force.shape[1] >= 3:
+        norms = np.linalg.norm(ext_force[:, :3], axis=1).tolist()
+        sustained_dur_s, _ = compute_sustained_force_duration_s(timestamps_s.tolist(), norms, sustained_threshold_n)
+
     return EpisodeOutcomeInput(
         action=action,
         status=status,
+        target_name=target_name,
         error_code=error_code,
         instruction=instruction,
         target_base_m=target_base_m,
@@ -297,6 +371,7 @@ def extract_sensor_outcome(
         release_delta_rg2_rad=release_delta,
         holding_at_end=hold_end,
         peak_force_n=float(peak_force_n),
+        sustained_exceed_duration_s=sustained_dur_s,
     )
 
 

@@ -261,7 +261,7 @@ def main() -> int:
     has_wrist_count = 0
     has_top_count = 0
     quota = BucketQuotaTracker(default_target=int(args.max_per_bucket))
-    quality_th = QualityThresholds(max_force_n=float(args.max_force_n) if args.max_force_n > 0 else 0.0)
+    quality_th = QualityThresholds(max_force_n=float(args.max_force_n) if args.max_force_n > 0 else QualityThresholds().max_force_n)
 
     for bag_dir in bag_dirs:
         resolved_wrist = _resolve_wrist_topic(bag_dir, args.wrist_topic)
@@ -297,6 +297,10 @@ def main() -> int:
                 tcp_pose=ep.tcp_pose,
                 holding=ep.holding,
                 peak_force_n=meta.max_force_n,
+                target_name=meta.target_name,
+                ext_force=ep.ext_force,
+                timestamps_s=ep.timestamp,
+                sustained_threshold_n=quality_th.sustained_force_n,
                 phase_index=ep.phase_index,
                 phase_vocab=ep.phase_vocab,
             )
