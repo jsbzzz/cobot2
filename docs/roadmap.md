@@ -41,8 +41,8 @@
 - [x] `launch/cobot2_isaac.launch.py`: `sim_profile:=real_cal` 기본(`tcp_z_mm=210.43`), `enable_closed_loop_refine:=false`, `remote_seg_fallback_local:=false`, `BagRecorder` MCAP 연결 및 `banana` `PLACE_AT` 풀스택 `SUCCEEDED` (`runs/phase_a2_e2e_v3/`, 배치 오차 `1.9 mm`)
 - [ ] `baseline_before_6dof` 4개 대표 상황(박스 위 원거리 바나나, 바닥 마커, 오렌지, 인접 공구) Isaac Sim 재현 검증
 
-### Phase B. 원본 `cobot2` Phase 2 · Phase 3 구현 및 `upstream` PR 승격
-- [ ] Phase 2: 다중 후보 6-DoF 샘플링 + 7-link RG2 지지면 충돌 필터 + `/motion/ikin` 후보 선택기 구현·검증
+### Phase B. 원본 `cobot2` Phase 2 · Phase 3 · `MoveIt 2` 검토 머지 및 검증
+- [ ] Phase 2: ThinkBook `feat/robot-tasks` 6-DoF 샘플링 + 7-link RG2 지지면 충돌 필터 + `/motion/ikin` + 벽면 `PRESS` 머지·검증 *(알고리즘 Teacher 고도화; `MoveIt 2` 연동 검토 결과 포함)*
 - [ ] Phase 3: `Viewpoint-Aligned Active Grasp` (`Coarse → Look-at → Fine → TOOL Z`) 구현·검증
 - [ ] `docs/experiments/baseline_before_6dof/report.md` 동일 지표로 Before/After 비교 후 `src/` 정식 PR 준비
 
@@ -52,7 +52,7 @@
 - [x] 엄격 성공 필터·방향 일치·`(action, target, style)` 버킷 쿼터 순수 모듈 및 `mcap_to_npz.py` 연동 (`data_gen/episode_quality.py`, `tests/test_episode_quality.py`, Round 2 감사 `36/47 → 20/47` 결함 `16`건 차단 `runs/phase_c3_quality_verify/`)
 - [ ] `ObjectAffordanceResolver` 분리 (ThinkBook `upstream/main` 머지 이후 `src/` 반영)
 
-### Phase D. 선택적 DL/RL 서브스킬 투입
-- [ ] VLM 시각 마크 부위 어포던스(`MOKA`) + `Proto-B`(`PEEK_AROUND`) + `Proto-C`(`CLEAR_BLOCKER`)
-- [ ] `3~5 s` 비정형·연질 파지/동적 핸드오버 서브스킬 IL (`ACT`/`DP3`) → `SERVO_STREAM`
-- [ ] `2~4 s` 연속 접촉(`SLIDE_TO_EDGE_PICK`, `PULL_ARTICULATED`, `INSERT_DOCK`) Residual RL + `HIL-SERL` → `COMPLIANCE`
+### Phase D. 단위 동작 DL/RL 학습 및 신규 동작 확장 *(VLM은 선택적 후속)*
+- [ ] 단위 동작 IL (`ACT`/`Diffusion Policy`/`DP3`): `파지`(`DESCEND,GRASP,LIFT`), `HANDOVER`, `PRESS`, 필요 시 `TRANSPORT` → `SERVO_STREAM`
+- [ ] 복잡·접촉·신규 확장 동작 (`과자봉지`, `수건`, `SLIDE_TO_EDGE_PICK`, `PULL_ARTICULATED`, `INSERT_DOCK`) Residual RL + `HIL-SERL` → `COMPLIANCE`
+- [ ] *(선택적 후속 — 비공식 초안 `45915a7`)* Zero-shot VLM(`MOKA`/`ReKep`) 어포던스 & `PEEK_AROUND`/`CLEAR_BLOCKER`

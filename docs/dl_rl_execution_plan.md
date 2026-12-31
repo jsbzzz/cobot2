@@ -6,17 +6,18 @@
 
 ---
 
-## 1. 핵심 아키텍처 결정: 통째 E2E 폐기 → 계층형 슬롯 교체
+## 1. 핵심 아키텍처 결정: 알고리즘 데이터 기반 단위 동작 DL/RL 학습
 
-원본 `cobot2`의 제어·안전·데이터 계층을 버리지 않고, **알고리즘이 약한 병목 슬롯만 단계적으로 VLM / IL / Residual RL로 교체**합니다.
+원본 `cobot2`의 제어·안전·데이터 계층(`upstream/main` `d304d4e`)을 그대로 유지하면서, **알고리즘(6-DoF · `MoveIt 2` 등)으로 확보한 데이터로 태스크 내부의 단위 동작(`이동` · `파지` · `누르기` · `handover` 등)을 단계적으로 DL/RL로 학습·확장**합니다.
 
-| 구간 | 담당 계층 | 채택 이유 |
-| :--- | :--- | :--- |
-| **장거리 이동 · `TRANSPORT` · `LOOKOUT` · 정지** | **알고리즘 유지** (`amovel` / `MoveIt 2` + `ArmStep`) | 목적지 하드코딩·모드 평균화 원천 차단, `IK`·충돌·작업반경 안전 보장 |
-| **대상 지목 · 부위 어포던스 · 가림 해소** | **멀티모달(음성+시선) + Zero-shot VLM (`MOKA` / `ReKep`)** | 제어 코드 무수정으로 미등록 물체·부위 선택(`body` vs `handle`)·`PEEK_AROUND`/`CLEAR_BLOCKER` 확장 |
-| **비정형·연질 파지 / 동적 핸드오버** (`3~5 s`) | **모방학습 서브스킬** (`ACT` / `Diffusion Policy` / `DP3` / `SmolVLA`) | 짧은 시각-운동 구간에 모델 용량 집중, `ControllerType.SERVO_STREAM` 슬롯으로 이식 |
-| **연속 힘 유지 접촉 조작** (`2~4 s`) | **Residual RL + `HIL-SERL`** (`a = a_base + clip(Δa_RL, ±6 mm)`) | `SLIDE_TO_EDGE_PICK`·`PULL_ARTICULATED`·`INSERT_DOCK`의 마찰·끼임 반력 흡수 (`COMPLIANCE` 위 구동) |
-| **수령 대기 · 안전 정지 · 비상 개방** | **결정론적 하드 안전 게이트** (`StopFlags` · `Fail-Hold` · `|ΔF| >= 4 N`) | 비결정적 대기 시간·오탐·폭주로부터 실기 하드웨어 보호 |
+> **문서 경계 명시**: VLM(`MOKA`/`ReKep`), `ObjectAffordanceResolver`, `PEEK_AROUND`/`CLEAR_BLOCKER`는 원본 저장소의 **비공식 연구 초안**([`multimodal_affordance_learning_roadmap.md`](multimodal_affordance_learning_roadmap.md), `45915a7`)에 있는 선택적 후속 아이디어이며, 현재 확정된 선행 필수 단계가 아닙니다.
+
+| 단위 동작 / 계층 | 현재 기반 (`upstream/main` 확정) | DL / RL 학습·확장 방향 | 제어 슬롯 |
+| :--- | :--- | :--- | :--- |
+| **장거리 이동 · `TRANSPORT` · `LOOKOUT`** | `amovel` (ThinkBook에서 `MoveIt 2` 병행 검토 중) | 필요 시 `MoveIt 2`/충돌 회피 궤적을 고품질 Teacher 데이터로 활용해 학습·비교 | `ArmStep` / `SERVO_STREAM` |
+| **파지 (`DESCEND,GRASP,LIFT`) · `HANDOVER` · `PRESS`** | 4-DoF → ThinkBook 6-DoF + 벽면 `PRESS` 고도화 중 | `mcap_to_npz.py --phases`로 단위 구간 분리 추출 → `ACT` / `Diffusion Policy` / `DP3` 등 학습 | `ControllerType.SERVO_STREAM` |
+| **복잡·접촉·신규 동작** (`과자봉지`, `수건`, `서랍 열기`, `삽입`, `슬라이드`) | 일부 미구현 (신규 확장 영역) | 알고리즘/텔레옵/시뮬 Teacher + **`Residual RL` / `HIL-SERL`**로 신규 스킬 추가 등록 | `ControllerType.COMPLIANCE` + `SkillRegistry` |
+| **대상 지목 · 안전 정지 · 비상 개방** | 음성 STT/키워드 + 시선 어댑터 + `StopFlags` · `Fail-Hold` | 안전 가드 상시 유지 *(상위 VLM 부위 어포던스·가림 해소는 **선택적 후속**)* | `StopFlags` · `|ΔF| >= 4 N` |
 
 ### 절대 불변식 (전 단계 공통)
 1. **단일 제어권**: 실기·Gazebo·Isaac Sim 모두 로봇·그리퍼 명령은 `cobot2_control/task_executor_node`(`ExecuteTask`, `ManualMove`, `/cobot2/emergency_stop`, `ArmStep`, `StopFlags`)를 경유한다. 정책 추론 노드가 `/sim/robot/joint_cmd`로 직결하는 경로는 오프라인 프로토타입 외에 금지한다.
@@ -83,10 +84,10 @@
 
 - **Phase C 정합성 게이트**: `COMPLIANCE`/`SERVO_STREAM` 경계 단위 테스트 · MCAP 왕복 검증 · 불량(`ep_0018/0024` 유형) 차단 테스트 통과.
 
-### Phase D. 3-트랙 DL/RL 선택적 투입 (서브스킬 한정)
-1. **트랙 1 — Zero-shot VLM 어포던스 & 능동 탐색**: `MOKA` 시각 마크 부위 선택 + `Proto-B`(2.5D 가림 그림자 `PEEK_AROUND`) + `Proto-C`(`CLEAR_BLOCKER` → 기존 `PLACE_AT`/`PUSH_SLIDE` 재조합).
-2. **트랙 2 — 서브스킬 IL (`ACT` / `Diffusion Policy` / `DP3`)**: `3~5 s` 비정형·연질 파지 및 동적 핸드오버 구간만 **실기 가능 입력**으로 학습 → `SERVO_STREAM` 슬롯으로 구동 (`StopFlags` 상시 감시).
-3. **트랙 3 — 접촉 Residual RL + `HIL-SERL`**: `SLIDE_TO_EDGE_PICK`·`PULL_ARTICULATED`·`INSERT_DOCK` (`2~4 s`)만 `COMPLIANCE` 위 `|Δp| <= 6 mm` 잔차 보정으로 Isaac Sim/Lab 사전학습 → 실기 HMI 개입 MCAP으로 온라인 미세조정.
+### Phase D. 단위 동작 DL/RL 학습 및 신규 동작 확장 *(VLM은 선택적 후속)*
+1. **단위 동작 모방학습 (`IL`)**: 알고리즘(6-DoF + `MoveIt 2`)·시뮬 데이터에서 `mcap_to_npz.py --phases`로 `파지`(`DESCEND,GRASP,LIFT`), `HANDOVER`, `PRESS`, 필요 시 `TRANSPORT` 구간을 분리 추출해 `ACT` / `Diffusion Policy` / `DP3` 학습 → `SERVO_STREAM` 슬롯 구동 (`StopFlags` 상시 감시).
+2. **접촉·신규 확장 동작 (`Residual RL` + `HIL-SERL`)**: 과자봉지·수건·`SLIDE_TO_EDGE_PICK`·`PULL_ARTICULATED`·`INSERT_DOCK` 등 힘/끼임이 중요한 기존·신규 스킬을 `COMPLIANCE` 위 잔차 보정(`|Δp| <= 6 mm, |Δr| <= 3°`)으로 Isaac Sim 사전학습 → 실기 개입 MCAP 미세조정 (`SkillRegistry` 신규 스킬로 동일 안전 가드 아래 확장).
+3. ***(선택적 후속 — 비공식 초안 `45915a7`)***: 상위 상황 인지·부위 어포던스가 필요해질 때 Zero-shot VLM(`MOKA`/`ReKep`) 및 능동 탐색(`PEEK_AROUND`, `CLEAR_BLOCKER`) 추가.
 
 ---
 
@@ -98,4 +99,4 @@
 - [ ] **Phase B-2**: Phase 3 `Viewpoint-Aligned Active Grasp` (`Coarse → Look-at → Fine → TOOL Z`)
 - [x] **Phase C-prereq (`mcap_to_lerobot` + 압축 녹화 + 엄격 품질 게이트)**: `BagRecorder`/압축 MCAP 자동 감지 변환(`data_gen/mcap_sync.py`, `mcap_to_npz.py --wrist-topic auto --strict-quality --max-per-bucket`, `convert_to_lerobot.py --include-force`), 압축 자동 분할 MCAP 녹화기(`data_gen/mcap_compress.py`, `record_episode_mcap.py`: `160.9 → 1.54 MiB/s`), 엄격 품질 게이트·버킷 쿼터(`data_gen/episode_quality.py`: `PLACE` 안착·직립·해제·연쇄이동 / `HANDOVER` `RELEASE` 직전 3D 거리+파지 유지 / 방향 문구 정합 / `(action, target, style)` 쿼터) 구현 및 검증 완료 (`real_cal` `PLACE_AT`/`HANDOVER` 통과, `PRESS` 드롭, Round 2 파일럿 `36/47 → 20/47` 결함 `16`건 차단 확인)
 - [ ] **Phase C (잔여)**: `COMPLIANCE`/`SERVO_STREAM` 구현 + `ObjectAffordanceResolver` + `PRESS` 닫힘 팁 오프셋(`+27.14 mm`)/지연 보정 확인
-- [ ] **Phase D**: VLM 어포던스 / `PEEK_AROUND` / 서브스킬 IL / 접촉 Residual RL 순차 적용
+- [ ] **Phase D**: 단위 동작 IL(`파지`/`HANDOVER`/`PRESS`/`이동`) → 복잡·접촉·신규 동작 Residual RL + `HIL-SERL` *(VLM 어포던스/`PEEK_AROUND`는 선택적 후속)*
