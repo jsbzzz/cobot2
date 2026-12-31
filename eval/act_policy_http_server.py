@@ -96,18 +96,22 @@ def main() -> int:
             if self.path == "/predict":
                 t0 = time.monotonic()
                 wrist_np = _decode_rgb_b64(req["wrist_rgb"])
-                top_np = _decode_rgb_b64(req["top_rgb"])
                 state = torch.tensor(req["state"], dtype=torch.float32, device=args.device).unsqueeze(0)
-                env_state = torch.tensor(req["env_state"], dtype=torch.float32, device=args.device).unsqueeze(0)
                 wrist_t = torch.from_numpy(wrist_np).permute(2, 0, 1).to(device=args.device, dtype=torch.float32).div_(255.0).unsqueeze(0)
-                top_t = torch.from_numpy(top_np).permute(2, 0, 1).to(device=args.device, dtype=torch.float32).div_(255.0).unsqueeze(0)
 
-                obs = {
+                obs: dict[str, torch.Tensor] = {
                     "observation.images.wrist": wrist_t,
-                    "observation.images.top": top_t,
                     "observation.state": state,
-                    "observation.environment_state": env_state,
                 }
+                if "observation.images.top" in policy.config.image_features and req.get("top_rgb") is not None:
+                    top_np = _decode_rgb_b64(req["top_rgb"])
+                    obs["observation.images.top"] = (
+                        torch.from_numpy(top_np).permute(2, 0, 1).to(device=args.device, dtype=torch.float32).div_(255.0).unsqueeze(0)
+                    )
+                if policy.config.env_state_feature is not None and req.get("env_state") is not None:
+                    obs["observation.environment_state"] = torch.tensor(
+                        req["env_state"], dtype=torch.float32, device=args.device
+                    ).unsqueeze(0)
                 with torch.inference_mode():
                     obs_proc = preprocess(obs)
                     action = policy.select_action(obs_proc)
