@@ -36,6 +36,10 @@ EXTRA_ARGS=()
 if [ -n "${TEMPORAL_ENSEMBLE_COEFF:-}" ]; then
   EXTRA_ARGS+=(--policy.temporal_ensemble_coeff="${TEMPORAL_ENSEMBLE_COEFF}")
 fi
+# LeRobot 0.6.x ACT omits ENV from default normalization_mapping; small SI vectors
+# (e.g. target_vec7) vanish in bf16 unless normalized alongside STATE/VISUAL/ACTION.
+NORMALIZATION_MAPPING="${NORMALIZATION_MAPPING:-{\"VISUAL\":\"MEAN_STD\",\"STATE\":\"MEAN_STD\",\"ENV\":\"MEAN_STD\",\"ACTION\":\"MEAN_STD\"}}"
+EXTRA_ARGS+=(--policy.normalization_mapping="${NORMALIZATION_MAPPING}")
 
 exec "${LEROBOT_TRAIN_BIN}" \
   --dataset.repo_id="${REPO_ID}" \
