@@ -30,6 +30,7 @@ from data_gen.episode_quality import (
     evaluate_episode_quality,
     extract_sensor_outcome,
 )
+from data_gen.action_space import action_names_for, compute_actions
 from data_gen.mcap_sync import (
     ARM_STATE_NAMES,
     ENV_STATE10_NAMES,
@@ -233,6 +234,12 @@ def main() -> int:
         help="Enforce Phase C sensor-only quality gates (handover 3D pre-release TCP+hold, release stroke, direction match)",
     )
     parser.add_argument("--max-per-bucket", type=int, default=0, help="Optional (action, target, style) quota cap (0 disables)")
+    parser.add_argument(
+        "--action-space",
+        choices=("abs_q", "delta_q", "delta_tcp"),
+        default="abs_q",
+        help="Action encoding written into `.npz`: abs_q (default) | delta_q | delta_tcp (SE(3) base-frame)",
+    )
     args = parser.parse_args()
 
     bag_dirs = _discover_bag_dirs(args.bag_root)
@@ -308,6 +315,13 @@ def main() -> int:
             if not verdict.accepted:
                 drop_reason = ";".join(verdict.reasons)
 
+        action_arr = ep.action
+        if not drop_reason and args.action_space != "abs_q":
+            try:
+                action_arr = compute_actions(ep.state, ep.tcp_pose, action_space=args.action_space)
+            except ValueError as exc:
+                drop_reason = f"ACTION_ENCODE_ERR({exc})"
+
         bucket_key = quota.key(meta.action, meta.target_name, "unspecified")
         kept = quota.record(bucket_key, accepted=not bool(drop_reason), drop_reason=drop_reason)
         if not drop_reason and not kept:
@@ -338,7 +352,7 @@ def main() -> int:
         ep_path = out_dir / f"ep_{saved_count:04d}.npz"
         payload: dict[str, np.ndarray] = {
             "state": ep.state,
-            "action": ep.action,
+            "action": action_arr,
             "tcp_pose": ep.tcp_pose,
             "ext_force": ep.ext_force,
             "env_state": ep.env_state,
@@ -395,6 +409,8 @@ def main() -> int:
         "total_bags": len(bag_dirs),
         "total_frames": total_frames,
         "state_names": list(ARM_STATE_NAMES),
+        "action_space": str(args.action_space),
+        "action_names": list(action_names_for(args.action_space)),
         "env_state_names": list(ENV_STATE10_NAMES),
         "force_names": ["fx_n", "fy_n", "fz_n"],
     }

@@ -59,6 +59,7 @@ def main() -> int:
     env_dim = int(sample["env_state"].shape[1])
     fps = int(round(float(manifest["fps"])))
     state_names = list(manifest.get("state_names", [f"j{i}" for i in range(state_dim)]))
+    action_names = list(manifest.get("action_names", state_names))
     env_names = list(manifest.get("env_state_names", [f"g{i}" for i in range(env_dim)]))
     force_names = list(manifest.get("force_names", ["fx_n", "fy_n", "fz_n"]))
 
@@ -99,7 +100,7 @@ def main() -> int:
     features["action"] = {
         "dtype": "float32",
         "shape": (action_dim,),
-        "names": state_names,
+        "names": action_names,
     }
 
     gop = max(args.g, 10) if "nvenc" in args.vcodec else args.g
