@@ -49,8 +49,8 @@
 | **Depth (`16UC1` `[mm]`)** *(1차 RGB-only `[추천]`)* | `+~0.38 MiB/s` (`zstd` 후) | 3D 거리·단차 모호성 완화 | 실기 D435i `near=0.28 m` 결측 구간이 파지 직전과 중첩됨 |
 
 ### 3.2 외력 (`observation.force`, 3D N)
-- **미포함** *(파지 1차 `[추천]`)*: 시각-위치 중심 파지·이동에서 실기 토크 F/T `2~3 N` 히스테리시스 노이즈 차단, 구조 단순
-- **포함 (`--include-force`)** *(`PRESS`/접촉/`HANDOVER` 분리 모델 또는 A/B `[추천]`)*: 접촉력 판별 유리. 단일 모델 통합 시에는 `force` 슬롯을 유지하고 비접촉 태스크에 zero-masking/dropout 적용 검토 필요
+- **모델 입력 제외** *(1차 IL 전체 `[추천]`)*: `StopFlags` 비상 정지·`Fail-Hold`·`HANDOVER` 잡아당김 감지(`|ΔF| ≥ 4 N`)는 `cobot2_control`이 별도 수행하므로, 모델 입력에서 외력을 제외해도 안전성이 유지되며 M0609 토크 F/T 히스테리시스(`2~3 N`) 노이즈를 차단할 수 있음
+- **포함 (`--include-force`)** *(연속 접촉 Residual RL 전용)*: `PULL_ARTICULATED`(서랍)·`INSERT_DOCK`(삽입)·`SLIDE_TO_EDGE_PICK` 등 시각적으로 반력이 보이지 않는 접촉 조작에서만 사용
 
 ### 3.3 목표·태스크 조건 입력 (Round 2 `env_state` 무시 대응)
 | 후보 | 작동 방식 | 장점 | 한계 |
@@ -65,7 +65,7 @@
 
 | 축 | 후보 A | 후보 B | 후보 C |
 | :--- | :--- | :--- | :--- |
-| **행동 공간** | **절대 관절 `q1..6 + rg2`** *(`[추천]` 1차 기준선: 특이점 안전, 단 시뮬-실기 기준 높이/Hand-Eye 오차에 민감)* | **관절 변화량 `Δq + rg2`** (드리프트·초기 오차 민감도 변화 확인 필요) | **작업 공간 `ΔTCP 6D + rg2`** *(2차 일반화 A/B 후보: IK/특이점 `j5≈0°` 가드 필수)* |
+| **행동 공간** | **절대 관절 `q1..6 + rg2`** *(비교 기준선: 특이점 안전, 단 시뮬↔실기 높이/Hand-Eye 오차에 민감)* | **관절 변화량 `Δq + rg2`** *(경량 대안: IK 불필요, 드리프트/과적합 완화)* | **작업 공간 `ΔTCP 6D + rg2`** *(`[추천]` 주력: 손목 시야 상대 일반화 최강, 외부 `SERVO_STREAM` DLS IK/`j5` 특이점 보정 래퍼와 결합)* |
 | **제어 주파수** | **`10 Hz`** *(`[추천]` 1차 기본: `chunk=20 → 2.0 s` 예측, `170 ms` 지연과 안정 정합)* | **`20 Hz`** (빠른 접촉·RL 구간에서 추후 검토, 프레임 수 `2×`) | — |
 
 ---
@@ -102,7 +102,25 @@
 
 - [ ] **축 1**: 첫 파일럿 구간 최종 경계 확정 (`A-1`/`A-2` 파지 단독 `[추천]` — **`DESCEND,GRASP,LIFT` vs `APPROACH` 후반 포함 `[재검토]`**)
 - [ ] **축 2**: 초기 목표 규모 (`B-1` `30~60 ep` 관문 → `B-2` `90~150 ep` A/B → 실기 `20~30 ep` 파인튜닝 `[추천]`)
-- [ ] **축 3**: `wrist` 단독 · `320×240` · RGB-only · 조건 `C-2`/`C-3` `[추천]` (`force`는 파지 제외·접촉 분리 `[추천]`)
-- [ ] **축 4**: `절대 q1..6 + rg2` · `10 Hz` `[추천]` (이후 `ΔTCP 6D` · `20 Hz` 필요 시 A/B)
+- [ ] **축 3**: `wrist` 단독 · `320×240` · RGB-only · **외력 제외** · 조건 `C-2`/`C-3` `[추천]` (`force`는 접촉 RL 전용)
+- [ ] **축 4**: **`ΔTCP 6D + rg2` (+ 외부 `SERVO_STREAM` DLS IK/특이점 래퍼)** · `10 Hz` `[추천]` (`절대 q` 기준선 · `Δq` 경량 대안 병기)
 - [ ] **축 5**: 1차 A/B 모델 조합 (`ACT` 기준선 + `Diffusion Policy` + `SmolVLA` `[추천]`)
 - [ ] **제어 경계**: 학습 정책 추론은 기존 파일럿 직결 경로(`eval_act_closed_loop.py`) 대신 `cobot2_control` `SERVO_STREAM` 슬롯 경유로 편입 (`StopFlags`·`Fail-Hold` 상시 감시)
+
+---
+
+## 8. 실행 구상 계획 (Stage 0 → Stage 5)
+
+| 단계 | 작업 내용 | 핵심 산출물 / 통과 게이트 | `src/` 변경 여부 |
+| :--- | :--- | :--- | :---: |
+| **Stage 0. 기반 *(완료)*** | `real_cal` Isaac Sim · 압축 MCAP(`1.54 MiB/s`) · `mcap_to_npz` · `LeRobot 0.6.2` · `episode_quality` · `baseline_before_6dof.yaml` | `pytest 30/30`, 압축 `104×`, 회귀 씬 실기 `1.0 mm` 정합 | `0`건 |
+| **Stage 1. 알고리즘 베이스라인 머지** | ThinkBook `6-DoF + MoveIt 2 + 벽면 PRESS` 머지 → `baseline_before_6dof.yaml` `Before → After` 비교 + `pre_grasp` 손목 프레임 확인으로 파지 구간 경계 확정(`DESCEND,GRASP,LIFT` vs `APPROACH` 후반 포함) | `Before/After` 정량 표·개별 PNG, `--phases` 최종 확정 | 머지 반영 |
+| **Stage 2. `ΔTCP 6D` 변환 & 외부 안전 IK 래퍼** | ① `mcap_to_npz.py --action-space delta_tcp \| delta_q \| abs_q` 추가 (`tcp[t+1] ⊖ tcp[t]` 상대 변환 + NaN/점프 클램프)<br/>② 순수 Python `ΔTCP → DLS IK / j5 특이점 감쇠 / 스텝·반경 클램프` 래퍼 작성·단위 테스트<br/>③ `cobot2_control` `ControllerType.SERVO_STREAM` 슬롯에 연결 | 왕복 오차(`< 0.5 mm / 0.1°`)·특이점(`j5≈0°`)·범위 이탈 클램프·연속 리셋 테스트 | ①② `0`건 / ③ `src/` |
+| **Stage 3. `B-1` 스모크 파일럿 (`30~60 ep`)** | `wrist` 단독 · `320×240` · RGB-only · **외력 제외** · `10 Hz` · `ΔTCP 6D` 데이터 수집 → `ACT` 스모크 학습 + `C-2`(시각 마킹)/`C-3`(`SmolVLA` 언어) 민감도 확인 | **`Δzero` / `Δflip` 반응 통과** (Round 2 `0.003 rad` 무시 재발 차단) | `0`건 |
+| **Stage 4. `B-2` 본 학습 & 공정 A/B (`90~150 ep`)** | `(action, object, scene_set)` 디커플링 + `BucketQuotaTracker` + `real_cal` DR(조명·마찰·지연) 수집 → 동일 시드 `ACT` vs `Diffusion Policy` vs `SmolVLA` 비교 | In-dist + `baseline_before_6dof.yaml` OOD 성공률, 추론 `≤ 50 ms`, `VRAM ≤ 11 GiB`, `peakF`/`collateral` | `0`건 |
+| **Stage 5. 실기 주행 → 확장 & 접촉 RL** | 선정 모델 + `SERVO_STREAM` 실기 저속 주행 → 실기 `20~30 ep` 파인튜닝 → `HANDOVER`/`PRESS`/`TRANSPORT` 단위 확장 → `COMPLIANCE` 개방 후 `서랍`/`삽입`/`슬라이드`(`force` 포함 `Residual RL + HIL-SERL`) | 실기 시나리오 완주율·안전 정지 `0`누락 (`StopFlags` 상시 활성) | `COMPLIANCE` 슬롯 |
+
+### `[검증·관측 계획]`
+- **Before 기준선**: Stage 1에서 `baseline_before_6dof.yaml` `Before` 수치(`runs/baseline_before_6dof_isaac/summary.json`)와 Round 2 `ACT` 결함(`Δzero ≤ 0.003 rad`, `0/9`)을 고정 기준선으로 사용합니다.
+- **중간 상태 기록(`runs/`)**: Stage 2의 `ΔTCP ↔ IK` 왕복 오차 CSV/PNG 및 `j5≈0°` 관절 속도 플롯, Stage 3의 조건 민감도(`Δzero`/`Δflip`) 표, Stage 4의 케이스별 개별 원본 폐루프 영상·메트릭 JSON을 남깁니다.
+- **경계 계약 검증**: `mcap_to_npz --action-space delta_tcp`의 실제 단위(`m`, `rad`)와 `SERVO_STREAM` 래퍼의 비정상 입력(`NaN`, 과대 델타, 특이점, 작업 반경 이탈)·연속 실행(`Cycle 1 → Reset → Cycle 2`) 무오염을 검증합니다.
