@@ -5,6 +5,7 @@
 - 전체 시스템 계약: [`interface_contract.md`](interface_contract.md)
 - Isaac Sim 하위 계약 및 갭: [`isaac_interface_contract.md`](isaac_interface_contract.md)
 - DL/RL 전환 실행 계획(단일 기준선): [`dl_rl_execution_plan.md`](dl_rl_execution_plan.md)
+- 단위 동작 데이터셋·모델 A/B 후보 비교표(미확정 초안): [`dataset_and_model_ab_options.md`](dataset_and_model_ab_options.md)
 
 ---
 
