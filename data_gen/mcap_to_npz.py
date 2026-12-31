@@ -259,7 +259,9 @@ def main() -> int:
         require_wrist_image=not bool(args.allow_no_images),
         require_top_image=False,
         max_force_n=float(args.max_force_n),
-        phases=phases,
+        # When --strict-quality is combined with --phases, run quality checks on the FULL
+        # episode first (before slicing drops RELEASE/TRANSPORT), then slice below.
+        phases=() if (args.strict_quality and phases) else phases,
     )
 
     saved_count = 0
@@ -315,10 +317,51 @@ def main() -> int:
             if not verdict.accepted:
                 drop_reason = ";".join(verdict.reasons)
 
-        action_arr = ep.action
+        # Slice to requested --phases AFTER full-episode quality evaluation
+        state_out = ep.state
+        action_out = ep.action
+        tcp_out = ep.tcp_pose
+        force_out = ep.ext_force
+        env_out = ep.env_state
+        ts_out = ep.timestamp
+        hold_out = ep.holding
+        ph_idx_out = ep.phase_index
+        ph_vocab_out = ep.phase_vocab
+        wrist_out = ep.wrist_rgb
+        top_out = ep.top_rgb
+
+        if not drop_reason and args.strict_quality and phases:
+            allow_set = {p.upper() for p in phases}
+            keep_ids = [i for i, v in enumerate(ep.phase_vocab) if v.upper() in allow_set]
+            mask = np.isin(ep.phase_index, keep_ids) if keep_ids else np.zeros(len(ep.state), dtype=bool)
+            idxs = np.where(mask)[0]
+            if len(idxs) < int(args.min_frames):
+                drop_reason = f"TOO_FEW_FRAMES({len(idxs)}<{args.min_frames})"
+            else:
+                new_vocab: list[str] = []
+                remap: dict[int, int] = {}
+                new_ph = np.empty(len(idxs), dtype=np.int32)
+                for k, old_i in enumerate(idxs):
+                    oid = int(ep.phase_index[old_i])
+                    if oid not in remap:
+                        remap[oid] = len(new_vocab)
+                        new_vocab.append(ep.phase_vocab[oid])
+                    new_ph[k] = remap[oid]
+                state_out = ep.state[idxs]
+                tcp_out = ep.tcp_pose[idxs]
+                force_out = ep.ext_force[idxs]
+                env_out = ep.env_state[idxs]
+                ts_out = (ep.timestamp[idxs] - ep.timestamp[idxs[0]]).astype(np.float32)
+                hold_out = ep.holding[idxs]
+                ph_idx_out = new_ph
+                ph_vocab_out = tuple(new_vocab)
+                wrist_out = ep.wrist_rgb[idxs] if ep.wrist_rgb is not None else None
+                top_out = ep.top_rgb[idxs] if ep.top_rgb is not None else None
+                action_out = np.vstack([state_out[1:], state_out[-1:]]).astype(np.float32)
+
         if not drop_reason and args.action_space != "abs_q":
             try:
-                action_arr = compute_actions(ep.state, ep.tcp_pose, action_space=args.action_space)
+                action_out = compute_actions(state_out, tcp_out, action_space=args.action_space)
             except ValueError as exc:
                 drop_reason = f"ACTION_ENCODE_ERR({exc})"
 
@@ -337,11 +380,11 @@ def main() -> int:
             "saved": not bool(drop_reason),
             "episode_saved": saved_count if not drop_reason else -1,
             "drop_reason": drop_reason,
-            "frames": int(ep.state.shape[0]) if not drop_reason else 0,
+            "frames": int(state_out.shape[0]) if not drop_reason else 0,
             "peak_force_n": round(float(meta.max_force_n), 2),
-            "has_wrist": (ep.wrist_rgb is not None) if not drop_reason else False,
-            "has_top": (ep.top_rgb is not None) if not drop_reason else False,
-            "phases": ",".join(ep.phase_vocab) if not drop_reason else "",
+            "has_wrist": (wrist_out is not None) if not drop_reason else False,
+            "has_top": (top_out is not None) if not drop_reason else False,
+            "phases": ",".join(ph_vocab_out) if not drop_reason else "",
         }
         summary_rows.append(row)
 
@@ -351,28 +394,28 @@ def main() -> int:
 
         ep_path = out_dir / f"ep_{saved_count:04d}.npz"
         payload: dict[str, np.ndarray] = {
-            "state": ep.state,
-            "action": action_arr,
-            "tcp_pose": ep.tcp_pose,
-            "ext_force": ep.ext_force,
-            "env_state": ep.env_state,
-            "timestamp": ep.timestamp,
-            "holding": ep.holding,
-            "phase_index": ep.phase_index,
-            "phase_vocab": np.asarray(list(ep.phase_vocab)),
+            "state": state_out,
+            "action": action_out,
+            "tcp_pose": tcp_out,
+            "ext_force": force_out,
+            "env_state": env_out,
+            "timestamp": ts_out,
+            "holding": hold_out,
+            "phase_index": ph_idx_out,
+            "phase_vocab": np.asarray(list(ph_vocab_out)),
             "task": np.asarray(meta.instruction),
         }
-        if ep.wrist_rgb is not None:
-            payload["wrist_rgb"] = ep.wrist_rgb
+        if wrist_out is not None:
+            payload["wrist_rgb"] = wrist_out
             has_wrist_count += 1
-        if ep.top_rgb is not None:
-            payload["top_rgb"] = ep.top_rgb
+        if top_out is not None:
+            payload["top_rgb"] = top_out
             has_top_count += 1
         np.savez_compressed(ep_path, **payload)
-        total_frames += int(ep.state.shape[0])
+        total_frames += int(state_out.shape[0])
         print(
             f"[SAVE] {ep_path.name} <- {bag_dir.name} | {meta.action}/{meta.target_name} "
-            f"frames={ep.state.shape[0]} peakF={meta.max_force_n:.1f}N wrist={ep.wrist_rgb is not None} top={ep.top_rgb is not None}",
+            f"frames={state_out.shape[0]} peakF={meta.max_force_n:.1f}N wrist={wrist_out is not None} top={top_out is not None}",
             flush=True,
         )
         saved_count += 1

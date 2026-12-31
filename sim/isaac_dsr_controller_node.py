@@ -269,7 +269,7 @@ def main() -> None:
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
     from sensor_msgs.msg import JointState
-    from std_msgs.msg import Float64MultiArray
+    from std_msgs.msg import Float64MultiArray, String
 
     class IsaacDsrControllerNode(Node):
         def __init__(self):
@@ -322,6 +322,14 @@ def main() -> None:
                 Float64MultiArray,
                 f"{rt_prefix}/external_tcp_force",
                 self._on_ext_force,
+                10,
+                callback_group=self.cb,
+            )
+            # Clear cached gravity-trim hold pose on sim scene reset so old episode pose never replays
+            self.create_subscription(
+                String,
+                "/sim/reset_done",
+                self._on_reset_done,
                 10,
                 callback_group=self.cb,
             )
@@ -384,6 +392,17 @@ def main() -> None:
                     vals.append(0.0)
                 with self.lock:
                     self.external_force = vals
+
+        def _on_reset_done(self, _msg: String) -> None:
+            with self.lock:
+                if self.motion is not None:
+                    self.motion.done_event.set()
+                    self.motion = None
+                self.hold_q_cmd = None
+                self.settle_ticks = 0
+                self.settle_ok_ticks = 0
+                self.settle_int_err[:] = 0.0
+            self.get_logger().info("reset_done: cleared hold_q_cmd and settle state")
 
         def _publish_joint_cmd(self, q_rad: np.ndarray) -> None:
             msg = JointState()
