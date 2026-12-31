@@ -24,6 +24,12 @@ import cv2
 import numpy as np
 import yaml
 
+from data_gen.episode_quality import (
+    BucketQuotaTracker,
+    QualityThresholds,
+    evaluate_episode_quality,
+    extract_sensor_outcome,
+)
 from data_gen.mcap_sync import (
     ARM_STATE_NAMES,
     ENV_STATE10_NAMES,
@@ -221,6 +227,12 @@ def main() -> int:
     parser.add_argument("--max-force-n", type=float, default=0.0)
     parser.add_argument("--allow-no-images", action="store_true", help="Allow debug MCAPs without camera topics")
     parser.add_argument("--include-failed", action="store_true", help="Keep non-SUCCEEDED episodes")
+    parser.add_argument(
+        "--strict-quality",
+        action="store_true",
+        help="Enforce Phase C sensor-only quality gates (handover 3D pre-release TCP+hold, release stroke, direction match)",
+    )
+    parser.add_argument("--max-per-bucket", type=int, default=0, help="Optional (action, target, style) quota cap (0 disables)")
     args = parser.parse_args()
 
     bag_dirs = _discover_bag_dirs(args.bag_root)
@@ -248,6 +260,8 @@ def main() -> int:
     summary_rows: list[dict[str, Any]] = []
     has_wrist_count = 0
     has_top_count = 0
+    quota = BucketQuotaTracker(default_target=int(args.max_per_bucket))
+    quality_th = QualityThresholds(max_force_n=float(args.max_force_n) if args.max_force_n > 0 else 0.0)
 
     for bag_dir in bag_dirs:
         resolved_wrist = _resolve_wrist_topic(bag_dir, args.wrist_topic)
@@ -270,6 +284,31 @@ def main() -> int:
             top_frames=raw["top_frames"],
             cfg=cfg,
         )
+        drop_reason = ep.drop_reason
+        if not drop_reason and args.strict_quality:
+            outcome = extract_sensor_outcome(
+                action=meta.action,
+                status=meta.status,
+                error_code=meta.error_code,
+                instruction=meta.instruction,
+                target_base_m=meta.target_base_m,
+                goal_base_m=meta.goal_base_m,
+                state=ep.state,
+                tcp_pose=ep.tcp_pose,
+                holding=ep.holding,
+                peak_force_n=meta.max_force_n,
+                phase_index=ep.phase_index,
+                phase_vocab=ep.phase_vocab,
+            )
+            verdict = evaluate_episode_quality(outcome, quality_th)
+            if not verdict.accepted:
+                drop_reason = ";".join(verdict.reasons)
+
+        bucket_key = quota.key(meta.action, meta.target_name, "unspecified")
+        kept = quota.record(bucket_key, accepted=not bool(drop_reason), drop_reason=drop_reason)
+        if not drop_reason and not kept:
+            drop_reason = "QUOTA_FULL"
+
         row = {
             "bag_dir": bag_dir.name,
             "task_id": meta.task_id,
@@ -277,19 +316,19 @@ def main() -> int:
             "target": meta.target_name,
             "target_source": meta.target_source,
             "status": meta.status,
-            "saved": not bool(ep.drop_reason),
-            "episode_saved": saved_count if not ep.drop_reason else -1,
-            "drop_reason": ep.drop_reason,
-            "frames": int(ep.state.shape[0]),
+            "saved": not bool(drop_reason),
+            "episode_saved": saved_count if not drop_reason else -1,
+            "drop_reason": drop_reason,
+            "frames": int(ep.state.shape[0]) if not drop_reason else 0,
             "peak_force_n": round(float(meta.max_force_n), 2),
-            "has_wrist": ep.wrist_rgb is not None,
-            "has_top": ep.top_rgb is not None,
-            "phases": ",".join(ep.phase_vocab),
+            "has_wrist": (ep.wrist_rgb is not None) if not drop_reason else False,
+            "has_top": (ep.top_rgb is not None) if not drop_reason else False,
+            "phases": ",".join(ep.phase_vocab) if not drop_reason else "",
         }
         summary_rows.append(row)
 
-        if ep.drop_reason:
-            print(f"[DROP] {bag_dir.name} ({meta.action}/{meta.target_name}): {ep.drop_reason}", flush=True)
+        if drop_reason:
+            print(f"[DROP] {bag_dir.name} ({meta.action}/{meta.target_name}): {drop_reason}", flush=True)
             continue
 
         ep_path = out_dir / f"ep_{saved_count:04d}.npz"
@@ -346,6 +385,8 @@ def main() -> int:
         "episodes_with_wrist": has_wrist_count,
         "episodes_with_top": has_top_count,
         "phases_filter": list(phases),
+        "strict_quality": bool(args.strict_quality),
+        "quota_summary": quota.summary_dict(),
         "saved_episodes": saved_count,
         "total_bags": len(bag_dirs),
         "total_frames": total_frames,

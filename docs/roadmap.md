@@ -49,7 +49,8 @@
 ### Phase C. 제어 확장 슬롯 & 단일 데이터 파이프라인
 - [ ] `cobot2_control/m0609_arm.py`에 `ControllerType.COMPLIANCE` / `SERVO_STREAM` 구현
 - [x] `BagRecorder(profile="train" | "debug")` Raw MCAP → 인과 동기화 `.npz` → LeRobot 0.6.2 단일 변환기 (`data_gen/mcap_sync.py`, `data_gen/mcap_to_npz.py`, `data_gen/convert_to_lerobot.py --include-force`, `tests/test_mcap_to_lerobot.py`, 검증 산출물 `runs/phase_c_mcap_verify/`)
-- [ ] `ObjectAffordanceResolver` 분리 + 엄격 성공 필터(`Z`·직립·정지 속도·`handover` 해제 직전 3D 거리+파지 유지) + `(task, object, style)` 버킷 쿼터
+- [x] 엄격 성공 필터·방향 일치·`(action, target, style)` 버킷 쿼터 순수 모듈 및 `mcap_to_npz.py` 연동 (`data_gen/episode_quality.py`, `tests/test_episode_quality.py`, Round 2 감사 `36/47 → 20/47` 결함 `16`건 차단 `runs/phase_c3_quality_verify/`)
+- [ ] `ObjectAffordanceResolver` 분리 (ThinkBook `upstream/main` 머지 이후 `src/` 반영)
 
 ### Phase D. 선택적 DL/RL 서브스킬 투입
 - [ ] VLM 시각 마크 부위 어포던스(`MOKA`) + `Proto-B`(`PEEK_AROUND`) + `Proto-C`(`CLEAR_BLOCKER`)
