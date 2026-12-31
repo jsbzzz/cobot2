@@ -89,6 +89,19 @@ def _decode_image_msg(msg: Any, size_wh: tuple[int, int]) -> Optional[np.ndarray
     return rgb.copy()
 
 
+def _resolve_wrist_topic(bag_dir: Path, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    import rosbag2_py
+
+    meta = rosbag2_py.Info().read_metadata(str(bag_dir), "mcap")
+    counts = {t.topic_metadata.name: int(t.message_count) for t in meta.topics_with_message_count}
+    for cand in ("/camera/color/image_raw", "/camera/color/image_raw/compressed"):
+        if counts.get(cand, 0) > 0:
+            return cand
+    return "/camera/color/image_raw"
+
+
 def _read_bag_streams(
     bag_dir: Path,
     *,
@@ -199,7 +212,7 @@ def main() -> int:
     parser.add_argument("--fps", type=float, default=10.0)
     parser.add_argument("--img-width", type=int, default=320)
     parser.add_argument("--img-height", type=int, default=240)
-    parser.add_argument("--wrist-topic", default="/camera/color/image_raw")
+    parser.add_argument("--wrist-topic", default="auto", help="auto | /camera/color/image_raw | /camera/color/image_raw/compressed")
     parser.add_argument("--top-topic", default="/overview/image_raw")
     parser.add_argument("--phases", default="", help="Comma-separated TaskPhase filter (e.g. DESCEND,GRASP,LIFT)")
     parser.add_argument("--max-age-s", type=float, default=0.25)
@@ -237,12 +250,13 @@ def main() -> int:
     has_top_count = 0
 
     for bag_dir in bag_dirs:
+        resolved_wrist = _resolve_wrist_topic(bag_dir, args.wrist_topic)
         raw = _read_bag_streams(
             bag_dir,
-            wrist_topic=args.wrist_topic,
+            wrist_topic=resolved_wrist,
             top_topic=args.top_topic,
             img_size_wh=(int(args.img_width), int(args.img_height)),
-            load_images=bool(args.wrist_topic or args.top_topic),
+            load_images=bool(resolved_wrist or args.top_topic),
         )
         meta = parse_episode_meta(raw["context"], raw["events"], zones_pose_mm=zones_mm)
         ep = resample_episode_streams(

@@ -29,7 +29,7 @@
 | **Isaac Sim `motion/ikin` · RG2 램프 · `contactOffset` · `j5` 완화** | **`Phase A-1` 반영 진행** | `0%` 겹침 (ThinkBook `src/` 미수정) — 머지 시 `solve_ik_deg()`/`check_pose_reachable()` 즉시 동작 |
 | **Phase 3: `Viewpoint-Aligned Active Grasp` / NBV BT** | **설계 확정 (`needs_nbv` 훅만 존재)** | `docs/phase2_6dof_and_nbv_design.md` 기준 구현 대기 |
 | **`COMPLIANCE` / `SERVO_STREAM`** | **열거형 예약만 존재** (`task_types.py#L61-L62`) | `m0609_arm.py` 및 가상 컨트롤러 실제 어댑터 미구현 |
-| **`mcap_to_lerobot` 변환기** | **완료 (`data_gen/mcap_sync.py` + `mcap_to_npz.py` + `convert_to_lerobot.py`)** | `BagRecorder` Raw MCAP(`debug`/`train`) → SI `.npz` → LeRobot 0.6.2 (`--include-force`, `--phases` 슬라이스 지원). `1280×720` 비압축 `train` MCAP은 에피소드당 `~8.8 GiB`(~`169 MB/s`)이므로 대량 수집 전 압축/저주파 녹화 옵션 검토 필요 |
+| **`mcap_to_lerobot` + 압축 녹화** | **완료 (`data_gen/mcap_sync.py`, `mcap_to_npz.py`, `convert_to_lerobot.py`, `mcap_compress.py`, `record_episode_mcap.py`)** | Raw(`BagRecorder`)·압축(`JPEG q90 + 16UC1 + zstd_fast`, `160.9 → 1.54 MiB/s`, `104×` 절감) MCAP 자동 감지 변환, `--include-force`/`--phases` 슬라이스, `HANDOVER` `SUCCEEDED`·`PRESS` `FORCE_EXCEEDED` 자동 드롭 검증 완료 |
 
 ---
 
