@@ -771,7 +771,7 @@ def main() -> int:
         peak_force = 0.0
         max_obj_z_m = float(obj_before[target_obj][2])
 
-        while not rfut.done() and (time.monotonic() - t_start) < 75.0:
+        while not rfut.done() and (time.monotonic() - t_start) < 105.0:
             rclpy.spin_once(node, timeout_sec=0.02)
             cur_p = node.object_poses.get(target_obj)
             if cur_p is not None and len(cur_p) >= 3 and float(cur_p[2]) > max_obj_z_m:
@@ -790,6 +790,17 @@ def main() -> int:
 
         elapsed = time.monotonic() - t_start
         if not rfut.done():
+            # Cancel active goal before advancing so subsequent attempts are not GOAL_REJECTED
+            try:
+                cfut = gh.cancel_goal_async()
+                t_c = time.monotonic() + 5.0
+                while not cfut.done() and time.monotonic() < t_c:
+                    rclpy.spin_once(node, timeout_sec=0.05)
+                t_w = time.monotonic() + 5.0
+                while not rfut.done() and time.monotonic() < t_w:
+                    rclpy.spin_once(node, timeout_sec=0.05)
+            except Exception:
+                pass
             rec = {"attempt": attempts, "object": target_obj, "task": task_kind, "ok": False, "error": "TIMEOUT", "elapsed_s": round(elapsed, 2)}
             csv_rows.append(rec)
             with ledger_path.open("a", encoding="utf-8") as f:

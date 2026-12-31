@@ -69,12 +69,12 @@ def test_cone_neighbor_obstacle_filter_blocks_obstructed_corridor():
 
 
 def test_cone_support_clearance_rejects_low_tilted_grasp():
-    spec = OBJECT_GEOM_SPECS["pudding_box"]
+    spec = OBJECT_GEOM_SPECS["banana"]
     # Huge cone half-angle + low anchor forces many shallow/tilted candidates into the table
-    cfg = ConeSampleConfig(mode="world_z_cone", half_angle_deg=75.0, num_samples=40, anchor_z_jitter_m=0.0)
+    cfg = ConeSampleConfig(mode="world_z_cone", half_angle_deg=78.0, num_samples=40, anchor_z_jitter_m=0.0, floor_gap_m=0.020)
     cands, rej = sample_cone_6dof_grasps(
-        "pudding_box",
-        (0.38, 0.02, 0.118),
+        "banana",
+        (0.38, 0.02, 0.136),
         spec.spawn_quat_xyzw,
         floor_z_m=0.099,
         support_z_m=0.099,
@@ -83,6 +83,22 @@ def test_cone_support_clearance_rejects_low_tilted_grasp():
     )
     assert rej["SUPPORT_CLEARANCE"] > 0
     assert all(c.grasp_z_m > 0.099 for c in cands)
+
+
+def test_flat_pudding_box_respects_max_tilt_cap():
+    spec = OBJECT_GEOM_SPECS["pudding_box"]
+    cands, _ = sample_cone_6dof_grasps(
+        "pudding_box",
+        (0.36, 0.06, 0.118),
+        spec.spawn_quat_xyzw,
+        cam_pos_m=(0.28, 0.01, 0.39),
+        floor_z_m=0.099,
+        support_z_m=0.099,
+        cfg=ConeSampleConfig(mode="hybrid", half_angle_deg=32.0, num_samples=32),
+        rng=random.Random(21),
+    )
+    assert len(cands) >= 20
+    assert all(c.tilt_deg <= spec.max_tilt_deg + 0.05 for c in cands)
 
 
 def test_pick_cone_weighted_random_produces_multiple_distinct_picks():

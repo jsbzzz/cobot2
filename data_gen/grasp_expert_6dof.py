@@ -416,17 +416,26 @@ def sample_cone_6dof_grasps(
     top_z_m = sup_z + spec.height_mm * 0.001
 
     for idx in range(max(1, int(cfg.num_samples))):
-        if mode == "camera_cone" and cam_axis is not None:
+        is_flat = spec.height_mm < 50.0
+        if is_flat:
+            # Flat tabletop objects (e.g. pudding_box, large_marker) slam jaws into the table at steep tilts
+            center_ax = world_down
+            eff_half_rad = min(half_rad, math.radians(max(4.0, spec.max_tilt_deg)))
+            src_tag = "world_z_cone"
+        elif mode == "camera_cone" and cam_axis is not None:
             center_ax = cam_axis
+            eff_half_rad = half_rad
             src_tag = "camera_cone"
         elif mode == "hybrid" and cam_axis is not None and (idx % 2 == 0):
             center_ax = cam_axis
+            eff_half_rad = half_rad
             src_tag = "camera_cone"
         else:
             center_ax = world_down
+            eff_half_rad = half_rad
             src_tag = "world_z_cone"
 
-        app_ax = _sample_unit_vec_in_cone(center_ax, half_rad, r)
+        app_ax = _sample_unit_vec_in_cone(center_ax, eff_half_rad, r)
         # Reject upward approaches that drive from below the table
         if float(app_ax[2]) > -0.08:
             rejects["UPWARD_APPROACH"] += 1
@@ -446,7 +455,8 @@ def sample_cone_6dof_grasps(
             if (tilt_deg >= 38.0 and spec.side_grasp_z_mm > 0.0)
             else spec.grasp_z_above_floor_mm
         )
-        gz_jitter = r.uniform(-cfg.anchor_z_jitter_m, 0.0 if (spec.mode == "mug_rim" and tilt_deg < 38.0) else cfg.anchor_z_jitter_m)
+        eff_z_jit = min(cfg.anchor_z_jitter_m, 0.004) if is_flat else cfg.anchor_z_jitter_m
+        gz_jitter = r.uniform(-eff_z_jit, 0.0 if (spec.mode == "mug_rim" and tilt_deg < 38.0) else eff_z_jit)
         grasp_z_m = sup_z + base_gz_mm * 0.001 + gz_jitter
         top_margin_m = 0.012 if spec.height_mm >= 35.0 else 0.005
         grasp_z_m = min(top_z_m - top_margin_m, grasp_z_m)
