@@ -29,10 +29,13 @@ from cobot2_msgs.action import ExecuteTask
 from cobot2_msgs.msg import GraspTarget
 from cobot2_msgs.srv import EstimateGrasp
 from data_gen.grasp_expert_6dof import (
+    ConeSampleConfig,
     OBJECT_GEOM_SPECS,
+    pick_cone_6dof_grasp,
     sample_6dof_grasp,
     upright_side_dest_quat_xyzw,
 )
+from sim.kinematics import M0609Kinematics
 from onrobot_rg_msgs.msg import OnRobotRGInput
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -399,6 +402,15 @@ def main() -> int:
     parser.add_argument("--img-height", type=int, default=240)
     parser.add_argument("--grasp-source", choices=("expert_6dof", "perception"), default="expert_6dof")
     parser.add_argument("--grasp-style", choices=("auto", "top", "oblique", "side"), default="auto")
+    parser.add_argument(
+        "--cone-mode",
+        choices=("off", "camera_cone", "world_z_cone", "hybrid"),
+        default="off",
+        help="Optional uniform solid-angle 6-DoF cone sampling + support/neighbor/IK/|j5| filters",
+    )
+    parser.add_argument("--cone-half-angle-deg", type=float, default=32.0)
+    parser.add_argument("--cone-samples", type=int, default=32)
+    parser.add_argument("--cone-min-j5-deg", type=float, default=8.0)
     parser.add_argument("--scene-config", type=Path, default=None, help="Optional scene YAML defining object_sets & drawer_top_z_m")
     parser.add_argument("--rotate-sets", action="store_true", help="Rotate through object_sets from --scene-config")
     parser.add_argument("--max-tilt-deg", type=float, default=26.0, help="Max 6-DoF approach tilt for expert_6dof")
@@ -443,6 +455,10 @@ def main() -> int:
     audit_dir.mkdir(parents=True, exist_ok=True)
 
     rng = random.Random(args.seed)
+    kin = None
+    if args.cone_mode != "off":
+        urdf_path = Path(__file__).resolve().parent.parent / "assets" / "m0609_rg2_d435i.urdf"
+        kin = M0609Kinematics(urdf_path, tcp_z_offset_m=0.21043, end_link="link_6")
     rclpy.init()
     node = DemoCollectorNode(img_size_wh)
     if not node.wait_ready(need_estimator=(args.grasp_source == "perception")):
@@ -561,18 +577,72 @@ def main() -> int:
                     f.write(json.dumps(rec) + "\n")
                 print(f"[ATTEMPT {attempts}] {target_obj}/{task_kind} NO_OBJ_STATE", flush=True)
                 continue
-            cand = sample_6dof_grasp(
-                target_obj,
-                tuple(st_obj["pos_m"]),
-                tuple(st_obj["quat_xyzw"]),
-                floor_z_m=args.floor_z_m,
-                support_z_m=support_z_m,
-                style=eff_style,
-                max_tilt_deg=args.max_tilt_deg,
-                force_tilt_deg=args.force_tilt_deg,
-                azimuth_jitter_deg=args.azimuth_jitter_deg,
-                rng=rng,
-            )
+            if args.cone_mode != "off":
+                cam_pos_m = None
+                try:
+                    cf = node.cam_info.header.frame_id if node.cam_info else "d435i_optical_frame"
+                    if node.tf_buffer.can_transform("base_link", cf, rclpy.time.Time()):
+                        t_c = node.tf_buffer.lookup_transform("base_link", cf, rclpy.time.Time()).transform.translation
+                        cam_pos_m = (float(t_c.x), float(t_c.y), float(t_c.z))
+                except Exception:
+                    cam_pos_m = None
+                neighbors = []
+                for oname, ost in states_before.items():
+                    if oname == target_obj:
+                        continue
+                    op = ost["pos_m"]
+                    if op[0] > 1.2 or op[0] < 0.0:  # ignore parked staging objects (X=1.85 m)
+                        continue
+                    orad = 0.045
+                    if oname in OBJECT_GEOM_SPECS:
+                        ospec = OBJECT_GEOM_SPECS[oname]
+                        orad = max(0.03, 0.5 * max(ospec.width_mm, ospec.side_width_mm) * 0.001)
+                    neighbors.append((np.asarray(op, dtype=np.float64), orad))
+                cone_cfg = ConeSampleConfig(
+                    mode=args.cone_mode,
+                    half_angle_deg=float(args.cone_half_angle_deg),
+                    num_samples=int(args.cone_samples),
+                    min_j5_deg=float(args.cone_min_j5_deg),
+                )
+                cand, rej, n_ok = pick_cone_6dof_grasp(
+                    target_obj,
+                    tuple(st_obj["pos_m"]),
+                    tuple(st_obj["quat_xyzw"]),
+                    cam_pos_m=cam_pos_m,
+                    neighbor_obstacles=neighbors,
+                    kin=kin,
+                    q_seed_rad=node.arm_q_rad,
+                    floor_z_m=args.floor_z_m,
+                    support_z_m=support_z_m,
+                    cfg=cone_cfg,
+                    rng=rng,
+                )
+                if cand is None:
+                    rec = {"attempt": attempts, "object": target_obj, "task": task_kind, "ok": False, "error": "NO_VALID_CONE_CAND", "rejects": rej}
+                    csv_rows.append(rec)
+                    with ledger_path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec) + "\n")
+                    print(f"[ATTEMPT {attempts}] {target_obj}/{task_kind} NO_VALID_CONE_CAND rejects={rej}", flush=True)
+                    continue
+                eff_style = f"cone_{cand.style}"
+                print(
+                    f"[CONE] {target_obj} ok={n_ok}/{args.cone_samples} picked={cand.style} "
+                    f"tilt={cand.tilt_deg:.1f}deg score={cand.score:.1f} rejects={rej}",
+                    flush=True,
+                )
+            else:
+                cand = sample_6dof_grasp(
+                    target_obj,
+                    tuple(st_obj["pos_m"]),
+                    tuple(st_obj["quat_xyzw"]),
+                    floor_z_m=args.floor_z_m,
+                    support_z_m=support_z_m,
+                    style=eff_style,
+                    max_tilt_deg=args.max_tilt_deg,
+                    force_tilt_deg=args.force_tilt_deg,
+                    azimuth_jitter_deg=args.azimuth_jitter_deg,
+                    rng=rng,
+                )
             tilt_deg = cand.tilt_deg
             target = GraspTarget()
             target.header.frame_id = "base_link"
@@ -649,8 +719,16 @@ def main() -> int:
             gp.pose.position.x = float(dest_xyz_yaw[0])
             gp.pose.position.y = float(dest_xyz_yaw[1])
             gp.pose.position.z = float(dest_xyz_yaw[2])
-            if eff_style in ("side", "oblique") and ros_action in ("PLACE_AT", "HANDOVER"):
-                dest_tilt = 88.0 if eff_style == "side" else 52.0
+            if (
+                (eff_style in ("side", "oblique") or (eff_style.startswith("cone_") and tilt_deg >= 38.0))
+                and ros_action in ("PLACE_AT", "HANDOVER")
+            ):
+                if eff_style == "side":
+                    dest_tilt = 88.0
+                elif eff_style == "oblique":
+                    dest_tilt = 52.0
+                else:
+                    dest_tilt = max(40.0, min(88.0, float(tilt_deg)))
                 qx, qy, qz, qw = upright_side_dest_quat_xyzw((dest_xyz_yaw[0], dest_xyz_yaw[1]), tilt_deg=dest_tilt)
             else:
                 ry_deg = 135.0 if ros_action == "HANDOVER" else 180.0

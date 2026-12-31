@@ -311,3 +311,255 @@ def upright_side_dest_quat_xyzw(
     R_tcp = R_grasp @ R_LINK6_TO_RG2.T
     q = Rotation.from_matrix(R_tcp).as_quat()
     return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+
+
+@dataclass(frozen=True)
+class ConeSampleConfig:
+    """Parameters for uniform solid-angle 6-DoF cone sampling + safety filters."""
+
+    mode: str = "hybrid"  # "camera_cone" | "world_z_cone" | "hybrid"
+    half_angle_deg: float = 32.0
+    num_samples: int = 32
+    anchor_z_jitter_m: float = 0.012
+    closing_yaw_jitter_deg: float = 12.0
+    floor_gap_m: float = 0.008
+    pad_half_width_m: float = 0.014
+    body_clearance_back_m: float = 0.095  # RG2 housing behind fingertips along -approach
+    body_radius_m: float = 0.042
+    corridor_radius_m: float = 0.048
+    min_j5_deg: float = 8.0
+    approach_distance_m: float = 0.125
+    ik_pos_tol_m: float = 0.003
+    ik_rot_tol_rad: float = 0.035
+
+
+def _sample_unit_vec_in_cone(axis: np.ndarray, half_angle_rad: float, rng: random.Random) -> np.ndarray:
+    """Uniform spherical-cap sampling around unit `axis` (equal probability per solid angle)."""
+    u = np.asarray(axis, dtype=np.float64)
+    u = u / max(1e-9, float(np.linalg.norm(u)))
+    cos_min = math.cos(max(0.0, min(math.pi * 0.49, float(half_angle_rad))))
+    cos_th = rng.uniform(cos_min, 1.0)
+    sin_th = math.sqrt(max(0.0, 1.0 - cos_th * cos_th))
+    phi = rng.uniform(0.0, 2.0 * math.pi)
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(u[0])) < 0.85 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    e1 = np.cross(u, ref)
+    e1 = e1 / max(1e-9, float(np.linalg.norm(e1)))
+    e2 = np.cross(u, e1)
+    v = cos_th * u + sin_th * (math.cos(phi) * e1 + math.sin(phi) * e2)
+    return v / max(1e-9, float(np.linalg.norm(v)))
+
+
+def _point_to_segment_dist(pt: np.ndarray, seg_a: np.ndarray, seg_b: np.ndarray) -> float:
+    ab = seg_b - seg_a
+    denom = float(np.dot(ab, ab))
+    if denom < 1e-12:
+        return float(np.linalg.norm(pt - seg_a))
+    t = max(0.0, min(1.0, float(np.dot(pt - seg_a, ab)) / denom))
+    return float(np.linalg.norm(pt - (seg_a + t * ab)))
+
+
+def sample_cone_6dof_grasps(
+    name: str,
+    obj_pos_m: tuple[float, float, float],
+    obj_quat_xyzw: tuple[float, float, float, float],
+    *,
+    cam_pos_m: Optional[tuple[float, float, float]] = None,
+    neighbor_obstacles: Optional[list[tuple[np.ndarray, float]]] = None,
+    kin: Optional[object] = None,
+    q_seed_rad: Optional[np.ndarray] = None,
+    floor_z_m: float = 0.099,
+    support_z_m: Optional[float] = None,
+    cfg: ConeSampleConfig = ConeSampleConfig(),
+    rng: Optional[random.Random] = None,
+    out_trace: Optional[list[dict]] = None,
+) -> tuple[list[GraspCandidate6DoF], dict[str, int]]:
+    """Sample diverse 6-DoF grasp candidates inside `camera_cone`/`world_z_cone`/`hybrid`.
+
+    Returns `(accepted_candidates_sorted_desc, reject_reason_counts)`.
+    """
+    if name not in OBJECT_GEOM_SPECS:
+        raise KeyError(f"Unknown object spec: {name!r} (known: {sorted(OBJECT_GEOM_SPECS)})")
+    spec = OBJECT_GEOM_SPECS[name]
+    r = rng if rng is not None else random.Random(0)
+    sup_z = float(floor_z_m if support_z_m is None else support_z_m)
+    pos = np.asarray(obj_pos_m, dtype=np.float64)
+    dyaw_rad = _world_yaw_delta_rad(obj_quat_xyzw, spec.spawn_quat_xyzw)
+    major_yaw_rad = math.radians(spec.spawn_major_yaw_deg) + dyaw_rad
+
+    world_down = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    cam_axis = None
+    if cam_pos_m is not None:
+        dv = pos - np.asarray(cam_pos_m, dtype=np.float64)
+        nrm = float(np.linalg.norm(dv))
+        if nrm > 1e-4:
+            cam_axis = dv / nrm
+
+    half_rad = math.radians(max(1.0, min(80.0, float(cfg.half_angle_deg))))
+    mode = str(cfg.mode).strip().lower()
+    if mode not in ("camera_cone", "world_z_cone", "hybrid"):
+        raise ValueError(f"Unknown cone mode={cfg.mode!r}")
+
+    q_seed = np.radians([0.0, -5.0, 80.0, 0.0, 105.0, 0.0]) if q_seed_rad is None else np.asarray(q_seed_rad, dtype=np.float64)
+    obstacles = neighbor_obstacles or []
+    rejects: dict[str, int] = {
+        "UPWARD_APPROACH": 0,
+        "SUPPORT_CLEARANCE": 0,
+        "NEIGHBOR_COLLISION": 0,
+        "IK_UNREACHABLE": 0,
+        "SINGULARITY_J5": 0,
+    }
+    accepted: list[GraspCandidate6DoF] = []
+    top_z_m = sup_z + spec.height_mm * 0.001
+
+    for idx in range(max(1, int(cfg.num_samples))):
+        if mode == "camera_cone" and cam_axis is not None:
+            center_ax = cam_axis
+            src_tag = "camera_cone"
+        elif mode == "hybrid" and cam_axis is not None and (idx % 2 == 0):
+            center_ax = cam_axis
+            src_tag = "camera_cone"
+        else:
+            center_ax = world_down
+            src_tag = "world_z_cone"
+
+        app_ax = _sample_unit_vec_in_cone(center_ax, half_rad, r)
+        # Reject upward approaches that drive from below the table
+        if float(app_ax[2]) > -0.08:
+            rejects["UPWARD_APPROACH"] += 1
+            if out_trace is not None:
+                out_trace.append({"idx": idx, "src": src_tag, "status": "UPWARD_APPROACH", "app_ax": app_ax.tolist(), "tilt_deg": None, "score": None, "j5_deg": None})
+            continue
+
+        tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, -float(app_ax[2])))))
+        tilt_rad = math.radians(tilt_deg)
+        eff_width_mm = (
+            spec.side_width_mm
+            if (tilt_deg >= 38.0 and spec.side_width_mm > 0.0)
+            else spec.width_mm
+        )
+        base_gz_mm = (
+            spec.side_grasp_z_mm
+            if (tilt_deg >= 38.0 and spec.side_grasp_z_mm > 0.0)
+            else spec.grasp_z_above_floor_mm
+        )
+        gz_jitter = r.uniform(-cfg.anchor_z_jitter_m, 0.0 if (spec.mode == "mug_rim" and tilt_deg < 38.0) else cfg.anchor_z_jitter_m)
+        grasp_z_m = sup_z + base_gz_mm * 0.001 + gz_jitter
+        top_margin_m = 0.012 if spec.height_mm >= 35.0 else 0.005
+        grasp_z_m = min(top_z_m - top_margin_m, grasp_z_m)
+
+        if spec.mode == "symmetric":
+            close_yaw = r.uniform(0.0, math.pi)
+            closing_hint = np.array([math.cos(close_yaw), math.sin(close_yaw), 0.0], dtype=np.float64)
+            anchor = pos.copy()
+        elif spec.mode == "mug_rim" and tilt_deg < 38.0:
+            side = r.choice([-1.0, 1.0])
+            rim_yaw = major_yaw_rad + side * (math.pi * 0.5)
+            radial = np.array([math.cos(rim_yaw), math.sin(rim_yaw), 0.0], dtype=np.float64)
+            anchor = pos + (spec.rim_radius_mm * 0.001) * radial
+            closing_hint = radial
+        else:
+            yaw_jit = math.radians(r.uniform(-cfg.closing_yaw_jitter_deg, cfg.closing_yaw_jitter_deg))
+            base_yaw = major_yaw_rad if spec.closing_along_major else (major_yaw_rad + math.pi * 0.5)
+            closing_hint = np.array([math.cos(base_yaw + yaw_jit), math.sin(base_yaw + yaw_jit), 0.0], dtype=np.float64)
+            anchor = pos.copy()
+
+        anchor[2] = grasp_z_m
+        R_grasp = _build_grasp_rotmat(app_ax, closing_hint)
+
+        # 1) Support-surface clearance check (fingertip pad lower rim + RG2 housing back)
+        pad_min_z = grasp_z_m - cfg.pad_half_width_m * abs(math.sin(tilt_rad))
+        body_pt = anchor - app_ax * cfg.body_clearance_back_m
+        body_min_z = float(body_pt[2]) - cfg.body_radius_m * math.sin(tilt_rad)
+        clearance_m = min(pad_min_z, body_min_z) - sup_z
+        if clearance_m < cfg.floor_gap_m:
+            rejects["SUPPORT_CLEARANCE"] += 1
+            if out_trace is not None:
+                out_trace.append({"idx": idx, "src": src_tag, "status": "SUPPORT_CLEARANCE", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": (anchor - app_ax * cfg.approach_distance_m).tolist(), "tilt_deg": round(tilt_deg, 2), "clearance_m": round(clearance_m, 4)})
+            continue
+
+        # 2) Neighbor obstacle approach-corridor check
+        pre_pt = anchor - app_ax * cfg.approach_distance_m
+        hit_neighbor = False
+        for obs_pos, obs_r in obstacles:
+            d_seg = _point_to_segment_dist(np.asarray(obs_pos, dtype=np.float64), anchor, pre_pt)
+            if d_seg < (float(obs_r) + cfg.corridor_radius_m):
+                hit_neighbor = True
+                break
+        if hit_neighbor:
+            rejects["NEIGHBOR_COLLISION"] += 1
+            if out_trace is not None:
+                out_trace.append({"idx": idx, "src": src_tag, "status": "NEIGHBOR_COLLISION", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": pre_pt.tolist(), "tilt_deg": round(tilt_deg, 2)})
+            continue
+
+        # 3) Optional IK reachability & wrist singularity (|j5| >= min_j5_deg) check
+        j5_margin_deg = 45.0
+        if kin is not None:
+            R_tcp = R_grasp @ R_LINK6_TO_RG2.T
+            q_pre, pe_pre, re_pre, ok_pre = kin.ik_tcp(
+                pre_pt, R_tcp, q_seed, pos_tol_m=cfg.ik_pos_tol_m, rot_tol_rad=cfg.ik_rot_tol_rad
+            )
+            if not ok_pre:
+                rejects["IK_UNREACHABLE"] += 1
+                if out_trace is not None:
+                    out_trace.append({"idx": idx, "src": src_tag, "status": "IK_UNREACHABLE", "stage": "pre_grasp", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": pre_pt.tolist(), "tilt_deg": round(tilt_deg, 2)})
+                continue
+            q_gr, pe_gr, re_gr, ok_gr = kin.ik_tcp(
+                anchor, R_tcp, q_pre, pos_tol_m=cfg.ik_pos_tol_m, rot_tol_rad=cfg.ik_rot_tol_rad
+            )
+            if not ok_gr:
+                rejects["IK_UNREACHABLE"] += 1
+                if out_trace is not None:
+                    out_trace.append({"idx": idx, "src": src_tag, "status": "IK_UNREACHABLE", "stage": "grasp", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": pre_pt.tolist(), "tilt_deg": round(tilt_deg, 2)})
+                continue
+            j5_deg_min = min(abs(math.degrees(float(q_pre[4]))), abs(math.degrees(float(q_gr[4]))))
+            if j5_deg_min < cfg.min_j5_deg:
+                rejects["SINGULARITY_J5"] += 1
+                if out_trace is not None:
+                    out_trace.append({"idx": idx, "src": src_tag, "status": "SINGULARITY_J5", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": pre_pt.tolist(), "tilt_deg": round(tilt_deg, 2), "j5_deg": round(j5_deg_min, 2)})
+                continue
+            j5_margin_deg = min(45.0, j5_deg_min)
+
+        align_cam = float(np.dot(app_ax, cam_axis)) if cam_axis is not None else float(np.dot(app_ax, world_down))
+        score = 50.0 + 25.0 * max(0.0, align_cam) + 15.0 * min(1.0, clearance_m / 0.05) + 10.0 * (j5_margin_deg / 45.0)
+        if out_trace is not None:
+            out_trace.append({"idx": idx, "src": src_tag, "status": "ACCEPTED", "app_ax": app_ax.tolist(), "anchor": anchor.tolist(), "pre_pt": pre_pt.tolist(), "tilt_deg": round(tilt_deg, 2), "score": round(score, 2), "clearance_m": round(clearance_m, 4), "j5_deg": round(j5_margin_deg, 2)})
+        q = Rotation.from_matrix(R_grasp).as_quat()
+        accepted.append(
+            GraspCandidate6DoF(
+                pos_base_m=(float(anchor[0]), float(anchor[1]), float(top_z_m)),
+                quat_xyzw=(float(q[0]), float(q[1]), float(q[2]), float(q[3])),
+                width_m=float(eff_width_mm) * 0.001,
+                height_m=float(top_z_m - floor_z_m),
+                grasp_z_m=float(grasp_z_m),
+                approach_distance_m=float(cfg.approach_distance_m),
+                tilt_deg=round(tilt_deg, 2),
+                label=name,
+                style=src_tag,
+                score=round(score, 2),
+            )
+        )
+
+    accepted.sort(key=lambda c: c.score, reverse=True)
+    return accepted, rejects
+
+
+def pick_cone_6dof_grasp(
+    name: str,
+    obj_pos_m: tuple[float, float, float],
+    obj_quat_xyzw: tuple[float, float, float, float],
+    *,
+    select_mode: str = "weighted_random",  # "top" | "weighted_random"
+    rng: Optional[random.Random] = None,
+    **kwargs,
+) -> tuple[Optional[GraspCandidate6DoF], dict[str, int], int]:
+    """Sample cone candidates and return `(selected_candidate_or_None, reject_counts, num_accepted)`."""
+    r = rng if rng is not None else random.Random(0)
+    cands, rejects = sample_cone_6dof_grasps(name, obj_pos_m, obj_quat_xyzw, rng=r, **kwargs)
+    if not cands:
+        return None, rejects, 0
+    if select_mode == "top" or len(cands) == 1:
+        return cands[0], rejects, len(cands)
+    # Softmax-like positive weights encourage genuine 6-DoF approach diversity
+    min_s = min(c.score for c in cands)
+    weights = [max(1.0, (c.score - min_s) + 5.0) for c in cands]
+    return r.choices(cands, weights=weights, k=1)[0], rejects, len(cands)
