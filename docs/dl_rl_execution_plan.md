@@ -96,5 +96,6 @@
 - [x] **Phase A-2**: `launch/cobot2_isaac.launch.py` 정합화 (`sim_profile:=real_cal` 기본 · `tcp_z_mm=210.43` · `enable_closed_loop_refine=false` · `remote_seg_fallback_local=false` · `BagRecorder` MCAP) + `170 ms` 지연 루프 정착 안정화 (`settle_ok_ticks=15`, `ki=0.005`, `hold_q_cmd` 유지) + `banana` `PLACE_AT` 풀스택 E2E `SUCCEEDED` (`runs/phase_a2_e2e_v3/`, 배치 오차 `1.9 mm`, MCAP `1.87 MB`)
 - [ ] **Phase B-1**: Phase 2 다중 후보 6-DoF 샘플링 + 7-link RG2 지지면 충돌 + `/motion/ikin` 필터
 - [ ] **Phase B-2**: Phase 3 `Viewpoint-Aligned Active Grasp` (`Coarse → Look-at → Fine → TOOL Z`)
-- [ ] **Phase C**: `COMPLIANCE`/`SERVO_STREAM` 구현 + `mcap_to_lerobot.py` + `ObjectAffordanceResolver` + 엄격 성공 필터/쿼터
+- [x] **Phase C-prereq (`mcap_to_lerobot`)**: `BagRecorder` Raw MCAP → 인과 동기화 `.npz` → LeRobot 0.6.2 단일 2단계 변환기(`data_gen/mcap_sync.py`, `data_gen/mcap_to_npz.py`, `data_gen/convert_to_lerobot.py --include-force`) 구현 및 검증 완료 (`debug` `479`프레임 / `DESCEND,GRASP,LIFT` 슬라이스 `179`프레임 / `train` `wrist_rgb` H.264 `555`프레임 `9.37 GB → 4.6 MB` · 레거시 `drawer_mt_act_v2` 호환 `537`프레임)
+- [ ] **Phase C (잔여)**: `COMPLIANCE`/`SERVO_STREAM` 구현 + `ObjectAffordanceResolver` + 엄격 성공 필터/쿼터 (+ `train` MCAP 압축 이미지/저주파 녹화 옵션 검토)
 - [ ] **Phase D**: VLM 어포던스 / `PEEK_AROUND` / 서브스킬 IL / 접촉 Residual RL 순차 적용

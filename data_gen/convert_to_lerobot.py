@@ -27,6 +27,7 @@ def main() -> int:
     parser.add_argument("--preset", default="ultrafast", help="Encoder preset (e.g. ultrafast, fast)")
     parser.add_argument("--g", type=int, default=2, help="GOP size / keyframe interval (use >=10 for h264_nvenc)")
     parser.add_argument("--overwrite", action="store_true", help="Remove existing --out-root directory before creating")
+    parser.add_argument("--include-force", action="store_true", help="Include observation.force (3D N) if present in .npz")
     args = parser.parse_args()
 
     from lerobot.configs.video import RGBEncoderConfig
@@ -43,45 +44,62 @@ def main() -> int:
         raise RuntimeError(f"No ep_*.npz files found in {raw_dir}")
 
     sample = np.load(ep_files[0], allow_pickle=False)
-    h, w, c = sample["wrist_rgb"].shape[1:]
+    sample_keys = set(sample.files)
+    has_wrist = "wrist_rgb" in sample_keys
+    has_top = "top_rgb" in sample_keys
+    has_force = bool(args.include_force) and ("ext_force" in sample_keys)
+    h, w, c = (
+        sample["wrist_rgb"].shape[1:]
+        if has_wrist
+        else (sample["top_rgb"].shape[1:] if has_top else (0, 0, 0))
+    )
+    use_videos = bool(args.use_videos) and (has_wrist or has_top)
     state_dim = int(sample["state"].shape[1])
     action_dim = int(sample["action"].shape[1])
     env_dim = int(sample["env_state"].shape[1])
     fps = int(round(float(manifest["fps"])))
     state_names = list(manifest.get("state_names", [f"j{i}" for i in range(state_dim)]))
     env_names = list(manifest.get("env_state_names", [f"g{i}" for i in range(env_dim)]))
+    force_names = list(manifest.get("force_names", ["fx_n", "fy_n", "fz_n"]))
 
     repo_id = args.repo_id or f"cobot2/{raw_dir.name}"
     out_root = args.out_root.resolve() if args.out_root is not None else (Path("runs/datasets/lerobot") / raw_dir.name).resolve()
     if args.overwrite and out_root.exists():
         shutil.rmtree(out_root)
 
-    features = {
-        "observation.images.wrist": {
-            "dtype": "video" if args.use_videos else "image",
+    features: dict[str, dict] = {}
+    if has_wrist:
+        features["observation.images.wrist"] = {
+            "dtype": "video" if use_videos else "image",
             "shape": (h, w, c),
             "names": ["height", "width", "channels"],
-        },
-        "observation.images.top": {
-            "dtype": "video" if args.use_videos else "image",
+        }
+    if has_top:
+        features["observation.images.top"] = {
+            "dtype": "video" if use_videos else "image",
             "shape": (h, w, c),
             "names": ["height", "width", "channels"],
-        },
-        "observation.state": {
+        }
+    features["observation.state"] = {
+        "dtype": "float32",
+        "shape": (state_dim,),
+        "names": state_names,
+    }
+    features["observation.environment_state"] = {
+        "dtype": "float32",
+        "shape": (env_dim,),
+        "names": env_names,
+    }
+    if has_force:
+        features["observation.force"] = {
             "dtype": "float32",
-            "shape": (state_dim,),
-            "names": state_names,
-        },
-        "observation.environment_state": {
-            "dtype": "float32",
-            "shape": (env_dim,),
-            "names": env_names,
-        },
-        "action": {
-            "dtype": "float32",
-            "shape": (action_dim,),
-            "names": state_names,
-        },
+            "shape": (3,),
+            "names": force_names,
+        }
+    features["action"] = {
+        "dtype": "float32",
+        "shape": (action_dim,),
+        "names": state_names,
     }
 
     gop = max(args.g, 10) if "nvenc" in args.vcodec else args.g
@@ -92,7 +110,7 @@ def main() -> int:
             preset=args.preset if args.vcodec in ("h264", "hevc") else None,
             g=gop,
         )
-        if args.use_videos
+        if use_videos
         else None
     )
     ds = LeRobotDataset.create(
@@ -101,11 +119,11 @@ def main() -> int:
         features=features,
         root=out_root,
         robot_type="m0609_rg2_d435i",
-        use_videos=bool(args.use_videos),
-        streaming_encoding=bool(args.use_videos),
+        use_videos=use_videos,
+        streaming_encoding=use_videos,
         rgb_encoder=rgb_encoder,
-        encoder_threads=4 if args.vcodec in ("h264", "hevc") else None,
-        image_writer_threads=0 if args.use_videos else 2,
+        encoder_threads=4 if (use_videos and args.vcodec in ("h264", "hevc")) else None,
+        image_writer_threads=0 if use_videos else (2 if (has_wrist or has_top) else 0),
     )
 
     total_frames = 0
@@ -113,22 +131,28 @@ def main() -> int:
         with np.load(ep_path, allow_pickle=False) as data:
             # Extract arrays once before the loop — indexing NpzFile[key] per frame
             # re-decompresses the entire array on every iteration.
-            wrist_rgb = data["wrist_rgb"]
-            top_rgb = data["top_rgb"]
+            wrist_rgb = data["wrist_rgb"] if has_wrist else None
+            top_rgb = data["top_rgb"] if has_top else None
+            ext_force = data["ext_force"] if has_force else None
             state = data["state"]
             env_state = data["env_state"]
             action = data["action"]
             task_str = str(data["task"].item())
         n_frames = int(state.shape[0])
         for i in range(n_frames):
-            ds.add_frame({
-                "observation.images.wrist": wrist_rgb[i],
-                "observation.images.top": top_rgb[i],
+            frame: dict = {
                 "observation.state": state[i],
                 "observation.environment_state": env_state[i],
                 "action": action[i],
                 "task": task_str,
-            })
+            }
+            if wrist_rgb is not None:
+                frame["observation.images.wrist"] = wrist_rgb[i]
+            if top_rgb is not None:
+                frame["observation.images.top"] = top_rgb[i]
+            if ext_force is not None:
+                frame["observation.force"] = ext_force[i]
+            ds.add_frame(frame)
         ds.save_episode()
         total_frames += n_frames
         print(f"[SAVED] {ep_path.name} frames={n_frames} task={task_str!r}", flush=True)
@@ -143,7 +167,8 @@ def main() -> int:
         f"[VERIFY] readback len={len(ds_check)} keys={sorted(item0.keys())} "
         f"state_shape={tuple(item0['observation.state'].shape)} "
         f"env_shape={tuple(item0['observation.environment_state'].shape)} "
-        f"action_shape={tuple(item0['action'].shape)}",
+        f"action_shape={tuple(item0['action'].shape)}"
+        + (f" force_shape={tuple(item0['observation.force'].shape)}" if has_force else ""),
         flush=True,
     )
     return 0

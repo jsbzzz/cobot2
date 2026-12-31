@@ -29,7 +29,7 @@
 | **Isaac Sim `motion/ikin` · RG2 램프 · `contactOffset` · `j5` 완화** | **`Phase A-1` 반영 진행** | `0%` 겹침 (ThinkBook `src/` 미수정) — 머지 시 `solve_ik_deg()`/`check_pose_reachable()` 즉시 동작 |
 | **Phase 3: `Viewpoint-Aligned Active Grasp` / NBV BT** | **설계 확정 (`needs_nbv` 훅만 존재)** | `docs/phase2_6dof_and_nbv_design.md` 기준 구현 대기 |
 | **`COMPLIANCE` / `SERVO_STREAM`** | **열거형 예약만 존재** (`task_types.py#L61-L62`) | `m0609_arm.py` 및 가상 컨트롤러 실제 어댑터 미구현 |
-| **`mcap_to_lerobot.py`** | **미구현** (`BagRecorder` MCAP 로거만 완료) | MCAP → LeRobot v3 단일 변환기 |
+| **`mcap_to_lerobot` 변환기** | **완료 (`data_gen/mcap_sync.py` + `mcap_to_npz.py` + `convert_to_lerobot.py`)** | `BagRecorder` Raw MCAP(`debug`/`train`) → SI `.npz` → LeRobot 0.6.2 (`--include-force`, `--phases` 슬라이스 지원). `1280×720` 비압축 `train` MCAP은 에피소드당 `~8.8 GiB`(~`169 MB/s`)이므로 대량 수집 전 압축/저주파 녹화 옵션 검토 필요 |
 
 ---
 
@@ -48,7 +48,7 @@
 
 ### Phase C. 제어 확장 슬롯 & 단일 데이터 파이프라인
 - [ ] `cobot2_control/m0609_arm.py`에 `ControllerType.COMPLIANCE` / `SERVO_STREAM` 구현
-- [ ] `BagRecorder(profile="train")` Raw MCAP → LeRobot v3 단일 변환기(`mcap_to_lerobot.py`)
+- [x] `BagRecorder(profile="train" | "debug")` Raw MCAP → 인과 동기화 `.npz` → LeRobot 0.6.2 단일 변환기 (`data_gen/mcap_sync.py`, `data_gen/mcap_to_npz.py`, `data_gen/convert_to_lerobot.py --include-force`, `tests/test_mcap_to_lerobot.py`, 검증 산출물 `runs/phase_c_mcap_verify/`)
 - [ ] `ObjectAffordanceResolver` 분리 + 엄격 성공 필터(`Z`·직립·정지 속도·`handover` 해제 직전 3D 거리+파지 유지) + `(task, object, style)` 버킷 쿼터
 
 ### Phase D. 선택적 DL/RL 서브스킬 투입
