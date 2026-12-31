@@ -122,6 +122,8 @@ class PolicyEvalNode(Node):
         self.img_size_wh = img_size_wh
         self.wrist_rgb: Optional[np.ndarray] = None
         self.top_rgb: Optional[np.ndarray] = None
+        self.wrist_seq: int = 0
+        self.top_seq: int = 0
         self.arm_q_rad: Optional[np.ndarray] = None
         self.rg2_q_rad: float = 0.0
         self.rt_force: np.ndarray = np.zeros(3, dtype=np.float32)
@@ -149,11 +151,13 @@ class PolicyEvalNode(Node):
         arr = _img_msg_to_rgb(msg, self.img_size_wh)
         if arr is not None:
             self.wrist_rgb = arr
+            self.wrist_seq += 1
 
     def _on_top(self, msg: Image) -> None:
         arr = _img_msg_to_rgb(msg, self.img_size_wh)
         if arr is not None:
             self.top_rgb = arr
+            self.top_seq += 1
 
     def _on_arm_js(self, msg: JointState) -> None:
         by_name = dict(zip(msg.name, msg.position))
@@ -196,10 +200,19 @@ class PolicyEvalNode(Node):
                 return True
         return False
 
-    def reset_scene(self, payload: dict[str, Any], timeout_s: float = 15.0) -> bool:
+    def reset_scene(
+        self,
+        payload: dict[str, Any],
+        expected_arm_rad: Optional[np.ndarray] = None,
+        timeout_s: float = 15.0,
+    ) -> bool:
         req_id = f"eval_{time.monotonic_ns()}"
         payload = dict(payload)
         payload["request_id"] = req_id
+        # Wait until previous episode's last command has cleared transport before issuing reset
+        t_quiet = time.monotonic() + 0.15
+        while time.monotonic() < t_quiet:
+            rclpy.spin_once(self, timeout_sec=0.05)
         self.reset_ack = None
         self.reset_pub.publish(String(data=json.dumps(payload)))
         t0 = time.monotonic()
@@ -210,9 +223,21 @@ class PolicyEvalNode(Node):
                     self.object_poses = dict(self.reset_ack["objects"])
                 if "object_states" in self.reset_ack:
                     self.object_states = dict(self.reset_ack["object_states"])
-                t_flush = time.monotonic() + 0.4
-                while time.monotonic() < t_flush:
+                # Wait for fresh post-reset frames AND verified arm pose before starting rollout
+                w0, t_seq0 = self.wrist_seq, self.top_seq
+                t_wait = time.monotonic() + 3.0
+                while time.monotonic() < t_wait:
                     rclpy.spin_once(self, timeout_sec=0.05)
+                    frames_fresh = (self.wrist_seq > w0) and (self.top_seq > t_seq0)
+                    arm_ok = (
+                        expected_arm_rad is None
+                        or (
+                            self.arm_q_rad is not None
+                            and float(np.max(np.abs(self.arm_q_rad - expected_arm_rad))) < 0.05
+                        )
+                    )
+                    if frames_fresh and arm_ok and (time.monotonic() >= t_wait - 2.6):
+                        break
                 return bool(self.reset_ack.get("ok", True))
         return False
 
@@ -291,6 +316,8 @@ def main() -> int:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--policy-url", default="http://127.0.0.1:18765")
     parser.add_argument("--scene-config", type=Path, required=True)
+    parser.add_argument("--robot-config", type=Path, default=Path("configs/robot/m0609_rg2_d435i.yaml"))
+    parser.add_argument("--reset-pose", default="lookout")
     parser.add_argument("--tasks", default="pick_and_place,pick_and_handover,clear_obstacle")
     parser.add_argument("--episodes", type=int, default=6)
     parser.add_argument("--max-steps", type=int, default=650)
@@ -315,6 +342,10 @@ def main() -> int:
     print(f"[EVAL] Policy health: {health} | tasks={tasks} env_state_dim={env_state_dim}", flush=True)
 
     scfg = yaml.safe_load(args.scene_config.read_text(encoding="utf-8")) or {}
+    rcfg = yaml.safe_load(args.robot_config.read_text(encoding="utf-8")) or {}
+    pose_map = ((rcfg.get("robot") or {}).get("poses_deg") or {}).get(args.reset_pose, {})
+    reset_arm_deg = [float(pose_map[j]) for j in ARM_JOINTS] if all(j in pose_map for j in ARM_JOINTS) else None
+    reset_arm_rad = np.radians(reset_arm_deg) if reset_arm_deg is not None else None
     floor_z_m = float(scfg.get("scene", {}).get("floor_z_m", 0.099))
     drawer_top_z_m = float(scfg.get("scene", {}).get("drawer_top_z_m", floor_z_m))
     drop_top_z_m = float(scfg.get("scene", {}).get("drop_top_z_m", drawer_top_z_m))
@@ -380,9 +411,17 @@ def main() -> int:
         goal4 = [round(tx, 4), round(ty, 4), round(tz, 4), round(math.radians(yaw_deg), 4)]
 
         rst_payload = _build_set_reset_payload(rng, active_set, all_objs, floor_z_m, drawer_top_z_m, args.randomize_dr)
-        if not node.reset_scene(rst_payload):
+        if reset_arm_deg is not None:
+            rst_payload["arm_joints_deg"] = reset_arm_deg
+        rst_payload["rg2_width_m"] = 0.110
+        if not node.reset_scene(rst_payload, expected_arm_rad=reset_arm_rad):
             print(f"[EP {ep}] RESET_TIMEOUT", flush=True)
             continue
+        start_arm_err_deg = (
+            float(np.max(np.abs(np.degrees(node.arm_q_rad - reset_arm_rad))))
+            if (reset_arm_rad is not None and node.arm_q_rad is not None) else 0.0
+        )
+        start_grip_q = float(node.rg2_q_rad)
         _http_json(f"{args.policy_url}/reset", {})
 
         obj_before = dict(node.object_poses)
@@ -516,6 +555,8 @@ def main() -> int:
             "max_other_tilt_deg": round(max_other_tilt_deg, 1),
             "peak_force_n": round(peak_force, 2),
             "max_cmd_dq_rad": round(max_cmd_dq, 4),
+            "start_arm_err_deg": round(start_arm_err_deg, 2),
+            "start_grip_q": round(start_grip_q, 4),
             "infer_ms_mean": round(float(np.mean(infer_ms_list)), 2) if infer_ms_list else 0.0,
             "steps": len(traj_rows),
             "env_state": env_state,
@@ -526,7 +567,8 @@ def main() -> int:
             f"[EP {ep}] {'PASS' if ok else 'FAIL'} {task_kind}/{target_obj} ({style}) "
             f"disp={disp_mm:.1f}mm lift={lift_mm:.1f}mm goal_err={gstr} "
             f"other={max_other_disp_mm:.1f}mm/{max_other_tilt_deg:.1f}deg "
-            f"peakF={peak_force:.1f}N max_dq={max_cmd_dq:.3f}rad infer={row['infer_ms_mean']:.1f}ms {abort_reason}",
+            f"peakF={peak_force:.1f}N startErr={start_arm_err_deg:.1f}deg/g={start_grip_q:.2f} "
+            f"max_dq={max_cmd_dq:.3f}rad infer={row['infer_ms_mean']:.1f}ms {abort_reason}",
             flush=True,
         )
 

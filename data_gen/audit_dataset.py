@@ -85,19 +85,23 @@ def _save_goals_scatter(out_path: Path, saved_attempts: list[dict[str, Any]]) ->
         return
     styles = sorted({str(r.get("grasp_style", "unknown")) for r in saved_attempts})
     colors = {"top": "#2f855a", "oblique": "#d69e2e", "side": "#2b6cb0"}
-    fig, ax = plt.subplots(figsize=(6.5, 5.5), dpi=140)
+    markers = {"pick_and_place": "o", "pick_and_handover": "^", "clear_obstacle": "s"}
+    fig, ax = plt.subplots(figsize=(6.8, 5.5), dpi=140)
     for st in styles:
-        pts = [r["env_state"] for r in saved_attempts if r.get("grasp_style") == st and r.get("env_state")]
-        if not pts:
-            continue
-        arr = np.asarray(pts, dtype=np.float64)
-        ax.scatter(arr[:, 0], arr[:, 1], s=42, alpha=0.85, label=st, color=colors.get(st, "#718096"))
+        for tk, mk in markers.items():
+            pts = [r["env_state"] for r in saved_attempts if r.get("grasp_style") == st and r.get("task") == tk and r.get("env_state")]
+            if not pts:
+                continue
+            arr = np.asarray(pts, dtype=np.float64)
+            # env_state[10] = [t_place, t_ho, t_clear, goal_x, goal_y, ...]; env_state[4] = [goal_x, goal_y, ...]
+            gx, gy = (arr[:, 3], arr[:, 4]) if arr.shape[1] >= 10 else (arr[:, 0], arr[:, 1])
+            ax.scatter(gx, gy, s=48, alpha=0.85, marker=mk, label=f"{tk} ({st})", color=colors.get(st, "#718096"))
     ax.set_xlabel("goal_x_m (base_link)")
     ax.set_ylabel("goal_y_m (base_link)")
-    ax.set_title("Saved Episode Goal XY Distribution by Grasp Style")
+    ax.set_title("Saved Episode Goal XY Distribution by Task & Grasp Style")
     ax.set_aspect("equal", adjustable="datalim")
     ax.grid(alpha=0.3)
-    ax.legend()
+    ax.legend(fontsize=7.5, loc="best")
     fig.tight_layout()
     fig.savefig(out_path)
     plt.close(fig)

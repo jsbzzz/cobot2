@@ -286,6 +286,7 @@ def main() -> int:
             self.rg2_dirty = False
             self.accept_commands = True
             self.pending_reset: dict | None = None
+            self._cb_count = 0
 
             # Arm commands
             self.create_subscription(JointState, topics["joint_states"], self._on_joint_state, 10)
@@ -321,12 +322,14 @@ def main() -> int:
             self.rg2_dirty = True
 
         def _on_joint_state(self, msg: JointState):
+            self._cb_count += 1
             by_name = dict(zip(msg.name, msg.position))
             for i, jn in enumerate(ARM_JOINTS):
                 if jn in by_name:
                     self.measured_q_rad[i] = float(by_name[jn])
 
         def _on_joint_cmd(self, msg: JointState):
+            self._cb_count += 1
             if not self.accept_commands:
                 return
             by_name = dict(zip(msg.name, msg.position))
@@ -335,6 +338,7 @@ def main() -> int:
                     self.arm_target_rad[i] = float(by_name[jn])
 
         def _on_tcp_cmd(self, msg: PoseStamped):
+            self._cb_count += 1
             if not self.accept_commands:
                 return
             p = msg.pose.position
@@ -348,6 +352,7 @@ def main() -> int:
                 print(f"[WARN] tcp_cmd IK failed for pos={np.round(p_des, 3)}", flush=True)
 
         def _on_gripper_width_cmd(self, msg: Float32):
+            self._cb_count += 1
             if not self.accept_commands:
                 return
             rmap = width_to_rg2_joints(float(msg.data))
@@ -355,17 +360,30 @@ def main() -> int:
             self.rg2_dirty = True
 
         def _on_rg2_joint_cmd(self, idx: int, msg: Float64):
+            self._cb_count += 1
             if not self.accept_commands:
                 return
             self.rg2_target_rad[idx] = float(msg.data)
             self.rg2_dirty = True
 
         def _on_reset_scene(self, msg: String):
+            self._cb_count += 1
             try:
                 self.pending_reset = json.loads(msg.data) if msg.data else {}
             except Exception as exc:
                 print(f"[WARN] Invalid /sim/reset_scene JSON: {exc}", flush=True)
                 self.pending_reset = {}
+
+    def drain_bridge(node: Node, max_iters: int = 64) -> int:
+        """Process all queued ROS 2 callbacks (single spin_once only pops ONE callback)."""
+        drained = 0
+        for _ in range(max_iters):
+            before = node._cb_count
+            rclpy.spin_once(node, timeout_sec=0.0)
+            if node._cb_count == before:
+                break
+            drained += 1
+        return drained
 
     bridge = SimBridgeNode()
     timeline = omni.timeline.get_timeline_interface()
@@ -495,13 +513,18 @@ def main() -> int:
             continue
 
         bridge.accept_commands = True
-        rclpy.spin_once(bridge, timeout_sec=0.0)
+        drain_bridge(bridge, max_iters=64)
 
         # Harness-only fast episode reset (/sim/reset_scene) via PhysX runtime APIs
         if bridge.pending_reset is not None:
             req = bridge.pending_reset
             bridge.pending_reset = None
             req_id = str(req.get("request_id", ""))
+            # Reject and fully drain stale cross-topic commands queued before reset
+            bridge.accept_commands = False
+            n_pre_drain = drain_bridge(bridge, max_iters=2048)
+            time.sleep(0.08)
+            n_pre_drain += drain_bridge(bridge, max_iters=2048)
             # Optional lighting randomization (Domain Randomization)
             if "dome_intensity" in req:
                 dome_p = stage.GetPrimAtPath("/World/DomeLight")
@@ -557,7 +580,15 @@ def main() -> int:
             settle_steps = int(req.get("settle_steps", 25))
             for _ in range(settle_steps):
                 simulation_app.update()
-                rclpy.spin_once(bridge, timeout_sec=0.0)
+                drain_bridge(bridge, max_iters=64)
+            # Re-affirm target pose & fully drain any stale commands before re-enabling acceptance
+            bridge.arm_target_rad = target_arm_rad.copy()
+            bridge.rg2_target_rad = target_rg2_rad.copy()
+            bridge.rg2_dirty = False
+            cmd_q_rad = target_arm_rad.copy()
+            arm_delay_buf.reset(target_arm_rad)
+            n_post_drain = drain_bridge(bridge, max_iters=2048)
+            bridge.accept_commands = True
             # Re-broadcast object poses immediately after reset & log any instability
             poses_now = {}
             max_drift_m = 0.0
@@ -580,7 +611,7 @@ def main() -> int:
             arm_err_deg = float(np.max(np.abs(np.degrees(arm_after - target_arm_rad)))) if arm_after is not None else -1.0
             print(
                 f"[RESET] id={req_id} w_mm={w_after_mm:.1f} arm_err_deg={arm_err_deg:.2f} "
-                f"max_drift={max_drift_m*1000:.1f}mm({drift_name})",
+                f"max_drift={max_drift_m*1000:.1f}mm({drift_name}) drained={n_pre_drain}+{n_post_drain}",
                 flush=True,
             )
             bridge.obj_pub.publish(String(data=json.dumps(poses_now)))
