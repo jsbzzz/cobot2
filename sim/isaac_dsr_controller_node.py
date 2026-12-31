@@ -306,7 +306,9 @@ def main() -> None:
             self.external_force = [0.0] * 6
             self.motion: Optional[_ActiveMotion] = None
             self.settle_ticks = 0
+            self.settle_ok_ticks = 0
             self.settle_int_err = np.zeros(6, dtype=np.float64)
+            self.hold_q_cmd: Optional[np.ndarray] = None
 
             # Subscriptions from Isaac Sim & F/T bridge
             self.create_subscription(
@@ -398,26 +400,40 @@ def main() -> None:
                         cmd_to_send = self.motion.waypoints[self.motion.index]
                         self.motion.index += 1
                     else:
-                        # Hold final waypoint with anti-windup integral trim to cancel outstretched
-                        # gravity droop in PhysX PD drives (real cobot servos use PID + gravity FF).
+                        # Hold final waypoint with slow anti-windup integral trim so the delayed
+                        # (170 ms) loop stays critically damped without ringing/overshooting.
                         q_goal = self.motion.waypoints[-1]
                         j_err = q_goal - self.q_rad
                         self.settle_int_err = np.clip(
-                            self.settle_int_err + 0.015 * j_err,
-                            -math.radians(0.6),
-                            math.radians(0.6),
+                            self.settle_int_err + 0.005 * j_err,
+                            -math.radians(1.5),
+                            math.radians(1.5),
                         )
                         cmd_to_send = q_goal + self.settle_int_err
+                        self.hold_q_cmd = cmd_to_send.copy()
                         err_deg = float(np.max(np.abs(np.degrees(j_err))))
                         p_goal = self.kin.fk_tcp(q_goal)[:3, 3]
                         p_cur = self.kin.fk_tcp(self.q_rad)[:3, 3]
                         pos_err_mm = float(np.linalg.norm(p_goal - p_cur)) * 1000.0
                         self.settle_ticks += 1
-                        if (err_deg <= 0.25 and pos_err_mm <= 1.2) or self.settle_ticks >= int(self.control_hz * 12.0):
+                        if err_deg <= 0.25 and pos_err_mm <= 1.2:
+                            self.settle_ok_ticks += 1
+                        else:
+                            self.settle_ok_ticks = 0
+                        # Require 0.30s consecutive settle (> 0.17s transport delay) before standby
+                        if self.settle_ok_ticks >= 15 or self.settle_ticks >= int(self.control_hz * 12.0):
+                            self.get_logger().info(
+                                f"settle_done ticks={self.settle_ticks} ok={self.settle_ok_ticks} "
+                                f"pos_err={pos_err_mm:.2f}mm err_deg={err_deg:.2f} "
+                                f"trim_deg={np.round(np.degrees(self.settle_int_err), 2).tolist()}"
+                            )
                             self.motion.done_event.set()
                             self.motion = None
                             self.settle_ticks = 0
+                            self.settle_ok_ticks = 0
                             self.settle_int_err[:] = 0.0
+                elif self.hold_q_cmd is not None:
+                    cmd_to_send = self.hold_q_cmd
                 is_busy = self.motion is not None
                 pose = list(self.last_pose_mm_deg)
                 if is_busy:
@@ -445,6 +461,7 @@ def main() -> None:
                     self.motion.done_event.set()
                 self.motion = _ActiveMotion(waypoints=waypoints, index=0, done_event=ev)
                 self.settle_ticks = 0
+                self.settle_ok_ticks = 0
                 self.settle_int_err[:] = 0.0
             if int(sync_type) == 0:
                 ev.wait(timeout=max(5.0, len(waypoints) / self.control_hz + 5.0))
@@ -507,6 +524,7 @@ def main() -> None:
                     self.motion.done_event.set()
                     self.motion = None
                 q_hold = self.q_rad.copy()
+                self.hold_q_cmd = q_hold.copy()
             self._publish_joint_cmd(q_hold)
             res.success = True
             return res

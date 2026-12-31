@@ -93,7 +93,7 @@
 ## 4. 단위 작업 체크리스트 (매 작업 완료 시 갱신)
 
 - [x] **Phase A-1**: `sim/run_tabletop_sim.py` RG2 속도 램프(`0.567 rad/s`, `max Δq/0.1s: 0.927→0.057 rad`) · `contactOffset=2mm/restOffset=0mm` · `isaac_dsr_controller_node.py` `j5` 특이점 최소 변위 선택 & `motion/ikin` 서비스 구현 *(단위 `10/10`, 라이브 `runs/phase_a1_verify/` 검증 완료; 보수적 노이즈/지연 기본화 CLI 연결은 Phase A-2와 병행)*
-- [ ] **Phase A-2**: `launch/cobot2_isaac.launch.py` 정합화 (`enable_closed_loop_refine=false`, `remote_seg_fallback_local=false`, 보수적 F/T 인자) + `SegmentAtPixel` E2E 재검증
+- [x] **Phase A-2**: `launch/cobot2_isaac.launch.py` 정합화 (`sim_profile:=real_cal` 기본 · `tcp_z_mm=210.43` · `enable_closed_loop_refine=false` · `remote_seg_fallback_local=false` · `BagRecorder` MCAP) + `170 ms` 지연 루프 정착 안정화 (`settle_ok_ticks=15`, `ki=0.005`, `hold_q_cmd` 유지) + `banana` `PLACE_AT` 풀스택 E2E `SUCCEEDED` (`runs/phase_a2_e2e_v3/`, 배치 오차 `1.9 mm`, MCAP `1.87 MB`)
 - [ ] **Phase B-1**: Phase 2 다중 후보 6-DoF 샘플링 + 7-link RG2 지지면 충돌 + `/motion/ikin` 필터
 - [ ] **Phase B-2**: Phase 3 `Viewpoint-Aligned Active Grasp` (`Coarse → Look-at → Fine → TOOL Z`)
 - [ ] **Phase C**: `COMPLIANCE`/`SERVO_STREAM` 구현 + `mcap_to_lerobot.py` + `ObjectAffordanceResolver` + 엄격 성공 필터/쿼터

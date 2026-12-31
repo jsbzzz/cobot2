@@ -38,7 +38,7 @@
 ### Phase A. Isaac Sim 물리 충실도 & 계약 정렬 *(최우선)*
 - [x] `sim/run_tabletop_sim.py`: RG2 실측 속도(`42 / 37.2 mm/s`) 램프, `contactOffset=0.002 m / restOffset=0.0 m` 적용 (`runs/phase_a1_verify/` 확인)
 - [x] `sim/isaac_dsr_controller_node.py`: `j5 ≈ 0°` 특이점 최소 변위 선택 + **`motion/ikin` (`Ikin`) 서비스 구현** (`runs/phase_a1_verify/` 확인)
-- [ ] `launch/cobot2_isaac.launch.py`: `enable_closed_loop_refine:=false` 기본 정합, `remote_seg_fallback_local:=false` 및 보수적 F/T 인자 연결, `task_orchestrator_node` 연동 검증
+- [x] `launch/cobot2_isaac.launch.py`: `sim_profile:=real_cal` 기본(`tcp_z_mm=210.43`), `enable_closed_loop_refine:=false`, `remote_seg_fallback_local:=false`, `BagRecorder` MCAP 연결 및 `banana` `PLACE_AT` 풀스택 `SUCCEEDED` (`runs/phase_a2_e2e_v3/`, 배치 오차 `1.9 mm`)
 - [ ] `baseline_before_6dof` 4개 대표 상황(박스 위 원거리 바나나, 바닥 마커, 오렌지, 인접 공구) Isaac Sim 재현 검증
 
 ### Phase B. 원본 `cobot2` Phase 2 · Phase 3 구현 및 `upstream` PR 승격
