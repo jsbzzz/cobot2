@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>6-DoF Sub-skill ACT 개발 일대기 (시간순 케이스 스터디)</title>
+<style>
+  :root {
+    --bg: #0b1020; --panel: #131a2e; --card: #19223a; --line: #2c3a5c;
+    --text: #e5ecf6; --muted: #94a3b8; --accent: #38bdf8;
+    --p: #a78bfa; --a: #38bdf8; --m: #34d399; --s: #fbbf24; --b: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", sans-serif; background: var(--bg); color: var(--text); line-height: 1.62; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 72px; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 18px; margin-bottom: 20px; }
+  h1 { margin: 0 0 8px; font-size: 1.75rem; letter-spacing: -0.02em; }
+  .subtitle { color: #cbd5e1; margin: 0 0 10px; font-size: 0.98rem; }
+  .navlinks { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.85rem; }
+  .navlinks a { color: #7dd3fc; background: var(--panel); border: 1px solid var(--line); padding: 4px 10px; border-radius: 999px; text-decoration: none; }
+  .navlinks a:hover { border-color: var(--accent); }
+  .hero-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 20px 0; }
+  .hero { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .hero .k { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.05em; }
+  .hero .v { font-size: 1.35rem; font-weight: 700; margin-top: 4px; color: #f8fafc; }
+  .hero .s { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
+  .arch-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 18px 0 24px; overflow-x: auto; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin: 18px 0 22px; padding: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; position: sticky; top: 8px; z-index: 10; }
+  .grp { display: flex; flex-wrap: wrap; gap: 6px; }
+  button { background: var(--card); color: var(--text); border: 1px solid var(--line); padding: 5px 11px; border-radius: 999px; cursor: pointer; font-size: 0.8rem; }
+  button:hover { border-color: var(--accent); }
+  button.active { background: var(--accent); color: #09111f; border-color: var(--accent); font-weight: 700; }
+  .timeline { position: relative; padding-left: 28px; }
+  .timeline::before { content: ""; position: absolute; left: 9px; top: 10px; bottom: 10px; width: 2px; background: linear-gradient(to bottom, #38bdf8, #34d399, #a78bfa); }
+  .chapter { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; margin-bottom: 18px; }
+  .chapter::before { content: ""; position: absolute; left: -24px; top: 24px; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); border: 2px solid var(--bg); box-shadow: 0 0 0 3px rgba(56,189,248,0.22); }
+  .ch-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .ch-num { font-family: ui-monospace, monospace; font-size: 0.78rem; color: var(--accent); font-weight: 700; letter-spacing: 0.04em; }
+  .badges { display: flex; flex-wrap: wrap; gap: 5px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 700; white-space: nowrap; }
+  .d-param { background: rgba(167,139,250,0.18); color: var(--p); border: 1px solid rgba(167,139,250,0.4); }
+  .d-arch  { background: rgba(56,189,248,0.18);  color: var(--a); border: 1px solid rgba(56,189,248,0.4); }
+  .d-met   { background: rgba(52,211,153,0.18);  color: var(--m); border: 1px solid rgba(52,211,153,0.4); }
+  .d-strat { background: rgba(251,191,36,0.18);  color: var(--s); border: 1px solid rgba(251,191,36,0.4); }
+  .d-bug   { background: rgba(248,113,113,0.18); color: var(--b); border: 1px solid rgba(248,113,113,0.4); }
+  .chapter h2 { margin: 2px 0 8px; font-size: 1.15rem; color: #f8fafc; }
+  .flow { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
+  .step { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: 0.85rem; }
+  .step .lbl { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; margin-bottom: 4px; color: var(--muted); }
+  .step.twist { border-color: rgba(248,113,113,0.55); background: rgba(248,113,113,0.06); }
+  .step.twist .lbl { color: var(--b); }
+  .step.win { border-color: rgba(52,211,153,0.55); background: rgba(52,211,153,0.06); }
+  .step.win .lbl { color: var(--m); }
+  .detail-note { margin-top: 10px; font-size: 0.86rem; color: #cbd5e1; border-top: 1px dashed var(--line); padding-top: 9px; }
+  .links { margin-top: 8px; font-size: 0.8rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; }
+  .links a { color: #7dd3fc; text-decoration: none; }
+  .links a:hover { text-decoration: underline; }
+  code { background: #0a0f1c; padding: 1px 5px; border-radius: 4px; color: #7dd3fc; font-size: 0.83em; }
+  body.mode-summary .detail-note { display: none; }
+  .chapter.dim { opacity: 0.25; }
+  .epilogue { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--m); border-radius: 12px; padding: 16px 20px; margin-top: 24px; }
+  .epilogue h2 { margin: 0 0 8px; font-size: 1.15rem; }
+  .epilogue li { margin: 6px 0; font-size: 0.9rem; color: #d8e2ef; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>6-DoF Sub-skill ACT 개발 일대기</h1>
+    <p class="subtitle">“왜 긴 E2E 대신 짧은 서브스킬로 쪼갰는가?”부터 “<code>25% → 88.9%</code> 돌파와 <code>J1 128°</code> 제로샷 일반화”까지, 시간순 전환점 기록</p>
+    <div class="navlinks">
+      <a href="subskill_act_6dof_milestone_report.html">⇄ 도메인별 분류 뷰 비교하기</a>
+      <a href="subskill_act_6dof_chronicle.md">Markdown 원문</a>
+      <a href="../runs/clean_v2_datasets/action_frame_before_after.png">좌표계 전/후 분포</a>
+      <a href="../runs/clean_v2_datasets/rg2_mono_before_after.png">단조 압착 전/후 그래프</a>
+    </div>
+  </header>
+
+  <section class="hero-grid">
+    <div class="hero"><div class="k">최종 다양화 평가 (v9_unified)</div><div class="v">8 / 9 (88.9%)</div><div class="s">학습 5종 8/8 · FORCE_EXCEEDED 0/9</div></div>
+    <div class="hero"><div class="k">핵심 전환</div><div class="v">25% → 88.9%</div><div class="s">모델 구조 변경 없이 데이터·좌표계·평가 정합으로 달성</div></div>
+    <div class="hero"><div class="k">J1 제로샷 일반화</div><div class="v">−29° ~ +99°</div><div class="s">정면 31.4° 학습만으로 128° 폭 성공</div></div>
+    <div class="hero"><div class="k">핵심 아키텍처</div><div class="v">Sub-skill + HTTP</div><div class="s">Isaac Sim · ROS 2 · vla_lab 3분리</div></div>
+  </section>
+
+  <div class="arch-box">
+    <svg viewBox="0 0 920 155" width="100%" height="155" role="img" aria-label="Isaac Sim ROS 2 ACT HTTP architecture">
+      <defs>
+        <marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+          <path d="M0,0 L8,4 L0,8 Z" fill="#38bdf8"/>
+        </marker>
+      </defs>
+      <rect x="16" y="28" width="195" height="96" rx="10" fill="#19223a" stroke="#38bdf8"/>
+      <text x="113" y="54" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="middle">Isaac Sim (Py 3.11)</text>
+      <text x="113" y="76" fill="#94a3b8" font-size="11" text-anchor="middle">SingleArticulation + real_cal</text>
+      <text x="113" y="94" fill="#94a3b8" font-size="11" text-anchor="middle">2단 서랍장 · 3개 희소 세트</text>
+      <text x="113" y="112" fill="#7dd3fc" font-size="10" text-anchor="middle">/camera · /joint_states · /clock</text>
+
+      <line x1="211" y1="76" x2="262" y2="76" stroke="#38bdf8" stroke-width="2" marker-end="url(#ar)"/>
+      <text x="236" y="66" fill="#cbd5e1" font-size="9" text-anchor="middle">ROS 2</text>
+
+      <rect x="268" y="28" width="210" height="96" rx="10" fill="#19223a" stroke="#34d399"/>
+      <text x="373" y="54" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="middle">상위 계층 · 평가 하네스 (Py 3.12)</text>
+      <text x="373" y="76" fill="#94a3b8" font-size="11" text-anchor="middle">동적 lookout → pre_grasp 정렬</text>
+      <text x="373" y="94" fill="#94a3b8" font-size="11" text-anchor="middle">pick_clean_6dof_plan (스윕 검사)</text>
+      <text x="373" y="112" fill="#34d399" font-size="10" text-anchor="middle">target_vec7 (TCP local)</text>
+
+      <line x1="478" y1="64" x2="532" y2="64" stroke="#38bdf8" stroke-width="2" marker-end="url(#ar)"/>
+      <text x="505" y="56" fill="#cbd5e1" font-size="9" text-anchor="middle">HTTP</text>
+      <line x1="532" y1="88" x2="478" y2="88" stroke="#38bdf8" stroke-width="2" marker-end="url(#ar)"/>
+      <text x="505" y="102" fill="#cbd5e1" font-size="9" text-anchor="middle">~4~6ms</text>
+
+      <rect x="538" y="28" width="165" height="96" rx="10" fill="#19223a" stroke="#a78bfa"/>
+      <text x="620" y="54" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="middle">vla_lab · ACT</text>
+      <text x="620" y="76" fill="#94a3b8" font-size="11" text-anchor="middle">ENV: MEAN_STD (bf16)</text>
+      <text x="620" y="94" fill="#94a3b8" font-size="11" text-anchor="middle">chunk_size = 40</text>
+      <text x="620" y="112" fill="#a78bfa" font-size="10" text-anchor="middle">delta_tcp_local + rg2</text>
+
+      <line x1="703" y1="76" x2="746" y2="76" stroke="#38bdf8" stroke-width="2" marker-end="url(#ar)"/>
+
+      <rect x="752" y="28" width="152" height="96" rx="10" fill="#19223a" stroke="#fbbf24"/>
+      <text x="828" y="54" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="middle">안전 래퍼 · 채점</text>
+      <text x="828" y="76" fill="#94a3b8" font-size="11" text-anchor="middle">DLS IK · j5 특이점</text>
+      <text x="828" y="94" fill="#94a3b8" font-size="11" text-anchor="middle">작업공간/힘 클램프</text>
+      <text x="828" y="112" fill="#fbbf24" font-size="10" text-anchor="middle">traj.csv 26컬럼</text>
+    </svg>
+  </div>
+
+  <div class="toolbar">
+    <div class="grp" id="hlDomain">
+      <button class="active" data-d="all">전체 보기</button>
+      <button data-d="strat">진행 방식·방향</button>
+      <button data-d="arch">구조·환경</button>
+      <button data-d="met">지표·상태</button>
+      <button data-d="param">파라미터</button>
+      <button data-d="bug">버그 수정</button>
+    </div>
+    <div class="grp" id="modeToggle">
+      <button class="active" data-m="detail">일대기 상세</button>
+      <button data-m="summary">핵심 흐름만</button>
+    </div>
+  </div>
+
+  <div class="timeline" id="timeline">
+    <!-- Prologue -->
+    <article class="chapter" data-domains="strat">
+      <div class="ch-head"><span class="ch-num">PROLOGUE · 출발점</span><div class="badges"><span class="badge d-strat">진행 방식·방향</span></div></div>
+      <h2>왜 긴 E2E(ACT/VLA) 대신 “3~8초 원자 서브스킬”로 쪼갰나?</h2>
+      <div class="flow">
+        <div class="step"><div class="lbl">목적</div>M0609 + RG2 + D435i 실기 파이프라인과 호환되는 학습 기반 조작 기준선 구축.</div>
+        <div class="step twist"><div class="lbl">긴 E2E의 한계</div>수령 대기 비결정성, 가림 해소 중 목표 망각, 실패 원인 분리 불가 및 RL 신용 할당 붕괴.</div>
+        <div class="step win"><div class="lbl">선택 구조</div>큰 이동·안전은 <code>MoveIt 2</code>/FSM에 맡기고, 학습 모델은 <code>DESCEND→GRASP→LIFT</code> 핵심 구간만 담당.</div>
+      </div>
+      <p class="detail-note">원자 단위로 나누면 향후 파지점 검출기(<code>Contact-GraspNet</code>)·<code>Residual RL</code>·<code>VLA</code>로 교체하더라도 <code>pre_grasp → 서브스킬 → 물리 검증</code> 인터페이스를 그대로 재사용할 수 있습니다.</p>
+    </article>
+
+    <!-- Ch 1 -->
+    <article class="chapter" data-domains="arch param">
+      <div class="ch-head"><span class="ch-num">CHAPTER 1 · 기반 세팅</span><div class="badges"><span class="badge d-arch">구조·환경</span><span class="badge d-param">파라미터</span></div></div>
+      <h2>실기와 시뮬이 같은 계약으로 말하게 만들기</h2>
+      <div class="flow">
+        <div class="step"><div class="lbl">시뮬-제어 경계</div>USD DriveAPI 오염 제거 → <code>SingleArticulation</code> + 외부 FSM + <code>use_sim_time</code>.</div>
+        <div class="step"><div class="lbl">프로세스 격리</div>Py 3.11(Isaac)·Py 3.12(ROS)·PyTorch(<code>vla_lab</code>) 충돌 → 루프백 HTTP 서버(<code>~4~6 ms</code>).</div>
+        <div class="step win"><div class="lbl">실측 &amp; 6-DoF 씬</div>12-30 실측 <code>real_cal</code> 기본화 + 2단 서랍장(<code>Z=0.259 m</code>) + 3개 희소 세트(<code>7310d7e</code>).</div>
+      </div>
+      <p class="detail-note">임시 보수값 대신 실측 지연(<code>170 ms</code>)·마찰·F/T 노이즈를 기본 프로파일로 쓰고, <code>rg2_max_force</code>를 <code>0.65→1.0 N·m</code>(<code>~18.2 N/finger</code>)로 높여 <code>top/oblique/side(80~90°)</code> 검증 <code>4/4</code>를 먼저 통과시켰습니다.</p>
+    </article>
+
+    <!-- Ch 2 -->
+    <article class="chapter" data-domains="arch met param bug">
+      <div class="ch-head"><span class="ch-num">CHAPTER 2 · 첫 관통 &amp; 거짓 성공 (B-1 v5)</span><div class="badges"><span class="badge d-bug">버그 수정</span><span class="badge d-met">지표·상태</span><span class="badge d-param">파라미터</span><span class="badge d-arch">구조·환경</span></div></div>
+      <h2>“목표 벡터를 무시하고, 손목은 뒤집히고, 쥐지도 않고 잡았다고 했다”</h2>
+      <div class="flow">
+        <div class="step"><div class="lbl">시도</div><code>ExecuteTask</code> <code>20/79 ep</code> 수집 + 실기 연산 가능 <code>target_vec7</code> + 오프라인 노이즈 A/B.</div>
+        <div class="step twist"><div class="lbl">연쇄 발견 3건</div>① <code>lerobot 0.6.2</code> <code>ENV</code> 정규화 누락(<code>0.002 mm</code>) · ② <code>j6=-185.4°</code> 반전 · ③ PD 오차 <code>0</code> → 쥐는 힘 <code>0 N</code>.</div>
+        <div class="step win"><div class="lbl">결과 (v5)</div><code>"ENV":"MEAN_STD"</code>(<code>641~699×</code> 복원) + 3단계 판정 + <code>+0.16 rad</code> 압착 → <strong>첫 엄격 성공 1/4</strong>.</div>
+      </div>
+      <p class="detail-note">이 단계에서 단일 성공 기준(<code>lift≥40mm</code>)을 버리고 <code>CONTACT_ONLY / GRASP_SECURED / LIFT_SUCCEEDED</code>를 분리해, 이후 모든 실험이 눈속임 없이 정직하게 비교될 토대를 마련했습니다.</p>
+      <div class="links"><a href="../runs/b1_closed_loop_eval_v5/summary.json">v5 summary.json</a></div>
+    </article>
+
+    <!-- Ch 3 -->
+    <article class="chapter" data-domains="strat arch met param bug">
+      <div class="ch-head"><span class="ch-num">CHAPTER 3 · 전환점 1 (클린 교사 &amp; 3단 분류)</span><div class="badges"><span class="badge d-strat">진행 방식·방향</span><span class="badge d-arch">구조·환경</span><span class="badge d-met">지표·상태</span><span class="badge d-bug">버그 수정</span></div></div>
+      <h2>“그립 전에 밀어내고 운 좋게 잡은 데모를 배울 순 없다”</h2>
+      <div class="flow">
+        <div class="step twist"><div class="lbl">전수 감사 충격</div><code>B-1 20 ep</code> 중 <code>|j6|&gt;100°</code> <strong>30%</strong>, <code>DESCEND&gt;3N</code> 충돌 <strong>50%</strong>(최대 <code>25 N</code>) 혼입 확인.</div>
+        <div class="step"><div class="lbl">구조 전환</div>독립 <code>clean_6dof_teacher.py</code>(스윕 간섭+서보) + 비품질 <code>|j4|/|j6|</code> 절단 제거 → <code>optical_cam_up_z</code> + <strong>3단 분류</strong>.</div>
+        <div class="step win"><div class="lbl">버그 회수 &amp; v6b</div>하강 전 <code>tcp_z_pre</code> 버그로 <code>review</code>로 밀린 정상 22건 회수 → <code>loss 0.333→0.160</code>(<code>-52%</code>).</div>
+      </div>
+      <p class="detail-note">경계 케이스를 폐기하지 않고 <code>review_candidates/</code>에 남겨둔 덕분에 <code>tcp_z_pre</code> 기준점 오류(수집기·평가기 양쪽)를 즉시 발견했습니다. <code>LIFT</code> 정지 꼬리 <code>1,784</code>프레임(<code>35.6%</code>)도 이때 제거했으나, <code>v6b</code>는 <code>1/4</code>에 머물렀습니다.</p>
+      <div class="links"><a href="../runs/clean_v2_closed_loop_eval_v6/summary.json">v6 (399.7mm 오분류)</a><a href="../runs/clean_v2_closed_loop_eval_v6b/summary.json">v6b</a></div>
+    </article>
+
+    <!-- Ch 4 -->
+    <article class="chapter" data-domains="bug param">
+      <div class="ch-head"><span class="ch-num">CHAPTER 4 · 전환점 2 (v7 단조 압착 A/B)</span><div class="badges"><span class="badge d-bug">버그 수정</span><span class="badge d-param">파라미터</span></div></div>
+      <h2>“30개 에피소드 전부가 리프트 첫 틱에 손을 펴고 있었다”</h2>
+      <div class="flow">
+        <div class="step twist"><div class="lbl">관찰 &amp; 원인</div>실패 시 허공 개폐 반복 → <code>collect_clean_subskill.py#L493</code>에서 <code>max(rg2_cmd_cur,...)</code> 누락으로 <code>0.79→0.14 rad</code> 역방향 재개방(<code>350</code>회).</div>
+        <div class="step"><div class="lbl">1변수 조치</div>재수집 없이 기존 <code>30 ep</code>를 단조 제한 압착(<code>+0.18 rad</code>)으로 재인코딩 (<code>350→0</code>회).</div>
+        <div class="step win"><div class="lbl">결과 (v6b → v7)</div><code>GRASP_SECURED</code> <strong>3/4→4/4</strong> · <code>LIFT</code> <strong>1/4→2/4</strong> (<code>EP2</code> 캔 드롭→<code>114.6 mm</code> 성공).</div>
+      </div>
+      <p class="detail-note">민감도 프로브로 시각(<code>3.334 mm/step</code>)·<code>env_state</code>(<code>2.420 mm/step</code>)를 참고 중임을 먼저 입증한 덕분에, 신경망을 탓하지 않고 데이터 생성 1줄 버그를 곧장 찾아냈습니다.</p>
+      <div class="links"><a href="../runs/clean_v2_datasets/rg2_mono_before_after.png">Before/After 그래프</a><a href="../runs/clean_v2_closed_loop_eval_v7/summary.json">v7 summary.json</a></div>
+    </article>
+
+    <!-- Ch 5 -->
+    <article class="chapter" data-domains="bug arch">
+      <div class="ch-head"><span class="ch-num">CHAPTER 5 · 전환점 3 (v8 delta_tcp_local A/B)</span><div class="badges"><span class="badge d-bug">버그 수정</span><span class="badge d-arch">구조·환경</span></div></div>
+      <h2>“그리퍼가 진입 벡터와 나란히 안 들어간다” — 입출력 좌표계의 반전</h2>
+      <div class="flow">
+        <div class="step twist"><div class="lbl">핵심 발견</div>학습 궤적은 직진(<code>0.25~0.84°</code>)인데, <code>action_space.py</code>의 <code>delta_tcp</code>가 TCP 로컬이 아닌 <strong><code>base_link</code> 월드 변위</strong>였음.</div>
+        <div class="step"><div class="lbl">1변수 조치</div><code>delta_tcp_local</code>(<code>R_cur.T @ dp</code>, <code>R_cur.T @ R_nxt</code>)로 통일 → <code>dX std 1.204→0.040</code>(<strong>30× 축소</strong>).</div>
+        <div class="step win"><div class="lbl">결과 (v7 → v8)</div><code>LIFT</code> <strong>2/4→3/4 (75%)</strong> · <strong>학습 0건 OOD <code>cracker_box</code> 제로샷 성공</strong>(<code>80.9 mm</code>, <code>16.6 N</code>).</div>
+      </div>
+      <p class="detail-note">민감도 프로브에서 <code>other_obj_img</code> 변화량이 <code>3.334 → 0.231 mm/step</code>(<strong>객체 암기 14× 감소</strong>), <code>env_x+50mm</code> 반응이 <code>0.043 → 0.180 mm/step</code>(<strong>4.2× 증가</strong>)로 뒤집히며 <em>“물체별로 외우는 정책”</em>에서 <em>“진입 축을 따라가는 정책”</em>으로 바뀌었습니다.</p>
+      <div class="links"><a href="../runs/clean_v2_datasets/action_frame_before_after.png">좌표계 전/후 분포</a><a href="../runs/clean_v2_closed_loop_eval_v8/summary.json">v8 summary.json</a></div>
+    </article>
+
+    <!-- Ch 6 -->
+    <article class="chapter" data-domains="arch met param strat">
+      <div class="ch-head"><span class="ch-num">CHAPTER 6 · 전환점 4 (v9_unified &amp; J1 128° 일반화)</span><div class="badges"><span class="badge d-arch">구조·환경</span><span class="badge d-met">지표·상태</span><span class="badge d-param">파라미터</span><span class="badge d-strat">진행 방식·방향</span></div></div>
+      <h2>다양화 평가 3/9 쇼크가 드러낸 “평가기 불일치”, 그리고 8/9 돌파</h2>
+      <div class="flow">
+        <div class="step twist"><div class="lbl">v8_diverse 쇼크</div>신규 시드 9케이스 <code>3/9</code>, 충돌 <code>4/9</code> → CSV·중간 프레임 감사로 <strong>구 샘플러 불량 진입</strong>·<code>ep8</code> 조기 폐쇄·경량 문턱 지연 분리.</div>
+        <div class="step"><div class="lbl">통일 &amp; 멀티 씬</div>평가기 <code>pick_clean_6dof_plan</code> + 동적 <code>q_lookout[0]=atan2(y,x)</code> + <code>traj.csv</code> 26컬럼 + 회전 씬 3종(<code>+45°/-60°/+120°</code>).</div>
+        <div class="step win"><div class="lbl">최종 실측</div><strong><code>v9_unified 8/9 (88.9%)</code> · 충돌 0/9</strong> (학습 5종 8/8) · 회전 씬 <strong><code>J1 = -29° ~ +99°</code> 성공</strong>.</div>
+      </div>
+      <p class="detail-note">임의 각도 컷(<code>±55°</code> 등)을 배제하고 물리·URDF·스윕 충돌 검사만으로 유효 씬을 판별하도록 정돈했습니다. 정면 <code>J1 [-13.3°, +18.1°]</code>만 배운 모델이 좌·우 회전 씬의 <code>mustard_bottle</code>을 그대로 들어 올렸습니다.</p>
+      <div class="links"><a href="../runs/clean_v2_diverse_eval_v9_unified/summary.json">v9_unified summary.json</a><a href="../runs/multiscene_az_smoke/azp45/frames/ep0_mustard_bottle_tilt81_end.png">azp45 (+65°)</a><a href="../runs/multiscene_az_smoke/azm60/frames/ep0_mustard_bottle_tilt79_end.png">azm60 (−40°)</a></div>
+    </article>
+  </div>
+
+  <section class="epilogue">
+    <h2>에필로그. 이 일대기가 보여 주는 핵심 교훈과 다음 장</h2>
+    <ul>
+      <li><strong>신경망 문제처럼 보였던 실패의 다수는 파이프라인 정합 문제였다</strong> — <code>ENV</code> 정규화, <code>tcp_z_pre</code> 기준점, <code>LIFT</code> 역방향 재개방, <code>base_link/tcp_local</code> 불일치, 평가기 구 샘플러 혼재를 <strong>1변수 A/B + 전 틱 3D CSV + 프레임 확인</strong>으로 하나씩 제거했습니다.</li>
+      <li><strong>한계의 정직한 인식</strong> — 강체 파지점·접근각 결정 자체는 <code>Contact-GraspNet</code>이, 교사 상한 돌파·접촉 복구는 <code>Residual RL</code>이 유리합니다.</li>
+      <li><strong>다음 장 (기준선 확정)</strong> — 현재 알고리즘 기반 IL 파이프라인을 4개 회전 씬 × 6종(<code>60~72 ep</code>) + <code>done</code> 종료 신호 + <code>real_cal</code> 노이즈 A/B로 완결해 고정 비교 기준으로 삼습니다.</li>
+    </ul>
+  </section>
+</div>
+
+<script>
+(function(){
+  const dBtns = document.querySelectorAll('#hlDomain button');
+  const mBtns = document.querySelectorAll('#modeToggle button');
+  const chs = document.querySelectorAll('#timeline .chapter');
+
+  dBtns.forEach(btn => btn.addEventListener('click', () => {
+    dBtns.forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const d = btn.dataset.d;
+    chs.forEach(ch => {
+      const ds = (ch.dataset.domains || '').split(' ');
+      ch.classList.toggle('dim', d !== 'all' && !ds.includes(d));
+    });
+  }));
+
+  mBtns.forEach(btn => btn.addEventListener('click', () => {
+    mBtns.forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    document.body.classList.toggle('mode-summary', btn.dataset.m === 'summary');
+  }));
+})();
+</script>
+</body>
+</html>
