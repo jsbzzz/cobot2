@@ -10,9 +10,11 @@ import pytest
 
 from data_gen.action_space import (
     action_names_for,
+    apply_delta_tcp_local_to_pose,
     apply_delta_tcp_to_pose,
     compute_actions,
     compute_delta_tcp6,
+    compute_delta_tcp_local6,
     rotmat_to_rotvec,
     rotmat_to_zyz_rad,
     rotvec_to_rotmat,
@@ -116,6 +118,39 @@ def test_safety_wrapper_clamps_nan_oversize_workspace_rg2_and_resets():
     res_c2 = wrap.step(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.40]), q_lookout, -0.40)
     assert res_c2.rg2_cmd_rad == pytest.approx(-0.40, abs=1e-6)
     assert "RG2_RATE_CLAMP" not in res_c2.clamped_flags
+
+
+def test_delta_tcp_local_invariant_to_tilt_and_roundtrips():
+    """Straight motion along gripper +Z must always encode to `[0, 0, +d, 0, 0, 0]` in TCP frame."""
+    for a_deg, b_deg, c_deg in [(0.0, 180.0, 0.0), (25.0, 153.6, -15.0), (-40.0, 120.0, 30.0), (15.0, 95.0, 10.0)]:
+        a0, b0, c0 = math.radians(a_deg), math.radians(b_deg), math.radians(c_deg)
+        R0 = zyz_rad_to_rotmat(a0, b0, c0)
+        p0 = np.array([0.42, -0.05, 0.30, a0, b0, c0])
+        step_m = 0.003
+        p1_xyz = p0[:3] + R0[:, 2] * step_m
+        d_rot = rotvec_to_rotmat(np.array([0.02, -0.01, 0.03]))
+        R1 = R0 @ d_rot
+        a1, b1, c1 = rotmat_to_zyz_rad(R1)
+        p1 = np.array([p1_xyz[0], p1_xyz[1], p1_xyz[2], a1, b1, c1])
+
+        d_loc = compute_delta_tcp_local6(p0, p1)
+        assert np.allclose(d_loc[:3], [0.0, 0.0, step_m], atol=1e-7)
+        assert np.allclose(d_loc[3:6], [0.02, -0.01, 0.03], atol=1e-6)
+        p_rec, R_rec = apply_delta_tcp_local_to_pose(p0[:3], R0, d_loc)
+        assert np.allclose(p_rec, p1[:3], atol=1e-7)
+        assert np.allclose(R_rec, R1, atol=1e-7)
+
+    # Safety wrapper with action_frame='tcp_local' moves along FK TCP +Z axis
+    kin = _make_kin()
+    wrap = DeltaTcpSafetyWrapper(kin, ServoSafetyConfig(action_frame="tcp_local"))
+    q0 = np.radians([10.0, 5.0, 95.0, 0.0, 60.0, -10.0])  # tilted gripper
+    T0 = kin.fk_tcp(q0)
+    wrap.reset(0.0)
+    res = wrap.step(np.array([0.0, 0.0, 0.005, 0.0, 0.0, 0.0, 0.0]), q0, 0.0)
+    assert res.ok is True
+    assert np.allclose(res.p_target_m - T0[:3, 3], T0[:3, 2] * 0.005, atol=1e-7)
+    assert len(action_names_for("delta_tcp_local")) == 7
+
 
 
 def test_safety_wrapper_adaptive_damping_near_j5_singularity():

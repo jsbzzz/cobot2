@@ -16,9 +16,9 @@ from typing import Literal
 
 import numpy as np
 
-ActionSpace = Literal["abs_q", "delta_q", "delta_tcp"]
+ActionSpace = Literal["abs_q", "delta_q", "delta_tcp", "delta_tcp_local"]
 
-VALID_ACTION_SPACES: tuple[str, ...] = ("abs_q", "delta_q", "delta_tcp")
+VALID_ACTION_SPACES: tuple[str, ...] = ("abs_q", "delta_q", "delta_tcp", "delta_tcp_local")
 
 ABS_Q_NAMES: tuple[str, ...] = (
     "joint_1",
@@ -50,6 +50,16 @@ DELTA_TCP_NAMES: tuple[str, ...] = (
     "rg2_finger_joint",
 )
 
+DELTA_TCP_LOCAL_NAMES: tuple[str, ...] = (
+    "dx_tcp_m",
+    "dy_tcp_m",
+    "dz_tcp_m",
+    "drx_tcp_rad",
+    "dry_tcp_rad",
+    "drz_tcp_rad",
+    "rg2_finger_joint",
+)
+
 
 def action_names_for(space: str) -> tuple[str, ...]:
     s = str(space).strip().lower()
@@ -59,6 +69,8 @@ def action_names_for(space: str) -> tuple[str, ...]:
         return DELTA_Q_NAMES
     if s == "delta_tcp":
         return DELTA_TCP_NAMES
+    if s == "delta_tcp_local":
+        return DELTA_TCP_LOCAL_NAMES
     raise ValueError(f"Unsupported action_space={space!r}; expected one of {VALID_ACTION_SPACES}")
 
 
@@ -147,6 +159,30 @@ def apply_delta_tcp_to_pose(
     return p_des, R_des
 
 
+def compute_delta_tcp_local6(pose_cur: np.ndarray, pose_next: np.ndarray) -> np.ndarray:
+    """Compute TCP-local SE(3) delta `[dx_t, dy_t, dz_t, rx_t, ry_t, rz_t]` matching `target_vec7`."""
+    dp_base = np.asarray(pose_next[:3], dtype=np.float64) - np.asarray(pose_cur[:3], dtype=np.float64)
+    R_cur = zyz_rad_to_rotmat(float(pose_cur[3]), float(pose_cur[4]), float(pose_cur[5]))
+    R_nxt = zyz_rad_to_rotmat(float(pose_next[3]), float(pose_next[4]), float(pose_next[5]))
+    dp_local = R_cur.T @ dp_base
+    R_delta_local = R_cur.T @ R_nxt
+    rv_local = rotmat_to_rotvec(R_delta_local)
+    return np.concatenate([dp_local, rv_local]).astype(np.float64)
+
+
+def apply_delta_tcp_local_to_pose(
+    p_cur: np.ndarray,
+    R_cur: np.ndarray,
+    delta_tcp_local6: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compose TCP-local `[dx_t, dy_t, dz_t, rx_t, ry_t, rz_t]` onto `(p_cur, R_cur)`."""
+    d = np.asarray(delta_tcp_local6, dtype=np.float64)
+    R0 = np.asarray(R_cur, dtype=np.float64)
+    p_des = np.asarray(p_cur, dtype=np.float64) + R0 @ d[:3]
+    R_des = R0 @ rotvec_to_rotmat(d[3:6])
+    return p_des, R_des
+
+
 def compute_actions(
     state_q7: np.ndarray,
     tcp_pose6_zyz: np.ndarray,
@@ -170,15 +206,16 @@ def compute_actions(
         dq[-1, 6] = st[-1, 6]
         return dq
 
-    if space == "delta_tcp":
+    if space in ("delta_tcp", "delta_tcp_local"):
         tcp = np.asarray(tcp_pose6_zyz, dtype=np.float64)
         if tcp.shape[0] != T or tcp.shape[1] < 6:
-            raise ValueError(f"delta_tcp requires tcp_pose shape ({T}, 6), got {tcp.shape}")
+            raise ValueError(f"{space} requires tcp_pose shape ({T}, 6), got {tcp.shape}")
         if not np.all(np.isfinite(tcp[:, :6])):
-            raise ValueError("Non-finite tcp_pose encountered during delta_tcp encoding")
+            raise ValueError(f"Non-finite tcp_pose encountered during {space} encoding")
+        encoder = compute_delta_tcp_local6 if space == "delta_tcp_local" else compute_delta_tcp6
         out = np.zeros((T, 7), dtype=np.float32)
         for i in range(T - 1):
-            out[i, :6] = compute_delta_tcp6(tcp[i], tcp[i + 1]).astype(np.float32)
+            out[i, :6] = encoder(tcp[i], tcp[i + 1]).astype(np.float32)
             out[i, 6] = st[i + 1, 6]
         out[-1, 6] = st[-1, 6]
         return out

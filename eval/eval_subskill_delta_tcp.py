@@ -277,6 +277,12 @@ def main() -> int:
         default="q_cmd",
         help="Reference state for ΔTCP integration: q_cmd compensates 170ms lag, q_actual matches raw feedback",
     )
+    parser.add_argument(
+        "--action-frame",
+        choices=("base", "tcp_local"),
+        default="base",
+        help="Frame of policy ΔTCP outputs: 'base' (delta_tcp) or 'tcp_local' (delta_tcp_local)",
+    )
     parser.add_argument("--seed", type=int, default=123)
     args = parser.parse_args()
 
@@ -298,7 +304,8 @@ def main() -> int:
 
     urdf_path = Path(__file__).resolve().parent.parent / "assets" / "m0609_rg2_d435i.urdf"
     kin = M0609Kinematics(urdf_path, tcp_z_offset_m=0.21043, end_link="link_6")
-    wrapper = DeltaTcpSafetyWrapper(kin, ServoSafetyConfig())
+    wrapper = DeltaTcpSafetyWrapper(kin, ServoSafetyConfig(action_frame=args.action_frame))
+    print(f"[EVAL] action_frame={args.action_frame} servo_ref={args.servo_ref}", flush=True)
     q_lookout = np.radians([0.0, -5.0, 80.0, 0.0, 105.0, 0.0])
 
     rclpy.init()

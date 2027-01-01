@@ -17,7 +17,11 @@ from typing import Protocol
 
 import numpy as np
 
-from data_gen.action_space import apply_delta_tcp_to_pose, rotmat_to_rotvec
+from data_gen.action_space import (
+    apply_delta_tcp_local_to_pose,
+    apply_delta_tcp_to_pose,
+    rotmat_to_rotvec,
+)
 
 
 class KinematicsProtocol(Protocol):
@@ -48,6 +52,7 @@ class ServoSafetyConfig:
     rg2_min_rad: float = -0.5585        # fully open
     rg2_max_rad: float = 0.8497         # real RG2 full close (~1.2 mm)
     max_rg2_step_rad: float = 0.06      # ~0.567 rad/s @ 10 Hz
+    action_frame: str = "base"          # "base" (legacy delta_tcp) | "tcp_local" (delta_tcp_local)
 
 
 @dataclass(frozen=True)
@@ -133,7 +138,12 @@ class DeltaTcpSafetyWrapper:
             drv *= self.cfg.max_rot_step_rad / drv_norm
             flags.append("ROT_CLAMP")
 
-        p_des, R_des = apply_delta_tcp_to_pose(T_act[:3, 3], T_act[:3, :3], np.concatenate([dp, drv]))
+        if self.cfg.action_frame == "tcp_local":
+            p_des, R_des = apply_delta_tcp_local_to_pose(T_act[:3, 3], T_act[:3, :3], np.concatenate([dp, drv]))
+        elif self.cfg.action_frame == "base":
+            p_des, R_des = apply_delta_tcp_to_pose(T_act[:3, 3], T_act[:3, :3], np.concatenate([dp, drv]))
+        else:
+            raise ValueError(f"Unsupported action_frame={self.cfg.action_frame!r}; expected 'base' or 'tcp_local'")
 
         lo = np.asarray(self.cfg.workspace_min_m, dtype=np.float64)
         hi = np.asarray(self.cfg.workspace_max_m, dtype=np.float64)
