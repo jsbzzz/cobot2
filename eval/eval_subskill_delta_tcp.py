@@ -108,8 +108,11 @@ def _build_set_reset_payload(
             }
         else:
             h_m = (OBJECT_GEOM_SPECS[name].height_mm * 0.001) if name in OBJECT_GEOM_SPECS else 0.08
+            # 2-column grid behind room_back_wall (X=1.35) inside room_floor ([-2.0, +2.0])
+            col = park_idx % 2
+            row = park_idx // 2
             objs[name] = {
-                "pos_m": [1.85, round(-0.70 + 0.35 * park_idx, 3), round(-0.60 + h_m * 0.5 + 0.002, 4)],
+                "pos_m": [round(1.56 + 0.28 * col, 3), round(-1.20 + 0.36 * row, 3), round(-0.60 + h_m * 0.5 + 0.002, 4)],
                 "dyaw_deg": 0.0,
             }
             park_idx += 1
