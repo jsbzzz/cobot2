@@ -31,6 +31,7 @@ class ObjectGeomSpec:
     closing_along_major: bool = False
     side_width_mm: float = 0.0
     side_grasp_z_mm: float = 0.0
+    major_axis_span_m: float = 0.0  # object-frame anchor slide along local major axis (m)
 
 
 # Grounded in measured YCB world mesh OBBs from configs/scenes/assistive_room_pbr.yaml
@@ -45,6 +46,7 @@ OBJECT_GEOM_SPECS: dict[str, ObjectGeomSpec] = {
         mode="center",
         side_width_mm=34.0,
         side_grasp_z_mm=30.0,
+        major_axis_span_m=0.016,
     ),
     "tomato_soup_can": ObjectGeomSpec(
         width_mm=67.7,
@@ -67,6 +69,7 @@ OBJECT_GEOM_SPECS: dict[str, ObjectGeomSpec] = {
         mode="center",
         side_width_mm=86.0,
         side_grasp_z_mm=20.0,
+        major_axis_span_m=0.008,
     ),
     "mug": ObjectGeomSpec(
         width_mm=14.0,

@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Collect strictly clean `DESCEND→GRASP→LIFT` 6-DoF demos using `clean_6dof_teacher` (closed-loop).
+"""Collect clean `DESCEND→GRASP→LIFT` 6-DoF demos using `clean_6dof_teacher` (3-way triage).
 
 Independent comparison collector in `cobot2_isaac` (`src/` untouched vs `upstream/main`).
-Writes directly:
-  - Raw clean `.npz` episodes (`wrist_rgb`, `state[7]`, `action[7]` in `delta_tcp` with real
-    squeeze command during `GRASP/LIFT`, `tcp_pose[6]`, `ext_force[3]`, `phase_index`,
-    `target_base_m`, `target_app_dir`, `target_width_m`) — ready for offline `no_vec` /
-    `bias_only` / `bias_jitter` / `real_cal` noise projection without re-collecting!
-  - Per-episode side-by-side wrist+overview GIFs + keyframes (`frames/`, `gifs/`)
-  - Full attempt ledger (`attempts.jsonl`) + `manifest.json`
+Separates runs into:
+  - `accepted/`           : passed all physical + camera-upright gates cleanly
+  - `review_candidates/`  : borderline runs preserved with GIFs & `.npz` for human inspection
+  - `attempts.jsonl`      : complete audit ledger covering `ACCEPTED`, `REVIEW`, and `REJECT`
+
+Uses generous per-phase safety ceilings (anti-infinite-loop only, never a tight quality cut).
 """
 
 from __future__ import annotations
@@ -36,8 +35,9 @@ from data_gen.action_space import DELTA_TCP_NAMES, compute_actions, rotmat_to_ro
 from data_gen.clean_6dof_teacher import (
     CleanDemoThresholds,
     CleanTeacherConfig,
-    evaluate_clean_demo_gate,
+    optical_cam_up_z,
     pick_clean_6dof_plan,
+    triage_clean_demo,
     update_live_target_from_plan,
 )
 from data_gen.delta_tcp_safety import DeltaTcpSafetyWrapper, ServoSafetyConfig
@@ -216,7 +216,7 @@ class CleanTeacherNode(Node):
                 return bool(self.reset_ack.get("ok", True))
         return False
 
-    def move_j_smooth(self, q_goal: np.ndarray, rg2_rad: float, duration_s: float = 1.8, hz: float = 25.0) -> None:
+    def move_j_smooth(self, q_goal: np.ndarray, rg2_rad: float, duration_s: float = 1.6, hz: float = 25.0) -> None:
         assert self.arm_q_rad is not None
         q0 = self.arm_q_rad.astype(np.float64).copy()
         q1 = np.asarray(q_goal, dtype=np.float64)
@@ -259,23 +259,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--scene-config", type=Path, default=Path("configs/scenes/assistive_room_drawer.yaml"))
-    parser.add_argument("--episodes", type=int, default=12)
-    parser.add_argument("--max-attempts", type=int, default=36)
+    parser.add_argument("--episodes", type=int, default=18, help="Target ACCEPTED clean episodes")
+    parser.add_argument("--max-attempts", type=int, default=42)
     parser.add_argument("--fps", type=float, default=10.0)
     parser.add_argument("--cone-mode", choices=("camera_cone", "world_z_cone", "hybrid"), default="hybrid")
     parser.add_argument("--cone-half-angle-deg", type=float, default=22.0)
-    parser.add_argument("--max-j6-abs-deg", type=float, default=95.0)
-    parser.add_argument("--sqz-bias-rad", type=float, default=0.18)
-    parser.add_argument("--seed", type=int, default=77)
+    parser.add_argument("--max-j6-abs-deg", type=float, default=0.0, help="Optional HW cable-wrap cap (0 = URDF limits only)")
+    parser.add_argument("--sqz-bias-rad", type=float, default=0.18, help="Sim position-RG2 active squeeze offset [rad]")
+    parser.add_argument("--descend-max-ticks", type=int, default=180, help="Anti-hang safety ceiling for DESCEND")
+    parser.add_argument("--grasp-max-ticks", type=int, default=60, help="Anti-hang safety ceiling for GRASP")
+    parser.add_argument("--lift-max-ticks", type=int, default=120, help="Anti-hang safety ceiling for LIFT")
+    parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--randomize-dr", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
     out_dir = args.out_dir.resolve()
-    gif_dir = out_dir / "gifs"
-    frame_dir = out_dir / "frames"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    gif_dir.mkdir(parents=True, exist_ok=True)
-    frame_dir.mkdir(parents=True, exist_ok=True)
+    acc_dir = out_dir / "accepted"
+    rev_dir = out_dir / "review_candidates"
+    for d in (acc_dir / "gifs", acc_dir / "frames", rev_dir / "gifs", rev_dir / "frames"):
+        d.mkdir(parents=True, exist_ok=True)
 
     scfg = yaml.safe_load(args.scene_config.read_text(encoding="utf-8")) or {}
     floor_z_m = float(scfg.get("scene", {}).get("floor_z_m", 0.099))
@@ -301,18 +303,19 @@ def main() -> int:
     teacher_cfg = CleanTeacherConfig(
         mode=args.cone_mode,
         half_angle_deg=float(args.cone_half_angle_deg),
-        max_j6_abs_deg=float(args.max_j6_abs_deg),
+        max_j6_abs_deg=(float(args.max_j6_abs_deg) if args.max_j6_abs_deg > 0 else None),
     )
-    gate_th = CleanDemoThresholds(max_j6_abs_deg=float(args.max_j6_abs_deg))
+    gate_th = CleanDemoThresholds()
     rng = random.Random(args.seed)
     dt = 1.0 / max(1.0, float(args.fps))
     phase_vocab = ("DESCEND", "GRASP", "LIFT")
 
-    saved = 0
+    saved_acc = 0
+    saved_rev = 0
     attempts = 0
     ledger_path = out_dir / "attempts.jsonl"
 
-    while saved < args.episodes and attempts < args.max_attempts:
+    while saved_acc < args.episodes and attempts < args.max_attempts:
         set_name = set_names[attempts % len(set_names)]
         set_dict = scene_sets[set_name]
         set_objs = list(set_dict.keys())
@@ -321,7 +324,7 @@ def main() -> int:
         sup_z = drawer_top_z_m if str(entry.get("support", "table")) == "drawer" else floor_z_m
         attempts += 1
 
-        node.move_j_smooth(q_lookout, _rg2_width_to_q_rad(100.0), duration_s=1.4)
+        node.move_j_smooth(q_lookout, _rg2_width_to_q_rad(100.0), duration_s=1.3)
         if not node.reset_scene(_build_set_reset_payload(rng, set_dict, all_objs, floor_z_m, drawer_top_z_m, args.randomize_dr)):
             print(f"[ATT {attempts}] RESET_TIMEOUT", flush=True)
             continue
@@ -344,7 +347,7 @@ def main() -> int:
                 orad = max(0.032, 0.5 * max(ospec.width_mm, ospec.side_width_mm) * 0.001)
             neighbors.append((np.asarray(op, dtype=np.float64), orad))
 
-        plan, rej, n_ok = pick_clean_6dof_plan(
+        plan, rej, _n_ok = pick_clean_6dof_plan(
             target_obj,
             st0["pos_m"],
             st0["quat_xyzw"],
@@ -358,22 +361,21 @@ def main() -> int:
             rng=rng,
         )
         if plan is None:
-            rec = {"attempt": attempts, "set": set_name, "object": target_obj, "ok": False, "reasons": ["NO_CLEAN_PLAN"], "rejects": rej}
+            rec = {"attempt": attempts, "set": set_name, "object": target_obj, "verdict": "REJECT", "reasons": ["NO_CLEAN_PLAN"], "rejects": rej}
             with ledger_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
-            print(f"[ATT {attempts}] DROP {target_obj} NO_CLEAN_PLAN rejects={rej}", flush=True)
+            print(f"[ATT {attempts}] REJECT {target_obj} NO_CLEAN_PLAN rejects={rej}", flush=True)
             continue
 
         q_open = _rg2_width_to_q_rad(plan.open_width_m * 1000.0)
-        node.move_j_smooth(plan.q_pre_rad, q_open, duration_s=1.8)
+        node.move_j_smooth(plan.q_pre_rad, q_open, duration_s=1.6)
         wrapper.reset(q_open)
         q_ref = plan.q_pre_rad.copy()
 
-        # Re-read object pose after settling at pre_grasp
         st_start = node.object_states.get(target_obj) or st0
         obj_p0 = list(st_start["pos_m"])
         obj_q0 = list(st_start["quat_xyzw"])
-        tcp_z_pre = float(kin.fk_tcp(node.arm_q_rad.astype(np.float64))[2, 3])
+        tcp_z_lift_start: Optional[float] = None
 
         wrist_buf: list[np.ndarray] = []
         state_buf: list[np.ndarray] = []
@@ -387,27 +389,28 @@ def main() -> int:
         desc_obj_disp = 0.0
         desc_obj_tilt = 0.0
         peak_f = 0.0
-        max_j6_abs = 0.0
+        min_cam_up = 1.0
         grasp_secured = False
         lift_succeeded = False
         abort_reason = ""
         squeeze_ticks = 0
-        lift_ticks = 0
+        lift_hold_ticks = 0
         max_lift_mm = 0.0
+        phase_ticks = {"DESCEND": 0, "GRASP": 0, "LIFT": 0}
 
         phase = "DESCEND"
         rg2_cmd_cur = q_open
         lift_goal_p: Optional[np.ndarray] = None
         lift_goal_R: Optional[np.ndarray] = None
+        total_cap = int(args.descend_max_ticks + args.grasp_max_ticks + args.lift_max_ticks)
 
-        for step in range(210):
+        for step in range(total_cap):
             t_tick = time.monotonic()
             rclpy.spin_once(node, timeout_sec=0.005)
             q_act = node.arm_q_rad.astype(np.float64)
             rg2_act = float(node.rg2_q_rad)
             fn = float(np.linalg.norm(node.rt_force))
             peak_f = max(peak_f, fn)
-            max_j6_abs = max(max_j6_abs, abs(math.degrees(float(q_act[5]))))
 
             st_cur = node.object_states.get(target_obj) or st_start
             cur_p = st_cur["pos_m"]
@@ -418,24 +421,25 @@ def main() -> int:
             max_lift_mm = max(max_lift_mm, lift_mm)
 
             T_cur = kin.fk_tcp(q_act)
+            cam_up_now = optical_cam_up_z(T_cur[:3, :3])
+            min_cam_up = min(min_cam_up, cam_up_now)
             a_zyz, b_zyz, c_zyz = rotmat_to_zyz_rad(T_cur[:3, :3])
-            tcp_lift_mm = (float(T_cur[2, 3]) - tcp_z_pre) * 1000.0
+            tcp_lift_mm = (float(T_cur[2, 3]) - tcp_z_lift_start) * 1000.0 if tcp_z_lift_start is not None else 0.0
 
-            # Record observation BEFORE applying action (strict causal alignment)
             wrist_buf.append(node.wrist_rgb.copy())
             state_buf.append(np.concatenate([q_act, np.array([rg2_act])]).astype(np.float32))
             tcp_buf.append(np.array([T_cur[0, 3], T_cur[1, 3], T_cur[2, 3], a_zyz, b_zyz, c_zyz], dtype=np.float32))
             force_buf.append(node.rt_force.copy())
             phase_buf.append(phase_vocab.index(phase))
+            phase_ticks[phase] += 1
 
-            # Closed-loop servo command generation
             T_ref = kin.fk_tcp(q_ref)
             if phase == "DESCEND":
                 desc_peak_f = max(desc_peak_f, fn)
                 desc_obj_disp = max(desc_obj_disp, obj_disp)
                 desc_obj_tilt = max(desc_obj_tilt, obj_tilt)
-                if desc_peak_f > gate_th.max_descend_force_n:
-                    abort_reason = f"DESCEND_FORCE({desc_peak_f:.1f}N)"
+                if desc_peak_f > gate_th.reject_descend_force_n:
+                    abort_reason = f"DESCEND_FORCE_HIGH({desc_peak_f:.1f}N)"
                     break
                 if desc_obj_disp > gate_th.max_descend_obj_disp_m:
                     abort_reason = f"DESCEND_PUSH({desc_obj_disp*1000:.1f}mm)"
@@ -443,17 +447,19 @@ def main() -> int:
                 if desc_obj_tilt > gate_th.max_descend_obj_tilt_deg:
                     abort_reason = f"DESCEND_TILT({desc_obj_tilt:.1f}deg)"
                     break
+                if phase_ticks["DESCEND"] >= args.descend_max_ticks:
+                    abort_reason = "DESCEND_CEILING"
+                    break
 
-                # Live re-projection keeps jaws dead-centered on target
                 des_p, des_R = update_live_target_from_plan(plan, cur_p, cur_q)
                 err_p = des_p - T_ref[:3, 3]
                 dist_p = float(np.linalg.norm(err_p))
                 err_r = rotmat_to_rotvec(des_R @ T_ref[:3, :3].T)
                 dist_r = float(np.linalg.norm(err_r))
 
-                max_step_m = 0.0022 if dist_p > 0.025 else 0.0012
+                max_step_m = 0.0030 if dist_p > 0.025 else 0.0014
                 dp = err_p * min(1.0, max_step_m / max(1e-9, dist_p))
-                dr = err_r * min(1.0, 0.05 / max(1e-9, dist_r))
+                dr = err_r * min(1.0, 0.06 / max(1e-9, dist_r))
                 rg2_cmd_cur = q_open
                 act7 = np.concatenate([dp, dr, [rg2_cmd_cur]])
                 if dist_p <= 0.0055 and float(np.linalg.norm(des_p - T_cur[:3, 3])) <= 0.009:
@@ -461,7 +467,6 @@ def main() -> int:
                     squeeze_ticks = 0
 
             elif phase == "GRASP":
-                # Smooth active squeeze: push command ahead of actual to saturate clamping torque safely
                 rg2_cmd_cur = min(0.8497, max(rg2_cmd_cur + 0.055, rg2_act + args.sqz_bias_rad))
                 act7 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, rg2_cmd_cur], dtype=np.float64)
                 if (rg2_cmd_cur - rg2_act) >= 0.025 and fn >= 2.5:
@@ -471,9 +476,10 @@ def main() -> int:
                         phase = "LIFT"
                         lift_goal_p = T_ref[:3, 3].copy() + np.array([0.0, 0.0, 0.110])
                         lift_goal_R = T_ref[:3, :3].copy()
-                        lift_ticks = 0
-                elif step > 140:
-                    abort_reason = "GRASP_NOT_SECURED"
+                        tcp_z_lift_start = float(T_cur[2, 3])
+                        lift_hold_ticks = 0
+                if phase_ticks["GRASP"] >= args.grasp_max_ticks and not grasp_secured:
+                    abort_reason = "GRASP_CEILING"
                     break
 
             else:  # LIFT
@@ -482,19 +488,22 @@ def main() -> int:
                 dist_p = float(np.linalg.norm(err_p))
                 err_r = rotmat_to_rotvec(lift_goal_R @ T_ref[:3, :3].T)
                 dist_r = float(np.linalg.norm(err_r))
-                dp = err_p * min(1.0, 0.0025 / max(1e-9, dist_p))
-                dr = err_r * min(1.0, 0.04 / max(1e-9, dist_r))
+                dp = err_p * min(1.0, 0.0032 / max(1e-9, dist_p))
+                dr = err_r * min(1.0, 0.05 / max(1e-9, dist_r))
                 rg2_cmd_cur = min(0.8497, rg2_act + args.sqz_bias_rad)
                 act7 = np.concatenate([dp, dr, [rg2_cmd_cur]])
                 follow_err_mm = abs(lift_mm - tcp_lift_mm)
                 if lift_mm >= 70.0 and follow_err_mm <= 35.0 and obj_tilt <= 30.0:
-                    lift_ticks += 1
-                    if lift_ticks >= 10:
+                    lift_hold_ticks += 1
+                    if lift_hold_ticks >= 10:
                         lift_succeeded = True
                         rg2_cmd_buf.append(float(rg2_cmd_cur))
                         break
                 else:
-                    lift_ticks = 0
+                    lift_hold_ticks = 0
+                if phase_ticks["LIFT"] >= args.lift_max_ticks:
+                    abort_reason = "LIFT_CEILING"
+                    break
 
             safe = wrapper.step(act7, q_ref, rg2_act)
             q_next = np.clip(safe.q_cmd_rad, q_act - 0.12, q_act + 0.12)
@@ -507,8 +516,8 @@ def main() -> int:
                 combo = np.concatenate([w_vis, node.top_rgb], axis=1)
                 cv2.putText(
                     combo,
-                    f"{target_obj} [{phase}] t={plan.tilt_deg:.1f}d j6={math.degrees(q_act[5]):.0f}d F={fn:.1f}N lift={lift_mm:.1f}mm",
-                    (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 0), 1, cv2.LINE_AA,
+                    f"{target_obj} [{phase}] t={plan.tilt_deg:.1f}d up={cam_up_now:+.2f} F={fn:.1f}N lift={lift_mm:.1f}mm",
+                    (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 0), 1, cv2.LINE_AA,
                 )
                 gif_frames.append(PILImage.fromarray(combo))
 
@@ -519,11 +528,15 @@ def main() -> int:
             node.spin_for(max(0.0, dt - (time.monotonic() - t_tick)))
 
         other_disp = _max_other_disp_m(states_before, node.object_states, target_obj)
-        ok_gate, reasons = evaluate_clean_demo_gate(
+        verdict, reasons = triage_clean_demo(
             descend_peak_force_n=desc_peak_f,
             descend_obj_disp_m=desc_obj_disp,
             descend_obj_tilt_deg=desc_obj_tilt,
-            max_j6_abs_deg=max_j6_abs,
+            min_cam_up_z_seen=min_cam_up,
+            grasp_tilt_deg=plan.tilt_deg,
+            descend_ticks=phase_ticks["DESCEND"],
+            grasp_ticks=phase_ticks["GRASP"],
+            lift_ticks=phase_ticks["LIFT"],
             grasp_secured=grasp_secured,
             lift_succeeded=lift_succeeded,
             max_other_disp_m=other_disp,
@@ -531,14 +544,54 @@ def main() -> int:
             th=gate_th,
         )
         all_reasons = ([abort_reason] if abort_reason else []) + list(reasons)
+        saved_name = ""
+
+        if verdict in ("ACCEPTED", "REVIEW") and len(state_buf) >= 10:
+            state_arr = np.stack(state_buf, axis=0).astype(np.float32)
+            tcp_arr = np.stack(tcp_buf, axis=0).astype(np.float32)
+            act_arr = compute_actions(state_arr, tcp_arr, action_space="delta_tcp")
+            if len(rg2_cmd_buf) < len(state_arr):
+                rg2_cmd_buf.extend([float(rg2_cmd_cur)] * (len(state_arr) - len(rg2_cmd_buf)))
+            act_arr[:, 6] = np.asarray(rg2_cmd_buf[: len(state_arr)], dtype=np.float32)
+
+            if verdict == "ACCEPTED":
+                target_root = acc_dir
+                saved_name = f"ep_{saved_acc:04d}"
+                saved_acc += 1
+            else:
+                target_root = rev_dir
+                saved_name = f"rev_{saved_rev:04d}"
+                saved_rev += 1
+
+            np.savez_compressed(
+                target_root / f"{saved_name}.npz",
+                state=state_arr,
+                action=act_arr,
+                tcp_pose=tcp_arr,
+                ext_force=np.stack(force_buf, axis=0).astype(np.float32),
+                wrist_rgb=np.stack(wrist_buf, axis=0).astype(np.uint8),
+                phase_index=np.asarray(phase_buf, dtype=np.int32),
+                phase_vocab=np.asarray(list(phase_vocab)),
+                target_base_m=np.asarray(plan.anchor_base_m, dtype=np.float32),
+                target_app_dir=np.asarray(plan.R_grasp[:, 2], dtype=np.float32),
+                target_width_m=np.asarray(plan.width_m, dtype=np.float32),
+                task=np.asarray(f"pick up the {target_obj} cleanly"),
+            )
+            if gif_frames:
+                gif_frames[0].save(target_root / "gifs" / f"{saved_name}_{target_obj}.gif", save_all=True, append_images=gif_frames[1:], duration=100, loop=0)
+                cv2.imwrite(str(target_root / "frames" / f"{saved_name}_{target_obj}_end.png"), cv2.cvtColor(np.asarray(gif_frames[-1]), cv2.COLOR_RGB2BGR))
+
         rec = {
             "attempt": attempts,
-            "saved_idx": saved if ok_gate else -1,
+            "verdict": verdict,
+            "saved_name": saved_name,
             "set": set_name,
             "object": target_obj,
             "source": plan.source,
             "tilt_deg": plan.tilt_deg,
-            "j6_deg": round(max_j6_abs, 1),
+            "cam_up_z_min": round(min_cam_up, 3),
+            "j6_deg": plan.j6_deg,
+            "phase_ticks": dict(phase_ticks),
             "desc_peak_f_n": round(desc_peak_f, 2),
             "desc_obj_disp_mm": round(desc_obj_disp * 1000.0, 2),
             "desc_obj_tilt_deg": round(desc_obj_tilt, 2),
@@ -546,56 +599,28 @@ def main() -> int:
             "max_lift_mm": round(max_lift_mm, 1),
             "other_disp_mm": round(other_disp * 1000.0, 1),
             "frames": len(state_buf),
-            "ok": bool(ok_gate),
             "reasons": all_reasons,
         }
         with ledger_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
-
-        if not ok_gate:
-            print(f"[ATT {attempts}] DROP {target_obj} tilt={plan.tilt_deg:.1f} j6={max_j6_abs:.0f} descF={desc_peak_f:.2f}N descD={desc_obj_disp*1000:.2f}mm reasons={all_reasons}", flush=True)
-            continue
-
-        # Build clean causal delta_tcp actions WITH real squeeze command
-        state_arr = np.stack(state_buf, axis=0).astype(np.float32)
-        tcp_arr = np.stack(tcp_buf, axis=0).astype(np.float32)
-        act_arr = compute_actions(state_arr, tcp_arr, action_space="delta_tcp")
-        act_arr[:, 6] = np.asarray(rg2_cmd_buf[: len(state_arr)], dtype=np.float32)
-
-        ep_name = f"ep_{saved:04d}"
-        np.savez_compressed(
-            out_dir / f"{ep_name}.npz",
-            state=state_arr,
-            action=act_arr,
-            tcp_pose=tcp_arr,
-            ext_force=np.stack(force_buf, axis=0).astype(np.float32),
-            wrist_rgb=np.stack(wrist_buf, axis=0).astype(np.uint8),
-            phase_index=np.asarray(phase_buf, dtype=np.int32),
-            phase_vocab=np.asarray(list(phase_vocab)),
-            target_base_m=np.asarray(plan.anchor_base_m, dtype=np.float32),
-            target_app_dir=np.asarray(plan.R_grasp[:, 2], dtype=np.float32),
-            target_width_m=np.asarray(plan.width_m, dtype=np.float32),
-            task=np.asarray(f"pick up the {target_obj} cleanly"),
-        )
-        if gif_frames:
-            gif_frames[0].save(gif_dir / f"{ep_name}_{target_obj}.gif", save_all=True, append_images=gif_frames[1:], duration=100, loop=0)
-            cv2.imwrite(str(frame_dir / f"{ep_name}_{target_obj}_end.png"), cv2.cvtColor(np.asarray(gif_frames[-1]), cv2.COLOR_RGB2BGR))
         print(
-            f"[ATT {attempts}] SAVE {ep_name} {target_obj} tilt={plan.tilt_deg:.1f} j6={max_j6_abs:.0f} "
-            f"descF={desc_peak_f:.2f}N descD={desc_obj_disp*1000:.2f}mm lift={max_lift_mm:.1f}mm f={len(state_arr)}",
+            f"[ATT {attempts}] {verdict:8s} {saved_name or '-':8s} {target_obj:15s} src={plan.source:12s} "
+            f"tilt={plan.tilt_deg:4.1f} up={min_cam_up:+.2f} descF={desc_peak_f:.2f}N descD={desc_obj_disp*1000:.2f}mm "
+            f"lift={max_lift_mm:5.1f}mm pt={phase_ticks} {all_reasons or ''}",
             flush=True,
         )
-        saved += 1
 
     manifest = {
-        "schema": "cobot2_clean_6dof_subskill_v1",
+        "schema": "cobot2_clean_6dof_subskill_v2",
         "fps": float(args.fps),
-        "saved_episodes": saved,
+        "accepted_episodes": saved_acc,
+        "review_episodes": saved_rev,
         "total_attempts": attempts,
         "cone_mode": args.cone_mode,
         "cone_half_angle_deg": float(args.cone_half_angle_deg),
-        "max_j6_abs_deg": float(args.max_j6_abs_deg),
+        "max_j6_abs_deg": None if args.max_j6_abs_deg <= 0 else float(args.max_j6_abs_deg),
         "sqz_bias_rad": float(args.sqz_bias_rad),
+        "phase_ceilings": {"DESCEND": args.descend_max_ticks, "GRASP": args.grasp_max_ticks, "LIFT": args.lift_max_ticks},
         "action_space": "delta_tcp",
         "action_names": list(DELTA_TCP_NAMES),
         "thresholds": gate_th.__dict__,
@@ -604,7 +629,7 @@ def main() -> int:
     print(f"[DONE] {json.dumps(manifest)}", flush=True)
     node.destroy_node()
     rclpy.shutdown()
-    return 0 if saved > 0 else 2
+    return 0 if saved_acc > 0 else 2
 
 
 if __name__ == "__main__":
