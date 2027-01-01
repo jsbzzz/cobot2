@@ -358,9 +358,10 @@ def sample_clean_6dof_plans(
             base_yaw = major_yaw_rad if spec.closing_along_major else (major_yaw_rad + math.pi * 0.5)
             closing_hint = np.array([math.cos(base_yaw + yjit), math.sin(base_yaw + yjit), 0.0], dtype=np.float64)
             anchor = pos.copy()
-            if spec.major_axis_span_m > 0.0 and not spec.closing_along_major:
+            if (spec.major_axis_span_m > 0.0 or abs(spec.major_axis_offset_m) > 1e-6) and not spec.closing_along_major:
                 maj_dir = np.array([math.cos(major_yaw_rad), math.sin(major_yaw_rad), 0.0], dtype=np.float64)
-                anchor = anchor + r.uniform(-spec.major_axis_span_m, spec.major_axis_span_m) * maj_dir
+                off = spec.major_axis_offset_m + r.uniform(-spec.major_axis_span_m, spec.major_axis_span_m)
+                anchor = anchor + off * maj_dir
 
         anchor[2] = grasp_z_m
         lo_d, hi_d = cfg.approach_dist_range_m

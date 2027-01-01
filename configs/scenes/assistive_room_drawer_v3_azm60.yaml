@@ -14,149 +14,149 @@ object_sets:
     mustard_bottle:
       support: drawer
       xy_m:
-      - 0.4905
-      - -0.4096
+      - 0.4305
+      - -0.3057
       yaw_deg: -60.0
       style: side
     mug:
       support: drawer
       xy_m:
-      - 0.3296
-      - -0.491
+      - 0.2746
+      - -0.3957
       yaw_deg: -75.0
       style: side
     banana:
       support: table
       xy_m:
-      - 0.2443
-      - -0.2631
+      - 0.197
+      - -0.2211
       yaw_deg: 5.0
       style: top
   pantry_shelf:
     cracker_box:
       support: drawer
       xy_m:
-      - 0.4732
-      - -0.4196
+      - 0.4132
+      - -0.3157
       yaw_deg: -52.0
       style: side
     tomato_soup_can:
       support: drawer
       xy_m:
-      - 0.3296
-      - -0.491
+      - 0.2746
+      - -0.3957
       yaw_deg: -60.0
       style: side
     pudding_box:
       support: table
       xy_m:
-      - 0.232
-      - -0.2818
+      - 0.1883
+      - -0.2261
       yaw_deg: -78.0
       style: top
   desk_mixed:
     tomato_soup_can:
       support: drawer
       xy_m:
-      - 0.4162
-      - -0.441
+      - 0.3612
+      - -0.3457
       yaw_deg: -60.0
       style: oblique
     mug:
       support: table
       xy_m:
-      - 0.2939
-      - -0.2691
+      - 0.2489
+      - -0.1911
       yaw_deg: -40.0
       style: top
     pudding_box:
       support: table
       xy_m:
-      - 0.1417
-      - -0.3454
+      - 0.1017
+      - -0.2761
       yaw_deg: -72.0
       style: top
   v3_drinks_and_box:
     bottled_water:
       support: drawer
       xy_m:
-      - 0.4955
-      - -0.4183
+      - 0.4305
+      - -0.3057
       yaw_deg: -60.0
       style: side
     sugar_box:
       support: drawer
       xy_m:
-      - 0.3396
-      - -0.5083
+      - 0.2833
+      - -0.3907
       yaw_deg: -52.0
       style: side
     potted_meat_can:
       support: table
       xy_m:
-      - 0.237
-      - -0.2904
+      - 0.197
+      - -0.2211
       yaw_deg: -75.0
       style: top
   v3_desk_tools:
     computer_mouse:
       support: drawer
       xy_m:
-      - 0.4919
-      - -0.4319
+      - 0.4169
+      - -0.302
       yaw_deg: -40.0
       style: oblique
     large_marker:
       support: drawer
       xy_m:
-      - 0.3533
-      - -0.5119
+      - 0.2783
+      - -0.382
       yaw_deg: -45.0
       style: oblique
     screwdriver_ph2:
       support: table
       xy_m:
-      - 0.272
-      - -0.3511
+      - 0.197
+      - -0.2211
       yaw_deg: 30.0
       style: top
   v3_mallet_and_donut:
     rubber_mallet:
       support: table
       xy_m:
-      - 0.3536
-      - -0.2924
+      - 0.1537
+      - -0.2461
       yaw_deg: 30.0
       style: top
     doughnut:
       support: drawer
       xy_m:
-      - 0.4262
-      - -0.4583
+      - 0.3562
+      - -0.337
       yaw_deg: -60.0
       style: oblique
   v3_holdout_eval:
     bleach_cleanser:
       support: drawer
       xy_m:
-      - 0.4609
-      - -0.4383
+      - 0.4305
+      - -0.3057
       yaw_deg: -60.0
       style: side
+    wrench_adj:
+      support: drawer
+      xy_m:
+      - 0.292
+      - -0.3857
+      yaw_deg: -60.0
+      style: top
     bowl:
       support: table
       xy_m:
-      - 0.1837
-      - -0.2981
+      - 0.1883
+      - -0.2261
       yaw_deg: -60.0
       style: oblique
-    wrench_adj:
-      support: table
-      xy_m:
-      - 0.3945
-      - -0.3034
-      yaw_deg: 30.0
-      style: top
 lighting:
   dome_intensity: 850.0
   key_intensity: 1500.0
@@ -271,8 +271,8 @@ static_fixtures:
   - 0.36
   - 0.16
   position_m:
-  - 0.4412
-  - -0.4843
+  - 0.3662
+  - -0.3544
   - 0.179
   collider: true
   material_pbr:
@@ -289,8 +289,8 @@ static_fixtures:
   - 0.376
   - 0.012
   position_m:
-  - 0.4412
-  - -0.4843
+  - 0.3662
+  - -0.3544
   - 0.253
   collider: false
   material_pbr:
@@ -307,8 +307,8 @@ static_fixtures:
   - 0.008
   - 0.008
   position_m:
-  - 0.5989
-  - -0.3933
+  - 0.5239
+  - -0.2634
   - 0.178
   collider: false
   material_pbr:
@@ -325,8 +325,8 @@ static_fixtures:
   - 0.32
   - 0.064
   position_m:
-  - 0.3782
-  - -0.3751
+  - 0.3032
+  - -0.2452
   - 0.218
   collider: true
   material_pbr:
@@ -343,8 +343,8 @@ static_fixtures:
   - 0.32
   - 0.064
   position_m:
-  - 0.3782
-  - -0.3751
+  - 0.3032
+  - -0.2452
   - 0.14
   collider: true
   material_pbr:
@@ -361,8 +361,8 @@ static_fixtures:
   - 0.09
   - 0.01
   position_m:
-  - 0.3727
-  - -0.3656
+  - 0.2977
+  - -0.2357
   - 0.218
   collider: false
   material_pbr:
@@ -380,8 +380,8 @@ static_fixtures:
   - 0.09
   - 0.01
   position_m:
-  - 0.3727
-  - -0.3656
+  - 0.2977
+  - -0.2357
   - 0.14
   collider: false
   material_pbr:
@@ -567,8 +567,8 @@ objects:
   shape: usd
   usd_path: assets/external/v3_ready/bottled_water.usd
   position_m:
-  - 0.4955
-  - -0.4183
+  - 0.4305
+  - -0.3057
   - 0.259
   rpy_deg:
   - 0.0
@@ -582,8 +582,8 @@ objects:
   shape: usd
   usd_path: assets/external/ycb/004_sugar_box.usd
   position_m:
-  - 0.3396
-  - -0.5083
+  - 0.2833
+  - -0.3907
   - 0.259
   rpy_deg:
   - -90.0
@@ -597,8 +597,8 @@ objects:
   shape: usd
   usd_path: assets/external/ycb/010_potted_meat_can.usd
   position_m:
-  - 0.237
-  - -0.2904
+  - 0.197
+  - -0.2211
   - 0.099
   rpy_deg:
   - -90.0

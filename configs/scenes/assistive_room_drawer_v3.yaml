@@ -18,116 +18,116 @@ object_sets:
   kitchen_breakfast:
     mustard_bottle:
       support: drawer
-      xy_m: [0.60, 0.22]
+      xy_m: [0.48, 0.22]
       yaw_deg: 0.0
       style: side
     mug:
       support: drawer
-      xy_m: [0.59, 0.04]
+      xy_m: [0.48, 0.04]
       yaw_deg: -15.0
       style: side
     banana:
       support: table
-      xy_m: [0.35, 0.08]
+      xy_m: [0.29, 0.06]
       yaw_deg: 65.0
       style: top
 
   pantry_shelf:
     cracker_box:
       support: drawer
-      xy_m: [0.60, 0.20]
+      xy_m: [0.48, 0.20]
       yaw_deg: 8.0
       style: side
     tomato_soup_can:
       support: drawer
-      xy_m: [0.59, 0.04]
+      xy_m: [0.48, 0.04]
       yaw_deg: 0.0
       style: side
     pudding_box:
       support: table
-      xy_m: [0.36, 0.06]
+      xy_m: [0.29, 0.05]
       yaw_deg: -18.0
       style: top
 
   desk_mixed:
     tomato_soup_can:
       support: drawer
-      xy_m: [0.59, 0.14]
+      xy_m: [0.48, 0.14]
       yaw_deg: 0.0
       style: oblique
     mug:
       support: table
-      xy_m: [0.38, 0.12]
+      xy_m: [0.29, 0.12]
       yaw_deg: 20.0
       style: top
     pudding_box:
       support: table
-      xy_m: [0.37, -0.05]
+      xy_m: [0.29, -0.05]
       yaw_deg: -12.0
       style: top
 
   v3_drinks_and_box:
     bottled_water:
       support: drawer
-      xy_m: [0.61, 0.22]
+      xy_m: [0.48, 0.22]
       yaw_deg: 0.0
       style: side
     sugar_box:
       support: drawer
-      xy_m: [0.61, 0.04]
+      xy_m: [0.48, 0.05]
       yaw_deg: 8.0
       style: side
     potted_meat_can:
       support: table
-      xy_m: [0.37, 0.06]
+      xy_m: [0.29, 0.06]
       yaw_deg: -15.0
       style: top
 
   v3_desk_tools:
     computer_mouse:
       support: drawer
-      xy_m: [0.62, 0.21]
+      xy_m: [0.47, 0.21]
       yaw_deg: 20.0
       style: oblique
     large_marker:
       support: drawer
-      xy_m: [0.62, 0.05]
+      xy_m: [0.47, 0.05]
       yaw_deg: 15.0
       style: oblique
     screwdriver_ph2:
       support: table
-      xy_m: [0.44, 0.06]
+      xy_m: [0.29, 0.06]
       yaw_deg: 90.0
       style: top
 
   v3_mallet_and_donut:
     rubber_mallet:
       support: table
-      xy_m: [0.43, 0.16]
+      xy_m: [0.29, 0.01]
       yaw_deg: 90.0
       style: top
     doughnut:
       support: drawer
-      xy_m: [0.61, 0.14]
+      xy_m: [0.47, 0.14]
       yaw_deg: 0.0
       style: oblique
 
   v3_holdout_eval:
     bleach_cleanser:
       support: drawer
-      xy_m: [0.61, 0.18]
+      xy_m: [0.48, 0.22]
       yaw_deg: 0.0
       style: side
+    wrench_adj:
+      support: drawer
+      xy_m: [0.48, 0.06]
+      yaw_deg: 0.0
+      style: top
     bowl:
       support: table
-      xy_m: [0.35, 0.01]
+      xy_m: [0.29, 0.05]
       yaw_deg: 0.0
       style: oblique
-    wrench_adj:
-      support: table
-      xy_m: [0.46, 0.19]
-      yaw_deg: 90.0
-      style: top
 
 lighting:
   dome_intensity: 850.0
@@ -190,11 +190,12 @@ static_fixtures:
       metallic: 0.75
       roughness: 0.28
 
-  # Raised 2-tier nightstand drawer unit: X=[0.52, 0.76], Y=[-0.04, 0.32], top Z=0.259 m
+  # Raised 2-tier nightstand drawer unit pulled closer: X=[0.37, 0.61], Y=[-0.04, 0.32], top Z=0.259 m
+  # Enables top-down IK for flat objects on drawer while preserving side-grasp reach for tall objects.
   - name: side_drawer_body
     shape: box
     size_m: [0.24, 0.36, 0.160]
-    position_m: [0.64, 0.14, 0.179]
+    position_m: [0.49, 0.14, 0.179]
     collider: true
     material_pbr:
       color_rgb: [0.46, 0.36, 0.27]
@@ -203,7 +204,7 @@ static_fixtures:
   - name: side_drawer_top_trim
     shape: box
     size_m: [0.256, 0.376, 0.012]
-    position_m: [0.64, 0.14, 0.253]
+    position_m: [0.49, 0.14, 0.253]
     collider: false
     material_pbr:
       color_rgb: [0.36, 0.27, 0.19]
@@ -212,7 +213,7 @@ static_fixtures:
   - name: side_drawer_side_band
     shape: box
     size_m: [0.22, 0.008, 0.008]
-    position_m: [0.64, 0.322, 0.178]
+    position_m: [0.49, 0.322, 0.178]
     collider: false
     material_pbr:
       color_rgb: [0.30, 0.22, 0.16]
@@ -221,7 +222,7 @@ static_fixtures:
   - name: side_drawer_front_top
     shape: box
     size_m: [0.012, 0.32, 0.064]
-    position_m: [0.514, 0.14, 0.218]
+    position_m: [0.364, 0.14, 0.218]
     collider: true
     material_pbr:
       color_rgb: [0.62, 0.50, 0.39]
@@ -230,7 +231,7 @@ static_fixtures:
   - name: side_drawer_front_bottom
     shape: box
     size_m: [0.012, 0.32, 0.064]
-    position_m: [0.514, 0.14, 0.140]
+    position_m: [0.364, 0.14, 0.140]
     collider: true
     material_pbr:
       color_rgb: [0.62, 0.50, 0.39]
@@ -239,7 +240,7 @@ static_fixtures:
   - name: side_drawer_handle_top
     shape: box
     size_m: [0.014, 0.090, 0.010]
-    position_m: [0.503, 0.14, 0.218]
+    position_m: [0.353, 0.14, 0.218]
     collider: false
     material_pbr:
       color_rgb: [0.78, 0.80, 0.82]
@@ -249,7 +250,7 @@ static_fixtures:
   - name: side_drawer_handle_bottom
     shape: box
     size_m: [0.014, 0.090, 0.010]
-    position_m: [0.503, 0.14, 0.140]
+    position_m: [0.353, 0.14, 0.140]
     collider: false
     material_pbr:
       color_rgb: [0.78, 0.80, 0.82]
@@ -368,7 +369,7 @@ objects:
   - name: bottled_water
     shape: usd
     usd_path: assets/external/v3_ready/bottled_water.usd
-    position_m: [0.61, 0.22, 0.259]
+    position_m: [0.48, 0.22, 0.259]
     rpy_deg: [0.0, 0.0, 0.0]
     place_on_floor: true
     place_on_floor_z: 0.259
@@ -378,7 +379,7 @@ objects:
   - name: sugar_box
     shape: usd
     usd_path: assets/external/ycb/004_sugar_box.usd
-    position_m: [0.61, 0.04, 0.259]
+    position_m: [0.48, 0.05, 0.259]
     rpy_deg: [-90.0, 0.0, 8.0]
     place_on_floor: true
     place_on_floor_z: 0.259
@@ -388,7 +389,7 @@ objects:
   - name: potted_meat_can
     shape: usd
     usd_path: assets/external/ycb/010_potted_meat_can.usd
-    position_m: [0.37, 0.06, 0.099]
+    position_m: [0.29, 0.06, 0.099]
     rpy_deg: [-90.0, 0.0, -15.0]
     place_on_floor: true
     place_on_floor_z: 0.099

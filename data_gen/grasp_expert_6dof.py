@@ -32,6 +32,7 @@ class ObjectGeomSpec:
     side_width_mm: float = 0.0
     side_grasp_z_mm: float = 0.0
     major_axis_span_m: float = 0.0  # object-frame anchor slide along local major axis (m)
+    major_axis_offset_m: float = 0.0  # fixed object-frame offset along local major axis (m)
 
 
 # Grounded in measured YCB world mesh OBBs from configs/scenes/assistive_room_pbr.yaml
@@ -99,11 +100,11 @@ OBJECT_GEOM_SPECS: dict[str, ObjectGeomSpec] = {
         height_mm=19.5,
         spawn_major_yaw_deg=162.4,
         spawn_quat_xyzw=(0.0, 0.0, 0.58779, 0.80902),
-        grasp_z_above_floor_mm=10.0,
+        grasp_z_above_floor_mm=14.0,
         max_tilt_deg=10.0,
         mode="center",
         side_width_mm=19.3,
-        side_grasp_z_mm=12.0,
+        side_grasp_z_mm=14.0,
     ),
     "cracker_box": ObjectGeomSpec(
         width_mm=72.4,
@@ -193,12 +194,13 @@ OBJECT_GEOM_SPECS: dict[str, ObjectGeomSpec] = {
         height_mm=32.4,
         spawn_major_yaw_deg=0.0,
         spawn_quat_xyzw=(0.0, 0.0, 0.0, 1.0),
-        grasp_z_above_floor_mm=14.0,
+        grasp_z_above_floor_mm=16.0,
         max_tilt_deg=14.0,
         mode="center",
         side_width_mm=33.9,
-        side_grasp_z_mm=14.0,
-        major_axis_span_m=0.020,
+        side_grasp_z_mm=16.0,
+        major_axis_span_m=0.012,
+        major_axis_offset_m=-0.055,  # thickest orange handle: x=[-70.5, -23.5] mm
     ),
     "rubber_mallet": ObjectGeomSpec(
         width_mm=32.0,
@@ -213,16 +215,17 @@ OBJECT_GEOM_SPECS: dict[str, ObjectGeomSpec] = {
         major_axis_span_m=0.030,
     ),
     "wrench_adj": ObjectGeomSpec(
-        width_mm=26.0,
+        width_mm=55.8,
         height_mm=13.9,
         spawn_major_yaw_deg=0.0,
         spawn_quat_xyzw=(0.0, 0.0, 0.0, 1.0),
         grasp_z_above_floor_mm=10.5,
-        max_tilt_deg=10.0,
+        max_tilt_deg=8.0,
         mode="center",
-        side_width_mm=26.0,
+        side_width_mm=55.8,
         side_grasp_z_mm=10.5,
-        major_axis_span_m=0.025,
+        major_axis_span_m=0.008,
+        major_axis_offset_m=0.068,  # thick steel head: x=[+52.4, +78.6] mm, z=13.8 mm
     ),
     "doughnut": ObjectGeomSpec(
         width_mm=85.5,

@@ -282,7 +282,8 @@ def main() -> int:
     out_dir = args.out_dir.resolve()
     acc_dir = out_dir / "accepted"
     rev_dir = out_dir / "review_candidates"
-    for d in (acc_dir / "gifs", acc_dir / "frames", rev_dir / "gifs", rev_dir / "frames"):
+    rej_dir = out_dir / "rejected"
+    for d in (acc_dir / "gifs", acc_dir / "frames", rev_dir / "gifs", rev_dir / "frames", rej_dir / "gifs", rej_dir / "frames"):
         d.mkdir(parents=True, exist_ok=True)
 
     scfg = yaml.safe_load(args.scene_config.read_text(encoding="utf-8")) or {}
@@ -424,6 +425,7 @@ def main() -> int:
         abort_reason = ""
         squeeze_ticks = 0
         lift_hold_ticks = 0
+        lift_dbg_printed = False
         max_lift_mm = 0.0
         phase_ticks = {"DESCEND": 0, "GRASP": 0, "LIFT": 0}
 
@@ -517,6 +519,14 @@ def main() -> int:
                 assert lift_goal_p is not None and lift_goal_R is not None
                 err_p = lift_goal_p - T_ref[:3, 3]
                 dist_p = float(np.linalg.norm(err_p))
+                if not lift_dbg_printed and float(T_cur[2, 3] - lift_goal_p[2]) > 0.040:
+                    lift_dbg_printed = True
+                    print(
+                        f"[LIFT_DBG] {target_obj} tick={phase_ticks['LIFT']} cur_z={T_cur[2,3]*1000:.1f}mm "
+                        f"ref_z={T_ref[2,3]*1000:.1f}mm goal_z={lift_goal_p[2]*1000:.1f}mm "
+                        f"q_act_deg={np.round(np.rad2deg(q_act),1).tolist()} q_ref_deg={np.round(np.rad2deg(q_ref),1).tolist()}",
+                        flush=True,
+                    )
                 err_r = rotmat_to_rotvec(lift_goal_R @ T_ref[:3, :3].T)
                 dist_r = float(np.linalg.norm(err_r))
                 dp = err_p * min(1.0, 0.0032 / max(1e-9, dist_p))
@@ -538,7 +548,11 @@ def main() -> int:
                     break
 
             safe = wrapper.step(act7, q_ref, rg2_act)
-            q_next = np.clip(safe.q_cmd_rad, q_act - 0.12, q_act + 0.12)
+            # Proportional joint-vector clamp (element-wise clip breaks j4/j6 coordination
+            # under 160 ms delay near wrist singularities and triggers LIFT runaway).
+            dq_lead = safe.q_cmd_rad - q_act
+            max_lead = float(np.max(np.abs(dq_lead)))
+            q_next = (q_act + dq_lead * (0.12 / max_lead)) if max_lead > 0.12 else safe.q_cmd_rad
             q_ref = q_next.copy()
             node.publish_cmd(q_next, safe.rg2_cmd_rad)
             rg2_cmd_buf.append(float(safe.rg2_cmd_rad))
@@ -616,6 +630,10 @@ def main() -> int:
             if gif_frames:
                 gif_frames[0].save(target_root / "gifs" / f"{saved_name}_{target_obj}.gif", save_all=True, append_images=gif_frames[1:], duration=100, loop=0)
                 cv2.imwrite(str(target_root / "frames" / f"{saved_name}_{target_obj}_end.png"), cv2.cvtColor(np.asarray(gif_frames[-1]), cv2.COLOR_RGB2BGR))
+        elif verdict == "REJECT" and gif_frames:
+            saved_name = f"rej_att{attempts:03d}"
+            gif_frames[0].save(rej_dir / "gifs" / f"{saved_name}_{target_obj}.gif", save_all=True, append_images=gif_frames[1:], duration=100, loop=0)
+            cv2.imwrite(str(rej_dir / "frames" / f"{saved_name}_{target_obj}_end.png"), cv2.cvtColor(np.asarray(gif_frames[-1]), cv2.COLOR_RGB2BGR))
 
         rec = {
             "attempt": attempts,
