@@ -34,14 +34,9 @@ from std_msgs.msg import Float64, Float64MultiArray, String
 import yaml
 
 from data_gen.action_space import rotmat_to_zyz_rad
-from data_gen.clean_6dof_teacher import optical_cam_up_z
+from data_gen.clean_6dof_teacher import CleanTeacherConfig, optical_cam_up_z, pick_clean_6dof_plan
 from data_gen.delta_tcp_safety import DeltaTcpSafetyWrapper, ServoSafetyConfig
-from data_gen.grasp_expert_6dof import (
-    ConeSampleConfig,
-    OBJECT_GEOM_SPECS,
-    R_LINK6_TO_RG2,
-    pick_cone_6dof_grasp,
-)
+from data_gen.grasp_expert_6dof import OBJECT_GEOM_SPECS
 from data_gen.target_vec import TargetNoiseConfig, compute_target_vec7, quat_xyzw_to_approach_axis
 from sim.kinematics import M0609Kinematics
 
@@ -316,7 +311,7 @@ def main() -> int:
         rclpy.shutdown()
         return 1
 
-    cam_pos = tuple((kin.fk_tcp(q_lookout)[:3, 3] + np.array([-0.04, 0.0, 0.08])).tolist())
+    teacher_cfg = CleanTeacherConfig(mode="hybrid", half_angle_deg=22.0, max_j6_abs_deg=None)
     rng = random.Random(args.seed)
     dt = 1.0 / max(1.0, float(args.fps))
     case_specs = [c.strip() for c in args.cases.split(",") if c.strip()]
@@ -327,10 +322,15 @@ def main() -> int:
         set_dict = scene_sets[set_name]
         entry = set_dict[target_obj]
         sup_z = drawer_top_z_m if str(entry.get("support", "table")) == "drawer" else floor_z_m
-        print(f"\n=== [EP {idx}] set={set_name} target={target_obj} sup_z={sup_z:.3f} ===", flush=True)
+        tx0, ty0 = float(entry["xy_m"][0]), float(entry["xy_m"][1])
+        az_target = math.atan2(ty0, tx0)
+        # Align lookout J1 dynamically with target azimuth (no hardcoded front-only cap).
+        q_lookout_ep = np.array([az_target, math.radians(-5.0), math.radians(80.0), 0.0, math.radians(105.0), 0.0])
+        cam_pos_ep = tuple((kin.fk_tcp(q_lookout_ep)[:3, 3] + np.array([-0.04, 0.0, 0.08])).tolist())
+        print(f"\n=== [EP {idx}] set={set_name} target={target_obj} sup_z={sup_z:.3f} az={math.degrees(az_target):+.1f}deg ===", flush=True)
 
-        # Return to lookout before resetting scene so robot clears table/drawer
-        node.move_j_smooth(q_lookout, _rg2_width_to_q_rad(100.0), duration_s=2.0)
+        # Return to target-aligned lookout before resetting scene so robot clears table/drawer
+        node.move_j_smooth(q_lookout_ep, _rg2_width_to_q_rad(100.0), duration_s=2.0)
         if not node.reset_scene(_build_set_reset_payload(set_dict, all_objs, floor_z_m, drawer_top_z_m)):
             print(f"[EP {idx}] RESET_TIMEOUT", flush=True)
             continue
@@ -340,48 +340,44 @@ def main() -> int:
             print(f"[EP {idx}] SKIP missing state for {target_obj}", flush=True)
             continue
 
-        cand, rej, n_ok = pick_cone_6dof_grasp(
+        neighbors = []
+        for oname, ost in node.object_states.items():
+            if oname == target_obj:
+                continue
+            op = ost["pos_m"]
+            # Filter out parked staging props (beyond 1.2 m from base_link origin)
+            if math.hypot(float(op[0]), float(op[1])) > 1.2:
+                continue
+            orad = 0.045
+            if oname in OBJECT_GEOM_SPECS:
+                ospec = OBJECT_GEOM_SPECS[oname]
+                orad = max(0.032, 0.5 * max(ospec.width_mm, ospec.side_width_mm) * 0.001)
+            neighbors.append((np.asarray(op, dtype=np.float64), orad))
+
+        plan, rej, n_ok = pick_clean_6dof_plan(
             target_obj,
-            tuple(st["pos_m"]),
-            tuple(st["quat_xyzw"]),
-            cam_pos_m=cam_pos,
+            st["pos_m"],
+            st["quat_xyzw"],
             kin=kin,
-            q_seed_rad=q_lookout,
+            q_lookout_rad=q_lookout_ep,
+            cam_pos_m=cam_pos_ep,
+            neighbor_obstacles=neighbors,
             floor_z_m=floor_z_m,
             support_z_m=sup_z,
-            cfg=ConeSampleConfig(mode="hybrid", half_angle_deg=22.0, num_samples=32, surface_anchor_mode="object_frame"),
+            cfg=teacher_cfg,
             rng=rng,
         )
-        if cand is None:
-            print(f"[EP {idx}] NO_CONE_CAND rejects={rej}", flush=True)
+        if plan is None:
+            print(f"[EP {idx}] NO_CLEAN_PLAN rejects={rej}", flush=True)
             continue
 
-        R_base = Rotation.from_quat(list(cand.quat_xyzw)).as_matrix()
-        anchor_m = np.array([cand.pos_base_m[0], cand.pos_base_m[1], cand.grasp_z_m], dtype=np.float64)
-        # Try both RG2 180-deg symmetric branches; enforce upright camera for oblique/side grasps
-        # (`tilt >= 25 deg`) and minimal |Δj6| near vertical (matching `clean_6dof_teacher.py`).
-        best_branch = None
-        for flip_mat in (np.eye(3, dtype=np.float64), np.diag([-1.0, -1.0, 1.0])):
-            Rg_try = R_base @ flip_mat
-            app_try = Rg_try[:, 2]
-            pre_try = anchor_m - app_try * cand.approach_distance_m
-            Rt_try = Rg_try @ R_LINK6_TO_RG2.T
-            q_try, pe_try, re_try, ok_try = kin.ik_tcp(pre_try, Rt_try, q_lookout, pos_tol_m=0.004, rot_tol_rad=0.04)
-            if ok_try:
-                j6_cost = abs(float(q_try[5] - q_lookout[5]))
-                cam_up = optical_cam_up_z(Rt_try)
-                key = -cam_up if cand.tilt_deg >= 25.0 else j6_cost
-                if best_branch is None or key < best_branch[0]:
-                    best_branch = (key, cam_up, j6_cost, Rg_try, app_try, q_try, pe_try, re_try)
-        if best_branch is None:
-            print(f"[EP {idx}] PRE_GRASP_IK_FAIL (both RG2 180-deg branches)", flush=True)
-            continue
-        _key, cam_up_sel, _j6_cost, R_grasp, app_ax, q_pre, pe, re_rad = best_branch
+        anchor_m = plan.anchor_base_m.copy()
+        R_grasp = plan.R_grasp.copy()
+        q_pre = plan.q_pre_rad.copy()
         cand_quat_upright = tuple(Rotation.from_matrix(R_grasp).as_quat().tolist())
-        print(f"[EP {idx}] branch j6={math.degrees(float(q_pre[5])):.1f}deg (|dj6|={math.degrees(_j6_cost):.1f}deg) cam_up_z={cam_up_sel:+.3f}", flush=True)
+        print(f"[EP {idx}] plan src={plan.source} tilt={plan.tilt_deg:.1f}deg j6={plan.j6_deg:.1f}deg cam_up_z={plan.cam_up_z:+.3f} n_ok={n_ok}", flush=True)
 
-        pre_open_mm = min(100.0, cand.width_m * 1000.0 + 26.0)
-        q_open_pre = _rg2_width_to_q_rad(pre_open_mm)
+        q_open_pre = _rg2_width_to_q_rad(plan.open_width_m * 1000.0)
         node.move_j_smooth(q_pre, q_open_pre, duration_s=2.4)
         _http_json(f"{args.policy_url}/reset", {})
         wrapper.reset(q_open_pre)
@@ -431,7 +427,7 @@ def main() -> int:
             }
             if env_dim == 7:
                 v7, _ = compute_target_vec7(
-                    tcp6, anchor_m, app_dir_base, cand.width_m, noise_cfg=noise_cfg, rng=random.Random(bias_vec_seed)
+                    tcp6, anchor_m, app_dir_base, plan.width_m, noise_cfg=noise_cfg, rng=random.Random(bias_vec_seed)
                 )
                 req["env_state"] = [float(v) for v in v7[0]]
 
@@ -463,10 +459,10 @@ def main() -> int:
             if fn >= 1.5 and grasp_stage == "NO_CONTACT":
                 grasp_stage = "CONTACT_ONLY"
             squeeze_rad = float(safe.rg2_cmd_rad - rg2_act)
-            if (fn >= 3.0 or squeeze_rad >= 0.025) and obj_tcp_xy_err_mm <= 65.0:
+            if (fn >= 1.2 or squeeze_rad >= 0.025) and obj_tcp_xy_err_mm <= 65.0:
                 squeeze_hold_ticks += 1
                 max_squeeze_hold_ticks = max(max_squeeze_hold_ticks, squeeze_hold_ticks)
-                if squeeze_hold_ticks >= 8 and fn >= 2.5:
+                if squeeze_hold_ticks >= 8 and (fn >= 1.2 or lift_mm >= 15.0):
                     if not grasp_secured_ever:
                         tcp_z_lift_ref = float(cur_tcp_p[2])
                     grasp_secured_ever = True
@@ -481,7 +477,7 @@ def main() -> int:
                 combo = np.concatenate([w_vis, t_vis], axis=1)
                 cv2.putText(
                     combo,
-                    f"EP{idx} {target_obj} tilt={cand.tilt_deg:.1f}deg s={step} lift={lift_mm:.1f}mm F={fn:.1f}N rg2={rg2_act:.2f}",
+                    f"EP{idx} {target_obj} tilt={plan.tilt_deg:.1f}deg s={step} lift={lift_mm:.1f}mm F={fn:.1f}N rg2={rg2_act:.2f}",
                     (10, 24),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.56,
@@ -496,6 +492,7 @@ def main() -> int:
                     saved_snaps["mid"] = combo
                 saved_snaps["end"] = combo
 
+            obj_dist_mm = math.dist(cur_obj_p[:3], cur_tcp_p[:3]) * 1000.0
             traj_rows.append({
                 "step": step,
                 "t_s": round(time.monotonic() - t0_ep, 3),
@@ -504,11 +501,22 @@ def main() -> int:
                 "tcp_lift_mm": round(tcp_lift_mm, 2),
                 "obj_tilt_deg": round(obj_tilt_deg, 2),
                 "obj_tcp_xy_mm": round(obj_tcp_xy_err_mm, 1),
+                "obj_dist_mm": round(obj_dist_mm, 1),
                 "force_n": round(fn, 2),
                 "rg2_actual_rad": round(rg2_act, 4),
                 "rg2_cmd_rad": round(safe.rg2_cmd_rad, 4),
                 "squeeze_rad": round(squeeze_rad, 4),
+                "act_dx_mm": round(float(act[0]) * 1000.0, 3),
+                "act_dy_mm": round(float(act[1]) * 1000.0, 3),
+                "act_dz_mm": round(float(act[2]) * 1000.0, 3),
                 "act_dpos_mm": round(float(np.linalg.norm(act[:3])) * 1000.0, 3),
+                "tcp_x_m": round(float(cur_tcp_p[0]), 4),
+                "tcp_y_m": round(float(cur_tcp_p[1]), 4),
+                "tcp_z_m": round(float(cur_tcp_p[2]), 4),
+                "target_x_m": round(float(cur_obj_p[0]), 4),
+                "target_y_m": round(float(cur_obj_p[1]), 4),
+                "target_z_m": round(float(cur_obj_p[2]), 4),
+                "j1_deg": round(math.degrees(float(q_act[0])), 2),
                 "manip": round(safe.manipulability, 4),
                 "damping": round(safe.damping_used, 4),
                 "clamped": "|".join(safe.clamped_flags),
@@ -537,7 +545,7 @@ def main() -> int:
                 rclpy.spin_once(node, timeout_sec=min(0.01, rem))
                 rem = dt - (time.monotonic() - t_tick)
 
-        tag = f"ep{idx}_{target_obj}_tilt{int(round(cand.tilt_deg))}"
+        tag = f"ep{idx}_{target_obj}_tilt{int(round(plan.tilt_deg))}"
         for k, img in saved_snaps.items():
             cv2.imwrite(str(frames_dir / f"{tag}_{k}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
         if gif_frames:
@@ -551,9 +559,11 @@ def main() -> int:
             "ep": idx,
             "scene_set": set_name,
             "object": target_obj,
-            "tilt_deg": cand.tilt_deg,
-            "cone_src": cand.style,
+            "azimuth_deg": round(math.degrees(az_target), 1),
+            "tilt_deg": plan.tilt_deg,
+            "cone_src": plan.source,
             "cone_ok": n_ok,
+            "cam_up_z": plan.cam_up_z,
             "outcome": outcome,
             "grasp_stage": grasp_stage,
             "max_squeeze_hold_ticks": max_squeeze_hold_ticks,

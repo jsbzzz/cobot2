@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -283,6 +284,9 @@ def _build_switch_panel(stage, sp_cfg: dict[str, Any], floor_mat) -> dict[str, t
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics
 
     base_pos = [float(v) for v in sp_cfg["position_m"]]
+    yaw_deg = float(sp_cfg.get("yaw_deg", 0.0))
+    yaw_rad = math.radians(yaw_deg)
+    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
     hx, hy, hz = [float(v) for v in sp_cfg["housing_size_m"]]
     root_path = "/World/SwitchPanel"
     UsdGeom.Xform.Define(stage, root_path)
@@ -292,6 +296,7 @@ def _build_switch_panel(stage, sp_cfg: dict[str, Any], floor_mat) -> dict[str, t
         "shape": "box",
         "size_m": [hx, hy, hz],
         "position_m": [base_pos[0], base_pos[1], base_pos[2] + hz / 2.0],
+        "yaw_deg": yaw_deg,
         "color_rgb": sp_cfg.get("housing_color_rgb", [0.28, 0.30, 0.35]),
     }
     housing = _define_primitive(stage, housing_path, housing_spec)
@@ -309,11 +314,14 @@ def _build_switch_panel(stage, sp_cfg: dict[str, Any], floor_mat) -> dict[str, t
         jname = btn["joint_name"]
         cname = btn["cap_name"]
         lx, ly, lz = [float(v) for v in btn["local_pos_m"]]
-        wx, wy, wz = base_pos[0] + lx, base_pos[1] + ly, base_pos[2] + lz
+        wx = base_pos[0] + cy * lx - sy * ly
+        wy = base_pos[1] + sy * lx + cy * ly
+        wz = base_pos[2] + lz
 
         cap_path = f"{root_path}/{cname}"
         cap_spec = dict(btn)
         cap_spec["position_m"] = [wx, wy, wz]
+        cap_spec["yaw_deg"] = yaw_deg
         cap = _define_primitive(stage, cap_path, cap_spec)
         UsdPhysics.RigidBodyAPI.Apply(cap.GetPrim())
         UsdPhysics.CollisionAPI.Apply(cap.GetPrim())
