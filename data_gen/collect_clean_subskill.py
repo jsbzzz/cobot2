@@ -467,7 +467,9 @@ def main() -> int:
                     squeeze_ticks = 0
 
             elif phase == "GRASP":
-                rg2_cmd_cur = min(0.8497, max(rg2_cmd_cur + 0.055, rg2_act + args.sqz_bias_rad))
+                # Monotonic close + bounded active squeeze (`+sqz_bias_rad` ahead of actual, never drops)
+                rg2_target = min(0.8497, rg2_act + args.sqz_bias_rad)
+                rg2_cmd_cur = min(0.8497, max(rg2_cmd_cur, min(rg2_cmd_cur + 0.055, rg2_target)))
                 act7 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, rg2_cmd_cur], dtype=np.float64)
                 if (rg2_cmd_cur - rg2_act) >= 0.025 and fn >= 2.5:
                     squeeze_ticks += 1
@@ -490,7 +492,8 @@ def main() -> int:
                 dist_r = float(np.linalg.norm(err_r))
                 dp = err_p * min(1.0, 0.0032 / max(1e-9, dist_p))
                 dr = err_r * min(1.0, 0.05 / max(1e-9, dist_r))
-                rg2_cmd_cur = min(0.8497, rg2_act + args.sqz_bias_rad)
+                # Keep monotonic squeeze during LIFT (never unwind GRASP command on contact bounce)
+                rg2_cmd_cur = min(0.8497, max(rg2_cmd_cur, rg2_act + args.sqz_bias_rad))
                 act7 = np.concatenate([dp, dr, [rg2_cmd_cur]])
                 follow_err_mm = abs(lift_mm - tcp_lift_mm)
                 if lift_mm >= 70.0 and follow_err_mm <= 35.0 and obj_tilt <= 30.0:
