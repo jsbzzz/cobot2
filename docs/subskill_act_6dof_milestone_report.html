@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>cobot2_isaac — 6-DoF Sub-skill ACT 마일스톤 보고서</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --card2: #162033; --line: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --p: #a78bfa; --a: #38bdf8; --m: #34d399; --s: #fbbf24; --b: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 20px 64px; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 18px; margin-bottom: 22px; }
+  h1 { margin: 0 0 6px; font-size: 1.65rem; letter-spacing: -0.02em; }
+  h2 { margin: 28px 0 12px; font-size: 1.2rem; color: #f8fafc; border-left: 4px solid var(--accent); padding-left: 10px; }
+  .meta { color: var(--muted); font-size: 0.9rem; display: flex; flex-wrap: wrap; gap: 14px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 18px 0 22px; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .kpi .label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi .val { font-size: 1.45rem; font-weight: 700; margin-top: 4px; color: #f8fafc; }
+  .kpi .sub { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin: 18px 0; padding: 12px; background: var(--card2); border: 1px solid var(--line); border-radius: 12px; }
+  .group { display: flex; flex-wrap: wrap; gap: 6px; }
+  button { background: var(--card); color: var(--text); border: 1px solid var(--line); padding: 6px 12px; border-radius: 999px; cursor: pointer; font-size: 0.84rem; transition: 0.15s; }
+  button:hover { border-color: var(--accent); }
+  button.active { background: var(--accent); color: #0b1120; border-color: var(--accent); font-weight: 600; }
+  .chart-card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 12px; overflow: hidden; font-size: 0.87rem; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  th { background: #0b1324; color: #cbd5e1; font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap; }
+  .d-param { background: rgba(167,139,250,0.18); color: var(--p); border: 1px solid rgba(167,139,250,0.4); }
+  .d-arch  { background: rgba(56,189,248,0.18);  color: var(--a); border: 1px solid rgba(56,189,248,0.4); }
+  .d-met   { background: rgba(52,211,153,0.18);  color: var(--m); border: 1px solid rgba(52,211,153,0.4); }
+  .d-strat { background: rgba(251,191,36,0.18);  color: var(--s); border: 1px solid rgba(251,191,36,0.4); }
+  .d-bug   { background: rgba(248,113,113,0.18); color: var(--b); border: 1px solid rgba(248,113,113,0.4); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card .top { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-bottom: 6px; }
+  .card h3 { margin: 0 0 6px; font-size: 0.98rem; color: #f8fafc; }
+  .card p { margin: 4px 0; font-size: 0.85rem; color: #cbd5e1; }
+  .card .ev { margin-top: 8px; font-size: 0.78rem; color: var(--muted); border-top: 1px dashed var(--line); padding-top: 6px; }
+  code { background: #0b1324; padding: 1px 5px; border-radius: 4px; font-size: 0.82em; color: #7dd3fc; }
+  a { color: #7dd3fc; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .stage-tag { font-size: 0.74rem; color: var(--muted); font-family: ui-monospace, monospace; }
+  .detail-only { display: block; }
+  body.mode-summary .detail-only { display: none; }
+  .hidden { display: none !important; }
+  .plan-box { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--m); border-radius: 10px; padding: 14px 18px; }
+  .plan-box li { margin: 6px 0; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>6-DoF Sub-skill (<code>DESCEND → GRASP → LIFT</code>) ACT 마일스톤 보고서</h1>
+    <div class="meta">
+      <span>브랜치: <code>feat/isaac-sim</code> (<code>591929f</code>)</span>
+      <span>보호 경로 diff (<code>upstream/main</code>): <code>0</code>줄</span>
+      <span>검증 환경: RTX 5070 12GB · Isaac Sim · <code>ROS_DOMAIN_ID=127</code></span>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><div class="label">최종 다양화 평가 (v9_unified)</div><div class="val">8 / 9 (88.9%)</div><div class="sub">학습 5종 8/8 (100%) · 충돌 0/9</div></div>
+    <div class="kpi"><div class="label">GRASP_SECURED (v9_unified)</div><div class="val">9 / 9 (100%)</div><div class="sub">v8_diverse 7/9 → 9/9</div></div>
+    <div class="kpi"><div class="label">학습 손실 (ACT c40, 10k)</div><div class="val">0.333 → 0.155</div><div class="sub">L1 0.293 → 0.116 (tcp_local 0.142)</div></div>
+    <div class="kpi"><div class="label">J1 제로샷 일반화 폭</div><div class="val">−29° ~ +99°</div><div class="sub">128° span (정면 31.4° 학습만)</div></div>
+  </section>
+
+  <h2>1. 폐루프 평가 성공률 진행 추이</h2>
+  <div class="chart-card">
+    <svg viewBox="0 0 880 265" width="100%" height="265" role="img" aria-label="Evaluation progression chart">
+      <line x1="60" y1="210" x2="850" y2="210" stroke="#475569" stroke-width="1"/>
+      <line x1="60" y1="160" x2="850" y2="160" stroke="#334155" stroke-dasharray="3,4"/>
+      <line x1="60" y1="110" x2="850" y2="110" stroke="#334155" stroke-dasharray="3,4"/>
+      <line x1="60" y1="60" x2="850" y2="60" stroke="#334155" stroke-dasharray="3,4"/>
+      <line x1="60" y1="30" x2="850" y2="30" stroke="#334155" stroke-dasharray="3,4"/>
+      <text x="50" y="214" fill="#94a3b8" font-size="11" text-anchor="end">0%</text>
+      <text x="50" y="164" fill="#94a3b8" font-size="11" text-anchor="end">28%</text>
+      <text x="50" y="114" fill="#94a3b8" font-size="11" text-anchor="end">55%</text>
+      <text x="50" y="64" fill="#94a3b8" font-size="11" text-anchor="end">83%</text>
+      <text x="50" y="34" fill="#94a3b8" font-size="11" text-anchor="end">100%</text>
+      <!-- Bars: y = 210 - pct*1.8 -->
+      <!-- B-1 v5: S=75, L=25 -->
+      <rect x="85" y="75" width="28" height="135" fill="#1e40af" opacity="0.75" rx="4"/>
+      <rect x="116" y="165" width="28" height="45" fill="#34d399" rx="4"/>
+      <text x="114" y="228" fill="#cbd5e1" font-size="11" text-anchor="middle">B-1 v5</text>
+      <text x="130" y="159" fill="#34d399" font-size="10" text-anchor="middle">25%</text>
+      <!-- v6b: S=75, L=25 -->
+      <rect x="180" y="75" width="28" height="135" fill="#1e40af" opacity="0.75" rx="4"/>
+      <rect x="211" y="165" width="28" height="45" fill="#34d399" rx="4"/>
+      <text x="209" y="228" fill="#cbd5e1" font-size="11" text-anchor="middle">v6b</text>
+      <text x="225" y="159" fill="#34d399" font-size="10" text-anchor="middle">25%</text>
+      <!-- v7 mono: S=100, L=50 -->
+      <rect x="275" y="30" width="28" height="180" fill="#1e40af" opacity="0.75" rx="4"/>
+      <rect x="306" y="120" width="28" height="90" fill="#34d399" rx="4"/>
+      <text x="304" y="228" fill="#cbd5e1" font-size="11" text-anchor="middle">v7 mono</text>
+      <text x="320" y="114" fill="#34d399" font-size="10" text-anchor="middle">50%</text>
+      <!-- v8 tcp_local: S=100, L=75 -->
+      <rect x="370" y="30" width="28" height="180" fill="#1e40af" opacity="0.75" rx="4"/>
+      <rect x="401" y="75" width="28" height="135" fill="#34d399" rx="4"/>
+      <text x="399" y="228" fill="#cbd5e1" font-size="11" text-anchor="middle">v8 tcp_loc</text>
+      <text x="415" y="69" fill="#34d399" font-size="10" text-anchor="middle">75%</text>
+      <!-- v8_diverse (9): S=77.8, L=33.3 -->
+      <rect x="485" y="70" width="28" height="140" fill="#1e40af" opacity="0.75" rx="4"/>
+      <rect x="516" y="150" width="28" height="60" fill="#fbbf24" rx="4"/>
+      <text x="514" y="228" fill="#cbd5e1" font-size="11" text-anchor="middle">v8_div(9)</text>
+      <text x="530" y="144" fill="#fbbf24" font-size="10" text-anchor="middle">33.3%</text>
+      <!-- v9_unified (9): S=100, L=88.9 -->
+      <rect x="590" y="30" width="28" height="180" fill="#1e40af" opacity="0.75" rx="4"/>
+      <rect x="621" y="50" width="28" height="160" fill="#34d399" rx="4"/>
+      <text x="619" y="228" fill="#cbd5e1" font-size="11" text-anchor="middle" font-weight="700">v9_uni(9)</text>
+      <text x="635" y="44" fill="#34d399" font-size="10" text-anchor="middle" font-weight="700">88.9%</text>
+      <!-- rotated smoke (4): S=100, L=50 -->
+      <rect x="710" y="30" width="28" height="180" fill="#1e40af" opacity="0.75" rx="4"/>
+      <rect x="741" y="120" width="28" height="90" fill="#38bdf8" rx="4"/>
+      <text x="739" y="228" fill="#cbd5e1" font-size="11" text-anchor="middle">az±(4 OOD)</text>
+      <text x="755" y="114" fill="#38bdf8" font-size="10" text-anchor="middle">50%</text>
+      <!-- Legend -->
+      <rect x="60" y="244" width="12" height="10" fill="#1e40af" opacity="0.75" rx="2"/>
+      <text x="77" y="253" fill="#cbd5e1" font-size="11">GRASP_SECURED</text>
+      <rect x="195" y="244" width="12" height="10" fill="#34d399" rx="2"/>
+      <text x="212" y="253" fill="#cbd5e1" font-size="11">LIFT_SUCCEEDED (동일 조건)</text>
+      <rect x="385" y="244" width="12" height="10" fill="#fbbf24" rx="2"/>
+      <text x="402" y="253" fill="#cbd5e1" font-size="11">구버전 샘플러 (불량 진입 포함)</text>
+      <rect x="595" y="244" width="12" height="10" fill="#38bdf8" rx="2"/>
+      <text x="612" y="253" fill="#cbd5e1" font-size="11">회전 씬 제로샷 (J1 미학습)</text>
+    </svg>
+  </div>
+
+  <div class="toolbar">
+    <div class="group" id="domainFilters">
+      <button class="active" data-domain="all">전체 (26)</button>
+      <button data-domain="param">① 파라미터 조정</button>
+      <button data-domain="arch">② 구조·환경 조정</button>
+      <button data-domain="met">③ 지표·상태 조정</button>
+      <button data-domain="strat">④ 진행 방식·방향</button>
+      <button data-domain="bug">⑤ 버그 수정</button>
+    </div>
+    <div class="group" id="viewMode">
+      <button class="active" data-mode="detail">상세 보기</button>
+      <button data-mode="summary">요약 보기</button>
+    </div>
+  </div>
+
+  <h2>2. 개념 도메인별 단계 정리</h2>
+  <div class="cards" id="itemCards">
+    <!-- ① 파라미터 -->
+    <div class="card" data-domain="param">
+      <div class="top"><span class="badge d-param">파라미터</span><span class="stage-tag">Stage 1 · 7310d7e</span></div>
+      <h3>RG2 구동력 상향 및 특이점 감쇠</h3>
+      <p><code>rg2_max_force</code>: <code>0.65 → 1.0 N·m</code>(손가락당 <code>~18.2 N</code>), <code>j5≈0°</code> DLS 감쇠 재시도 적용.</p>
+      <p class="detail-only">서랍 위 측면 파지 시 미끄러짐과 손목 특이점 정지를 동시에 완화. <code>verify_drawer_sets_v9 4/4</code> 통과.</p>
+      <div class="ev">근거: <code>sim/run_tabletop_sim.py</code> · <code>7310d7e</code></div>
+    </div>
+    <div class="card" data-domain="param">
+      <div class="top"><span class="badge d-param">파라미터</span><span class="stage-tag">Stage 1 · 49921b6</span></div>
+      <h3><code>target_vec7</code> 오프라인 노이즈 주입</h3>
+      <p>에피소드 고정 바이어스(<code>12 mm / 6°</code>) + 소형 스텝 지터(<code>1.5 mm / 0.8°</code>).</p>
+      <p class="detail-only">1회 수집만으로 <code>no_vec / bias_only / bias_jitter</code> 3종 비교 datasets 생성.</p>
+      <div class="ev">근거: <code>data_gen/target_vec.py</code> · <code>runs/b1_ab_datasets/</code></div>
+    </div>
+    <div class="card" data-domain="param">
+      <div class="top"><span class="badge d-param">파라미터</span><span class="stage-tag">Stage 1 · v4/v5</span></div>
+      <h3>ACT 청크 크기 및 스텝 확장</h3>
+      <p><code>chunk_size / n_action_steps</code>: <code>20 → 40</code>, <code>10,000 steps</code>, <code>batch_size=16</code>, <code>bf16</code>.</p>
+      <p class="detail-only"><code>DESCEND→GRASP→LIFT</code> 구간 전이 연속성 확보 (RTX 5070 <code>~5m 40s</code>).</p>
+      <div class="ev">근거: <code>training/train_act.sh</code></div>
+    </div>
+    <div class="card" data-domain="param">
+      <div class="top"><span class="badge d-param">파라미터</span><span class="stage-tag">Stage 1/4 · 3a94dd5</span></div>
+      <h3>시뮬 RG2 위치 PD 압착 오프셋</h3>
+      <p><code>+0.00 → +0.16 → +0.18 rad</code> (접촉 후 단조 고정).</p>
+      <p class="detail-only">실기 OnRobot 힘 제어와 달리 위치 PD 드라이브는 오차 <code>0</code>일 때 토크 <code>0 N</code>이 발생하므로 입력 측 대리 보정 적용.</p>
+      <div class="ev">근거: <code>data_gen/collect_clean_subskill.py</code> · <code>3a94dd5</code></div>
+    </div>
+    <div class="card" data-domain="param">
+      <div class="top"><span class="badge d-param">파라미터</span><span class="stage-tag">Stage 2 · d4c1d16</span></div>
+      <h3>페이즈별 정체 방지 상한 완화</h3>
+      <p>단일 <code>210f</code> → <code>DESCEND 180 / GRASP 60 / LIFT 120</code>.</p>
+      <p class="detail-only">느린 정상 궤적의 조기 절단을 방지하고 무한 루프 방지 안전 상한 역할만 수행.</p>
+      <div class="ev">근거: <code>runs/clean_teacher_v2_balanced/manifest.json</code></div>
+    </div>
+    <div class="card" data-domain="param">
+      <div class="top"><span class="badge d-param">파라미터</span><span class="stage-tag">Stage 6 · 591929f</span></div>
+      <h3>경량 물체 <code>GRASP_SECURED</code> 문턱</h3>
+      <p><code>fn >= 2.5 N</code> → <code>fn >= 1.2 N or lift_mm >= 15.0 mm</code>.</p>
+      <p class="detail-only"><code>0.18 kg</code> 경량 박스(<code>1.8 N</code>)에서 리프트 기준 스냅샷이 지연되던 문제解消.</p>
+      <div class="ev">근거: <code>eval/eval_subskill_delta_tcp.py</code></div>
+    </div>
+
+    <!-- ② 구조/환경 -->
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 0</span></div>
+      <h3>시뮬·외부 FSM 책임 분리</h3>
+      <p><code>SingleArticulation</code> 런타임 제어 + <code>use_sim_time</code> 동기화 + 외부 복귀 FSM.</p>
+      <p class="detail-only">USD DriveAPI 직접 오염 제거. Stop→Play 리부트 오차 <code>0.18°</code>, 2회 연속 사이클 통과.</p>
+      <div class="ev">근거: <code>sim/run_tabletop_sim.py</code></div>
+    </div>
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 1 · 7310d7e</span></div>
+      <h3>2단 서랍장 & 3개 희소 로테이션 세트</h3>
+      <p>서랍 상면 <code>Z=0.259 m</code> + 동높이 카운터 + 세트당 3~4개 비밀집 배치.</p>
+      <p class="detail-only"><code>top/oblique/side(80~90°)</code> 다각도 파지 가능, 비활성 에셋은 시야 밖 스테이징.</p>
+      <div class="ev">근거: <code>configs/scenes/assistive_room_drawer.yaml</code></div>
+    </div>
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 1</span></div>
+      <h3>실측 캘리브레이션 프로파일 3분리</h3>
+      <p><code>real_cal</code>(기본) / <code>conservative</code> / <code>ideal</code> 프로파일 분리.</p>
+      <p class="detail-only"><code>arm_delay=170ms</code>, <code>ft_std=[0.079,0.049,0.058] N</code>, <code>1280×720 fx=fy=907.92</code> 정합.</p>
+      <div class="ev">근거: <code>runs/phase_a2_real_cal_verify/</code></div>
+    </div>
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 1 · 1727b2b</span></div>
+      <h3>ML ↔ ROS 2 프로세스 격리</h3>
+      <p><code>vla_lab</code> PyTorch 서버 ↔ ROS 2 평가기 루프백 HTTP/JSON.</p>
+      <p class="detail-only">Python 3.11/3.12 및 의존성 충돌 원천 차단, 추론 평균 <code>~4~6 ms</code>.</p>
+      <div class="ev">근거: <code>eval/act_policy_http_server.py</code></div>
+    </div>
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 2 · bfdd163</span></div>
+      <h3>독립 클린 6-DoF 교사 모듈</h3>
+      <p>스윕 오픈 핑거 간섭 검사 + closed-loop 정렬 서보 + 하드 게이트.</p>
+      <p class="detail-only"><code>src/</code> 미수정 상태에서 <code>descF=0.39~0.92 N</code>, <code>descD=0.00~0.10 mm</code> 확보.</p>
+      <div class="ev">근거: <code>data_gen/clean_6dof_teacher.py</code></div>
+    </div>
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 5 · 4c8bacb</span></div>
+      <h3><code>delta_tcp_local</code> 입출력 좌표계 통일</h3>
+      <p><code>base_link</code> 월드 변위 → TCP 로컬 변위(<code>R_cur.T @ dp</code>, <code>R_cur.T @ R_nxt</code>).</p>
+      <p class="detail-only"><code>dX std 1.204→0.040</code>(<code>30×</code>), 객체 암기 <code>14×</code> 감소, <code>cracker_box</code> OOD 성공, <code>J1 128°</code> 일반화.</p>
+      <div class="ev">근거: <code>data_gen/action_space.py</code> · <code>runs/clean_v2_datasets/action_frame_before_after.png</code></div>
+    </div>
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 6 · 591929f</span></div>
+      <h3>평가기 통일 & 동적 <code>q_lookout</code></h3>
+      <p>구 <code>pick_cone_6dof_grasp</code> → <code>pick_clean_6dof_plan</code> + <code>q_lookout[0]=atan2(y,x)</code>.</p>
+      <p class="detail-only"><code>v8_diverse 3/9 → v9_unified 8/9 (88.9%)</code>, <code>FORCE_EXCEEDED 4/9 → 0/9</code>.</p>
+      <div class="ev">근거: <code>runs/clean_v2_diverse_eval_v9_unified/summary.json</code></div>
+    </div>
+    <div class="card" data-domain="arch">
+      <div class="top"><span class="badge d-arch">구조·환경</span><span class="stage-tag">Stage 6 · 591929f</span></div>
+      <h3>회전 멀티 씬 프리셋 3종 생성</h3>
+      <p><code>azp45</code>(<code>+45°</code>), <code>azm60</code>(<code>-60°</code>), <code>azp120</code>(<code>+120°</code>) YAML 자동 생성.</p>
+      <p class="detail-only"><code>static_fixtures</code>·<code>switch_panel</code>(버튼 포함)·<code>overview_camera</code> 일괄 회전. <code>mustard_bottle</code> 양방향 성공.</p>
+      <div class="ev">근거: <code>scripts/generate_rotated_scenes.py</code> · <code>runs/multiscene_az_smoke/</code></div>
+    </div>
+
+    <!-- ③ 지표/상태 -->
+    <div class="card" data-domain="met">
+      <div class="top"><span class="badge d-met">지표·상태</span><span class="stage-tag">Stage 1 · 49921b6</span></div>
+      <h3>실기 연산 가능 <code>target_vec7</code></h3>
+      <p>시뮬 GT 중심좌표 제거 → <code>dp_xyz_tcp + app_dir_tcp + est_width_m</code>.</p>
+      <p class="detail-only">실기 <code>GraspTarget</code> 센서 정보만으로 동일 수식 계산 가능.</p>
+      <div class="ev">근거: <code>data_gen/target_vec.py</code></div>
+    </div>
+    <div class="card" data-domain="met">
+      <div class="top"><span class="badge d-met">지표·상태</span><span class="stage-tag">Stage 1 · 39efb18</span></div>
+      <h3>3단계 엄격 파지·리프트 판정</h3>
+      <p><code>CONTACT_ONLY</code> / <code>GRASP_SECURED</code> / <code>LIFT_SUCCEEDED</code> 분리.</p>
+      <p class="detail-only"><code>lift>=70mm</code>, <code>follow_err<=35mm</code>, <code>tilt<=30°</code>, <code>peakF<=50N</code> 동시 충족.</p>
+      <div class="ev">근거: <code>eval/eval_subskill_delta_tcp.py</code></div>
+    </div>
+    <div class="card" data-domain="met">
+      <div class="top"><span class="badge d-met">지표·상태</span><span class="stage-tag">Stage 2 · d4c1d16</span></div>
+      <h3>실측 핸드아이 기반 <code>optical_cam_up_z</code></h3>
+      <p>임의 <code>|j4|</code>/<code>|j6|</code> 컷 폐기 → <code>cam_up_z >= 0.15</code>(<code>tilt>=25°</code>) 강제.</p>
+      <p class="detail-only">측면/경사 파지 전원 <code>cam_up_z = +0.629 ~ +0.985</code> 정방향 유지.</p>
+      <div class="ev">근거: <code>data_gen/clean_6dof_teacher.py</code></div>
+    </div>
+    <div class="card" data-domain="met">
+      <div class="top"><span class="badge d-met">지표·상태</span><span class="stage-tag">Stage 2 · d4c1d16</span></div>
+      <h3>3단 분류 (<code>accepted / review / rejected</code>)</h3>
+      <p>경계 케이스를 즉시 폐기하지 않고 <code>review_candidates/</code>에 GIF·<code>.npz</code> 보존.</p>
+      <p class="detail-only">덕분에 <code>tcp_z_pre</code> 버그로 오분류된 22건 전량 회수 및 재검증 성공.</p>
+      <div class="ev">근거: <code>runs/clean_teacher_v2_balanced/</code></div>
+    </div>
+    <div class="card" data-domain="met">
+      <div class="top"><span class="badge d-met">지표·상태</span><span class="stage-tag">Stage 3</span></div>
+      <h3><code>LIFT</code> 정지 꼬리 정돈</h3>
+      <p><code>last_moving + 2틱</code> 이후 호버 프레임 절단: <code>5,013 → 3,229</code>(<code>-35.6%</code>).</p>
+      <p class="detail-only">에피소드 후반 <code>Δ≈0</code> 정지 함정 제거.</p>
+      <div class="ev">근거: <code>runs/clean_v2_datasets/npz_bias_jitter_trimmed/</code></div>
+    </div>
+    <div class="card" data-domain="met">
+      <div class="top"><span class="badge d-met">지표·상태</span><span class="stage-tag">Stage 6 · 591929f</span></div>
+      <h3><code>traj.csv</code> 26컬럼 3D 진단 로그</h3>
+      <p><code>tcp_xyz</code>, <code>target_xyz</code>, <code>obj_dist_mm</code>, <code>act_dxyz_mm</code>, <code>j1_deg</code> 추가.</p>
+      <p class="detail-only">단일 PNG 추측을 배제하고 전 틱 3D 수치로 실패 원인 확정.</p>
+      <div class="ev">근거: <code>runs/clean_v2_diverse_eval_v9_unified/*_traj.csv</code></div>
+    </div>
+
+    <!-- ④ 진행 방식/방향 -->
+    <div class="card" data-domain="strat">
+      <div class="top"><span class="badge d-strat">진행 방식</span><span class="stage-tag">Stage 0~1</span></div>
+      <h3>계층형 원자 서브스킬 & 외력 제외</h3>
+      <p>3~8초 원자 동작 우선 학습, 1차 비접촉 파지 IL에서 F/T 노이즈 입력 제외.</p>
+      <p class="detail-only">Long-Horizon E2E 신용 할당 붕괴 및 비공식 VLM 선행 의존 차단.</p>
+      <div class="ev">근거: <code>docs/dl_rl_execution_plan.md</code> · <code>docs/dataset_and_model_ab_options.md</code></div>
+    </div>
+    <div class="card" data-domain="strat">
+      <div class="top"><span class="badge d-strat">진행 방식</span><span class="stage-tag">Stage 2~6</span></div>
+      <h3>비품질 휴리스틱 배제 & 오프라인 1변수 A/B</h3>
+      <p>객체명 하드코딩·<code>align_cam</code> 편향·임의 <code>±55°</code> 컷 제거, 1회 수집 재인코딩 비교.</p>
+      <p class="detail-only"><code>mono</code>(<code>v6b→v7</code>) · <code>tcp_local</code>(<code>v7→v8</code>) · 샘플러 통일(<code>v8_div→v9_uni</code>) 각각 인과 검증.</p>
+      <div class="ev">근거: <code>d4c1d16</code> · <code>3a94dd5</code> · <code>4c8bacb</code> · <code>591929f</code></div>
+    </div>
+    <div class="card" data-domain="strat">
+      <div class="top"><span class="badge d-strat">진행 방식</span><span class="stage-tag">Next Milestone</span></div>
+      <h3>알고리즘 기반 IL 기준선 먼저 마무리</h3>
+      <p><code>Contact-GraspNet</code>·<code>Residual RL</code> 전환 전, 현재 IL 파이프라인을 멀티 씬 기준선으로 확정.</p>
+      <p class="detail-only">후속 연구 트랙과 동일 평가 지표·동일 씬에서 정량 비교 가능한 기준 확보.</p>
+      <div class="ev">근거: 섹션 4 로드맵 참조</div>
+    </div>
+
+    <!-- ⑤ 버그 수정 -->
+    <div class="card" data-domain="bug">
+      <div class="top"><span class="badge d-bug">버그 수정</span><span class="stage-tag">d0f60a6</span></div>
+      <h3><code>lerobot 0.6.2</code> <code>ENV</code> 정규화 누락</h3>
+      <p>기본 <code>normalization_mapping</code>에서 <code>ENV</code>가 빠져 <code>target_vec7</code>이 무시됨(<code>0.002 mm</code>).</p>
+      <p class="detail-only"><code>"ENV":"MEAN_STD"</code> 기본 추가로 입력 반응 <code>641~699×</code> 복원.</p>
+      <div class="ev">근거: <code>training/train_act.sh</code></div>
+    </div>
+    <div class="card" data-domain="bug">
+      <div class="top"><span class="badge d-bug">버그 수정</span><span class="stage-tag">d4c1d16 · ce49846</span></div>
+      <h3><code>tcp_z_pre</code> 기준점 오설정 (수집·평가)</h3>
+      <p>하강 전 기준 Z로 <code>follow_err</code> 계산 → 정상 리프트 22건 및 <code>v6 EP0</code>(<code>399.7 mm</code>) 오분류.</p>
+      <p class="detail-only"><code>LIFT</code> 시작 / <code>GRASP_SECURED</code> 시점 스냅샷으로 수정 (<code>err 40.9~133.5 → 0.2~11.9 mm</code>).</p>
+      <div class="ev">근거: <code>collect_clean_subskill.py</code> · <code>eval_subskill_delta_tcp.py</code></div>
+    </div>
+    <div class="card" data-domain="bug">
+      <div class="top"><span class="badge d-bug">버그 수정</span><span class="stage-tag">3a94dd5</span></div>
+      <h3><code>LIFT</code> 첫 틱 역방향 재개방 (<code>350→0</code>)</h3>
+      <p><code>max(rg2_cmd_cur, ...)</code> 누락으로 <code>30/30</code>건 전부가 <code>0.79 → 0.14 rad</code>로 풀림.</p>
+      <p class="detail-only">단조 제한 압착으로 수정 → <code>v7</code> <code>GRASP_SECURED 4/4</code>, <code>EP2</code> 해결.</p>
+      <div class="ev">근거: <code>runs/clean_v2_datasets/rg2_mono_before_after.png</code></div>
+    </div>
+  </div>
+
+  <h2>3. 주요 산출물 인덱스 (<code>runs/</code>, Git 미추적)</h2>
+  <table>
+    <thead><tr><th>구분</th><th>경로</th><th>핵심 결과</th></tr></thead>
+    <tbody>
+      <tr><td>단조 압착 전/후</td><td><a href="../runs/clean_v2_datasets/rg2_mono_before_after.png"><code>runs/clean_v2_datasets/rg2_mono_before_after.png</code></a></td><td><code>rg2_cmd</code> 역방향 재개방 <code>350 → 0</code>회</td></tr>
+      <tr><td>행동 좌표계 전/후</td><td><a href="../runs/clean_v2_datasets/action_frame_before_after.png"><code>runs/clean_v2_datasets/action_frame_before_after.png</code></a></td><td><code>DESCEND dX std 1.204 → 0.040 mm/step</code></td></tr>
+      <tr><td><code>v7</code> vs <code>v8</code></td><td><a href="../runs/clean_v2_closed_loop_eval_v8/summary.json"><code>runs/clean_v2_closed_loop_eval_v8/summary.json</code></a></td><td><code>2/4 → 3/4</code> (OOD <code>cracker_box 80.9 mm</code>)</td></tr>
+      <tr><td><code>v9_unified</code></td><td><a href="../runs/clean_v2_diverse_eval_v9_unified/summary.json"><code>runs/clean_v2_diverse_eval_v9_unified/summary.json</code></a></td><td><code>8/9 (88.9%)</code>, <code>FORCE_EXCEEDED 0/9</code></td></tr>
+      <tr><td>회전 씬 스모크</td><td><a href="../runs/multiscene_az_smoke/azp45/frames/ep0_mustard_bottle_tilt81_end.png"><code>runs/multiscene_az_smoke/</code></a></td><td><code>azp45(+65°)</code>·<code>azm60(-40°)</code> <code>LIFT_SUCCEEDED</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2>4. 다음 단계: 알고리즘 기반 IL 기준선 마무리 계획</h2>
+  <div class="plan-box">
+    <ol>
+      <li><strong>멀티 씬 6종 균형 확장 수집 (<code>60~90 ep</code>)</strong>: <code>0° / +45° / -60° / +120°</code> 4개 씬, 동적 <code>q_lookout[0] = atan2(y, x)</code>, <code>cracker_box</code> 폭 여유 기반 <code>closing_yaw_jitter_deg</code> 적응 축소, <code>delta_tcp_local</code> + 단조 압착 + <code>tcp_z_lift_start</code> 적용.</li>
+      <li><strong>종료 상태(<code>done</code>) &amp; <code>real_cal</code> 노이즈 A/B</strong>: 과다 리프트/실패 재시도 방지를 위한 <code>done</code> 출력 실험 및 실측 <code>σ≈5.3 mm</code> 노이즈 내성 검증.</li>
+      <li><strong>고정 벤치마크 확정</strong>: 4개 씬 × 6종 다중 시드(<code>16~24</code>케이스) 기준선 리포트 확정 후 <code>Residual RL</code> · <code>Contact-GraspNet</code> 트랙과 동일 지표 비교.</li>
+    </ol>
+  </div>
+</div>
+
+<script>
+(function(){
+  const filterBtns = document.querySelectorAll('#domainFilters button');
+  const modeBtns = document.querySelectorAll('#viewMode button');
+  const cards = document.querySelectorAll('#itemCards .card');
+
+  filterBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      filterBtns.forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const d = btn.dataset.domain;
+      cards.forEach(c => {
+        c.classList.toggle('hidden', d !== 'all' && c.dataset.domain !== d);
+      });
+    });
+  });
+
+  modeBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      modeBtns.forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.body.classList.toggle('mode-summary', btn.dataset.mode === 'summary');
+    });
+  });
+})();
+</script>
+</body>
+</html>
