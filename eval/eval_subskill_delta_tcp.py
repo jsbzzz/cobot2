@@ -34,6 +34,7 @@ from std_msgs.msg import Float64, Float64MultiArray, String
 import yaml
 
 from data_gen.action_space import rotmat_to_zyz_rad
+from data_gen.clean_6dof_teacher import optical_cam_up_z
 from data_gen.delta_tcp_safety import DeltaTcpSafetyWrapper, ServoSafetyConfig
 from data_gen.grasp_expert_6dof import (
     ConeSampleConfig,
@@ -350,7 +351,8 @@ def main() -> int:
 
         R_base = Rotation.from_quat(list(cand.quat_xyzw)).as_matrix()
         anchor_m = np.array([cand.pos_base_m[0], cand.pos_base_m[1], cand.grasp_z_m], dtype=np.float64)
-        # Try both RG2 180-deg symmetric branches and pick minimal |Δj6| vs lookout (no wrist flip/wrap)
+        # Try both RG2 180-deg symmetric branches; enforce upright camera for oblique/side grasps
+        # (`tilt >= 25 deg`) and minimal |Δj6| near vertical (matching `clean_6dof_teacher.py`).
         best_branch = None
         for flip_mat in (np.eye(3, dtype=np.float64), np.diag([-1.0, -1.0, 1.0])):
             Rg_try = R_base @ flip_mat
@@ -360,14 +362,16 @@ def main() -> int:
             q_try, pe_try, re_try, ok_try = kin.ik_tcp(pre_try, Rt_try, q_lookout, pos_tol_m=0.004, rot_tol_rad=0.04)
             if ok_try:
                 j6_cost = abs(float(q_try[5] - q_lookout[5]))
-                if best_branch is None or j6_cost < best_branch[0]:
-                    best_branch = (j6_cost, Rg_try, app_try, q_try, pe_try, re_try)
+                cam_up = optical_cam_up_z(Rt_try)
+                key = -cam_up if cand.tilt_deg >= 25.0 else j6_cost
+                if best_branch is None or key < best_branch[0]:
+                    best_branch = (key, cam_up, j6_cost, Rg_try, app_try, q_try, pe_try, re_try)
         if best_branch is None:
             print(f"[EP {idx}] PRE_GRASP_IK_FAIL (both RG2 180-deg branches)", flush=True)
             continue
-        _j6_cost, R_grasp, app_ax, q_pre, pe, re_rad = best_branch
+        _key, cam_up_sel, _j6_cost, R_grasp, app_ax, q_pre, pe, re_rad = best_branch
         cand_quat_upright = tuple(Rotation.from_matrix(R_grasp).as_quat().tolist())
-        print(f"[EP {idx}] branch j6={math.degrees(float(q_pre[5])):.1f}deg (|dj6|={math.degrees(_j6_cost):.1f}deg)", flush=True)
+        print(f"[EP {idx}] branch j6={math.degrees(float(q_pre[5])):.1f}deg (|dj6|={math.degrees(_j6_cost):.1f}deg) cam_up_z={cam_up_sel:+.3f}", flush=True)
 
         pre_open_mm = min(100.0, cand.width_m * 1000.0 + 26.0)
         q_open_pre = _rg2_width_to_q_rad(pre_open_mm)
@@ -378,7 +382,7 @@ def main() -> int:
 
         obj_z_start = float(node.object_poses[target_obj][2])
         obj_quat_start = list(node.object_states[target_obj]["quat_xyzw"])
-        tcp_z_start = float(kin.fk_tcp(q_pre)[2, 3])
+        tcp_z_lift_ref: Optional[float] = None
         max_lift_mm = 0.0
         peak_force_n = 0.0
         outcome = "MAX_STEPS"
@@ -440,7 +444,7 @@ def main() -> int:
             lift_mm = (cur_obj_z - obj_z_start) * 1000.0
             max_lift_mm = max(max_lift_mm, lift_mm)
             cur_tcp_p = kin.fk_tcp(q_act)[:3, 3]
-            tcp_lift_mm = (float(cur_tcp_p[2]) - tcp_z_start) * 1000.0
+            tcp_lift_mm = (float(cur_tcp_p[2]) - tcp_z_lift_ref) * 1000.0 if tcp_z_lift_ref is not None else 0.0
             obj_tcp_xy_err_mm = math.dist(cur_obj_p[:2], cur_tcp_p[:2]) * 1000.0
             obj_tilt_deg = 0.0
             cur_q_obj = (node.object_states.get(target_obj) or {}).get("quat_xyzw")
@@ -456,6 +460,8 @@ def main() -> int:
                 squeeze_hold_ticks += 1
                 max_squeeze_hold_ticks = max(max_squeeze_hold_ticks, squeeze_hold_ticks)
                 if squeeze_hold_ticks >= 8 and fn >= 2.5:
+                    if not grasp_secured_ever:
+                        tcp_z_lift_ref = float(cur_tcp_p[2])
                     grasp_secured_ever = True
                     grasp_stage = "GRASP_SECURED"
             else:
