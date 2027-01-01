@@ -31,7 +31,7 @@ from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Float64, Float64MultiArray, String
 import yaml
 
-from data_gen.action_space import DELTA_TCP_NAMES, compute_actions, rotmat_to_rotvec, rotmat_to_zyz_rad
+from data_gen.action_space import action_names_for, compute_actions, rotmat_to_rotvec, rotmat_to_zyz_rad
 from data_gen.clean_6dof_teacher import (
     CleanDemoThresholds,
     CleanTeacherConfig,
@@ -245,7 +245,7 @@ def _max_other_disp_m(before: dict[str, dict[str, list[float]]], after: dict[str
         if k == target:
             continue
         pb = sb.get("pos_m", [])
-        if len(pb) < 3 or float(pb[0]) > 1.2 or float(pb[0]) < 0.0:
+        if len(pb) < 3 or math.hypot(float(pb[0]), float(pb[1])) > 1.2:
             continue
         sa = after.get(k)
         if not sa or len(sa.get("pos_m", [])) < 3:
@@ -270,6 +270,7 @@ def main() -> int:
     parser.add_argument("--grasp-max-ticks", type=int, default=60, help="Anti-hang safety ceiling for GRASP")
     parser.add_argument("--lift-max-ticks", type=int, default=120, help="Anti-hang safety ceiling for LIFT")
     parser.add_argument("--seed", type=int, default=101)
+    parser.add_argument("--action-space", choices=("delta_tcp", "delta_tcp_local"), default="delta_tcp_local")
     parser.add_argument("--randomize-dr", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
@@ -322,9 +323,13 @@ def main() -> int:
         target_obj = set_objs[(attempts // len(set_names)) % len(set_objs)]
         entry = set_dict[target_obj]
         sup_z = drawer_top_z_m if str(entry.get("support", "table")) == "drawer" else floor_z_m
+        tx0, ty0 = float(entry["xy_m"][0]), float(entry["xy_m"][1])
+        az_target = math.atan2(ty0, tx0)
+        q_lookout_ep = np.array([az_target, math.radians(-5.0), math.radians(80.0), 0.0, math.radians(105.0), 0.0])
+        cam_pos_ep = tuple((kin.fk_tcp(q_lookout_ep)[:3, 3] + np.array([-0.04, 0.0, 0.08])).tolist())
         attempts += 1
 
-        node.move_j_smooth(q_lookout, _rg2_width_to_q_rad(100.0), duration_s=1.3)
+        node.move_j_smooth(q_lookout_ep, _rg2_width_to_q_rad(100.0), duration_s=1.3)
         if not node.reset_scene(_build_set_reset_payload(rng, set_dict, all_objs, floor_z_m, drawer_top_z_m, args.randomize_dr)):
             print(f"[ATT {attempts}] RESET_TIMEOUT", flush=True)
             continue
@@ -339,7 +344,7 @@ def main() -> int:
             if oname == target_obj:
                 continue
             op = ost["pos_m"]
-            if float(op[0]) > 1.2 or float(op[0]) < 0.0:
+            if math.hypot(float(op[0]), float(op[1])) > 1.2:
                 continue
             orad = 0.045
             if oname in OBJECT_GEOM_SPECS:
@@ -352,8 +357,8 @@ def main() -> int:
             st0["pos_m"],
             st0["quat_xyzw"],
             kin=kin,
-            q_lookout_rad=q_lookout,
-            cam_pos_m=cam_pos,
+            q_lookout_rad=q_lookout_ep,
+            cam_pos_m=cam_pos_ep,
             neighbor_obstacles=neighbors,
             floor_z_m=floor_z_m,
             support_z_m=sup_z,
@@ -552,10 +557,13 @@ def main() -> int:
         if verdict in ("ACCEPTED", "REVIEW") and len(state_buf) >= 10:
             state_arr = np.stack(state_buf, axis=0).astype(np.float32)
             tcp_arr = np.stack(tcp_buf, axis=0).astype(np.float32)
-            act_arr = compute_actions(state_arr, tcp_arr, action_space="delta_tcp")
+            act_arr = compute_actions(state_arr, tcp_arr, action_space=args.action_space)
             if len(rg2_cmd_buf) < len(state_arr):
                 rg2_cmd_buf.extend([float(rg2_cmd_cur)] * (len(state_arr) - len(rg2_cmd_buf)))
             act_arr[:, 6] = np.asarray(rg2_cmd_buf[: len(state_arr)], dtype=np.float32)
+            done_arr = np.zeros((len(state_arr),), dtype=np.float32)
+            if lift_succeeded and len(done_arr) >= 3:
+                done_arr[-3:] = 1.0
 
             if verdict == "ACCEPTED":
                 target_root = acc_dir
@@ -578,6 +586,7 @@ def main() -> int:
                 target_base_m=np.asarray(plan.anchor_base_m, dtype=np.float32),
                 target_app_dir=np.asarray(plan.R_grasp[:, 2], dtype=np.float32),
                 target_width_m=np.asarray(plan.width_m, dtype=np.float32),
+                done_flag=done_arr,
                 task=np.asarray(f"pick up the {target_obj} cleanly"),
             )
             if gif_frames:
@@ -614,7 +623,8 @@ def main() -> int:
         )
 
     manifest = {
-        "schema": "cobot2_clean_6dof_subskill_v2",
+        "schema": "cobot2_clean_6dof_subskill_v3",
+        "scene_config": str(args.scene_config),
         "fps": float(args.fps),
         "accepted_episodes": saved_acc,
         "review_episodes": saved_rev,
@@ -624,8 +634,9 @@ def main() -> int:
         "max_j6_abs_deg": None if args.max_j6_abs_deg <= 0 else float(args.max_j6_abs_deg),
         "sqz_bias_rad": float(args.sqz_bias_rad),
         "phase_ceilings": {"DESCEND": args.descend_max_ticks, "GRASP": args.grasp_max_ticks, "LIFT": args.lift_max_ticks},
-        "action_space": "delta_tcp",
-        "action_names": list(DELTA_TCP_NAMES),
+        "action_space": args.action_space,
+        "action_names": list(action_names_for(args.action_space)),
+        "has_done_flag": True,
         "thresholds": gate_th.__dict__,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

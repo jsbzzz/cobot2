@@ -310,7 +310,12 @@ def sample_clean_6dof_plans(
             anchor = pos + (spec.rim_radius_mm * 0.001) * radial
             closing_hint = radial
         else:
-            yjit = math.radians(r.uniform(-cfg.closing_yaw_jitter_deg, cfg.closing_yaw_jitter_deg))
+            # Scale closing yaw jitter smoothly when RG2 physical max-open (99 mm) clearance is tight
+            # (pure geometry: prevents side-entry brushing on wide boxes without object-name hardcoding).
+            side_margin_m = max(0.0, 0.099 - eff_width_m) * 0.5
+            jit_scale = min(1.0, side_margin_m / 0.020) ** 2
+            eff_yaw_jit_deg = max(1.5, float(cfg.closing_yaw_jitter_deg) * jit_scale) if side_margin_m < 0.020 else float(cfg.closing_yaw_jitter_deg)
+            yjit = math.radians(r.uniform(-eff_yaw_jit_deg, eff_yaw_jit_deg))
             base_yaw = major_yaw_rad if spec.closing_along_major else (major_yaw_rad + math.pi * 0.5)
             closing_hint = np.array([math.cos(base_yaw + yjit), math.sin(base_yaw + yjit), 0.0], dtype=np.float64)
             anchor = pos.copy()
