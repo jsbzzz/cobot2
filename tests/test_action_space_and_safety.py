@@ -120,6 +120,32 @@ def test_safety_wrapper_clamps_nan_oversize_workspace_rg2_and_resets():
     assert "RG2_RATE_CLAMP" not in res_c2.clamped_flags
 
 
+def test_radial_workspace_allows_rear_and_clamps_ring():
+    """Rear scenes (e.g. azp120 X<0) must pass unclamped; r<0.12 and r>0.78 must clamp."""
+    kin = _make_kin()
+    cfg = ServoSafetyConfig(max_lin_step_m=0.05)
+    wrap = DeltaTcpSafetyWrapper(kin, cfg)
+
+    # Rear-left pose similar to azp120 (J1 = +140 deg -> X < 0, r ~ 0.45 m)
+    q_rear = np.radians([140.0, -5.0, 80.0, 0.0, 105.0, 0.0])
+    T_rear = kin.fk_tcp(q_rear)
+    assert float(T_rear[0, 3]) < -0.10
+    res_rear = wrap.step(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), q_rear, 0.0)
+    assert "WORKSPACE_CLAMP" not in res_rear.clamped_flags
+    assert res_rear.p_target_m[0] == pytest.approx(float(T_rear[0, 3]), abs=1e-5)
+
+    # Legacy Cartesian box rejects the same rear pose
+    wrap_box = DeltaTcpSafetyWrapper(kin, ServoSafetyConfig(use_radial_workspace=False))
+    res_box = wrap_box.step(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), q_rear, 0.0)
+    assert "WORKSPACE_CLAMP" in res_box.clamped_flags
+    assert res_box.p_target_m[0] == pytest.approx(0.12, abs=1e-5)
+
+    # Outer radius clamp (r > 0.78 m)
+    q_far = np.radians([0.0, 35.0, 35.0, 0.0, 40.0, 0.0])
+    res_far = wrap.step(np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), q_far, 0.0)
+    assert math.hypot(float(res_far.p_target_m[0]), float(res_far.p_target_m[1])) <= cfg.workspace_max_radius_m + 1e-6
+
+
 def test_delta_tcp_local_invariant_to_tilt_and_roundtrips():
     """Straight motion along gripper +Z must always encode to `[0, 0, +d, 0, 0, 0]` in TCP frame."""
     for a_deg, b_deg, c_deg in [(0.0, 180.0, 0.0), (25.0, 153.6, -15.0), (-40.0, 120.0, 30.0), (15.0, 95.0, 10.0)]:

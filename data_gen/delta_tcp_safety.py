@@ -42,6 +42,12 @@ class ServoSafetyConfig:
     max_joint_step_rad: float = 0.20    # ~11.5 deg / tick
     workspace_min_m: tuple[float, float, float] = (0.12, -0.65, 0.031)
     workspace_max_m: tuple[float, float, float] = (0.78, 0.65, 0.75)
+    # Base-centered radial workspace envelope (supports full 360-deg azimuth including rear scenes)
+    use_radial_workspace: bool = True
+    workspace_min_radius_m: float = 0.12
+    workspace_max_radius_m: float = 0.78
+    workspace_min_z_m: float = 0.031
+    workspace_max_z_m: float = 0.75
     damping_nominal: float = 0.02
     damping_singular: float = 0.12
     j5_singularity_rad: float = 0.18    # ~10.3 deg: ramp damping smoothly below this
@@ -145,9 +151,26 @@ class DeltaTcpSafetyWrapper:
         else:
             raise ValueError(f"Unsupported action_frame={self.cfg.action_frame!r}; expected 'base' or 'tcp_local'")
 
-        lo = np.asarray(self.cfg.workspace_min_m, dtype=np.float64)
-        hi = np.asarray(self.cfg.workspace_max_m, dtype=np.float64)
-        p_clamped = np.clip(p_des, lo, hi)
+        if self.cfg.use_radial_workspace:
+            p_clamped = p_des.copy()
+            r_xy = math.hypot(float(p_clamped[0]), float(p_clamped[1]))
+            if r_xy < self.cfg.workspace_min_radius_m:
+                if r_xy < 1e-6:
+                    p_clamped[0] = self.cfg.workspace_min_radius_m
+                    p_clamped[1] = 0.0
+                else:
+                    s = self.cfg.workspace_min_radius_m / r_xy
+                    p_clamped[0] *= s
+                    p_clamped[1] *= s
+            elif r_xy > self.cfg.workspace_max_radius_m:
+                s = self.cfg.workspace_max_radius_m / r_xy
+                p_clamped[0] *= s
+                p_clamped[1] *= s
+            p_clamped[2] = float(np.clip(p_clamped[2], self.cfg.workspace_min_z_m, self.cfg.workspace_max_z_m))
+        else:
+            lo = np.asarray(self.cfg.workspace_min_m, dtype=np.float64)
+            hi = np.asarray(self.cfg.workspace_max_m, dtype=np.float64)
+            p_clamped = np.clip(p_des, lo, hi)
         if not np.allclose(p_clamped, p_des, atol=1e-9):
             flags.append("WORKSPACE_CLAMP")
         p_des = p_clamped

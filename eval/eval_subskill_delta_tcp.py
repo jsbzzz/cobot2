@@ -383,7 +383,13 @@ def main() -> int:
         wrapper.reset(q_open_pre)
         q_ref_cmd = q_pre.copy()
 
-        obj_z_start = float(node.object_poses[target_obj][2])
+        obj_start_xyz = np.asarray(node.object_poses[target_obj][:3], dtype=np.float64)
+        other_start_xyz = {
+            k: np.asarray(v[:3], dtype=np.float64)
+            for k, v in node.object_poses.items()
+            if k != target_obj
+        }
+        obj_z_start = float(obj_start_xyz[2])
         obj_quat_start = list(node.object_states[target_obj]["quat_xyzw"])
         tcp_z_lift_ref: Optional[float] = None
         max_lift_mm = 0.0
@@ -407,6 +413,8 @@ def main() -> int:
         traj_rows: list[dict[str, Any]] = []
         gif_frames: list[PILImage.Image] = []
         saved_snaps: dict[str, np.ndarray] = {}
+        first_contact_saved = False
+        secured_saved = False
         t0_ep = time.monotonic()
         lift_hold_ticks = 0
 
@@ -493,23 +501,77 @@ def main() -> int:
                 saved_snaps["end"] = combo
 
             obj_dist_mm = math.dist(cur_obj_p[:3], cur_tcp_p[:3]) * 1000.0
-            traj_rows.append({
+            obj_disp_xy_mm = math.hypot(float(cur_obj_p[0]) - obj_start_xyz[0], float(cur_obj_p[1]) - obj_start_xyz[1]) * 1000.0
+            obj_disp_3d_mm = float(np.linalg.norm(np.asarray(cur_obj_p[:3]) - obj_start_xyz)) * 1000.0
+            other_max_disp_mm = 0.0
+            other_max_name = ""
+            for oname, o0 in other_start_xyz.items():
+                op = node.object_poses.get(oname)
+                if op is None:
+                    continue
+                d_mm = float(np.linalg.norm(np.asarray(op[:3]) - o0)) * 1000.0
+                if d_mm > other_max_disp_mm:
+                    other_max_disp_mm = d_mm
+                    other_max_name = oname
+            follow_err_mm_cur = abs(lift_mm - tcp_lift_mm)
+            if fn >= 1.5 and not first_contact_saved:
+                if step % 2 == 0 or step == 0 or step == args.max_steps - 1:
+                    saved_snaps["first_contact"] = combo
+                else:
+                    w_vis_c = cv2.resize(node.wrist_rgb, (480, 360), interpolation=cv2.INTER_NEAREST)
+                    c_img = np.concatenate([w_vis_c, node.top_rgb.copy()], axis=1)
+                    cv2.putText(
+                        c_img,
+                        f"EP{idx} {target_obj} tilt={plan.tilt_deg:.1f}deg s={step} lift={lift_mm:.1f}mm F={fn:.1f}N rg2={rg2_act:.2f}",
+                        (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 0), 1, cv2.LINE_AA,
+                    )
+                    saved_snaps["first_contact"] = c_img
+                first_contact_saved = True
+            if grasp_stage == "GRASP_SECURED" and not secured_saved:
+                if step % 2 == 0 or step == 0 or step == args.max_steps - 1:
+                    saved_snaps["grasp_secured"] = combo
+                else:
+                    w_vis_c = cv2.resize(node.wrist_rgb, (480, 360), interpolation=cv2.INTER_NEAREST)
+                    c_img = np.concatenate([w_vis_c, node.top_rgb.copy()], axis=1)
+                    cv2.putText(
+                        c_img,
+                        f"EP{idx} {target_obj} tilt={plan.tilt_deg:.1f}deg s={step} lift={lift_mm:.1f}mm F={fn:.1f}N rg2={rg2_act:.2f}",
+                        (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 0), 1, cv2.LINE_AA,
+                    )
+                    saved_snaps["grasp_secured"] = c_img
+                secured_saved = True
+            row: dict[str, Any] = {
                 "step": step,
                 "t_s": round(time.monotonic() - t0_ep, 3),
                 "infer_ms": resp.get("infer_ms", 0.0),
+                "grasp_stage": grasp_stage,
+                "squeeze_hold_ticks": squeeze_hold_ticks,
+                "lift_hold_ticks": lift_hold_ticks,
                 "lift_mm": round(lift_mm, 2),
                 "tcp_lift_mm": round(tcp_lift_mm, 2),
+                "follow_err_mm": round(follow_err_mm_cur, 2),
+                "obj_disp_xy_mm": round(obj_disp_xy_mm, 2),
+                "obj_disp_3d_mm": round(obj_disp_3d_mm, 2),
+                "other_obj_max_disp_mm": round(other_max_disp_mm, 2),
+                "other_obj_max_name": other_max_name,
                 "obj_tilt_deg": round(obj_tilt_deg, 2),
                 "obj_tcp_xy_mm": round(obj_tcp_xy_err_mm, 1),
                 "obj_dist_mm": round(obj_dist_mm, 1),
                 "force_n": round(fn, 2),
+                "fx_n": round(float(node.rt_force[0]), 2),
+                "fy_n": round(float(node.rt_force[1]), 2),
+                "fz_n": round(float(node.rt_force[2]), 2),
                 "rg2_actual_rad": round(rg2_act, 4),
                 "rg2_cmd_rad": round(safe.rg2_cmd_rad, 4),
                 "squeeze_rad": round(squeeze_rad, 4),
                 "act_dx_mm": round(float(act[0]) * 1000.0, 3),
                 "act_dy_mm": round(float(act[1]) * 1000.0, 3),
                 "act_dz_mm": round(float(act[2]) * 1000.0, 3),
+                "act_drx_deg": round(math.degrees(float(act[3])), 3),
+                "act_dry_deg": round(math.degrees(float(act[4])), 3),
+                "act_drz_deg": round(math.degrees(float(act[5])), 3),
                 "act_dpos_mm": round(float(np.linalg.norm(act[:3])) * 1000.0, 3),
+                "act_rg2_raw": round(float(act[6]), 4),
                 "tcp_x_m": round(float(cur_tcp_p[0]), 4),
                 "tcp_y_m": round(float(cur_tcp_p[1]), 4),
                 "tcp_z_m": round(float(cur_tcp_p[2]), 4),
@@ -517,10 +579,19 @@ def main() -> int:
                 "target_y_m": round(float(cur_obj_p[1]), 4),
                 "target_z_m": round(float(cur_obj_p[2]), 4),
                 "j1_deg": round(math.degrees(float(q_act[0])), 2),
+                "j2_deg": round(math.degrees(float(q_act[1])), 2),
+                "j3_deg": round(math.degrees(float(q_act[2])), 2),
+                "j4_deg": round(math.degrees(float(q_act[3])), 2),
+                "j5_deg": round(math.degrees(float(q_act[4])), 2),
+                "j6_deg": round(math.degrees(float(q_act[5])), 2),
                 "manip": round(safe.manipulability, 4),
                 "damping": round(safe.damping_used, 4),
                 "clamped": "|".join(safe.clamped_flags),
-            })
+            }
+            if env_dim == 7 and "env_state" in req:
+                for vi, vv in enumerate(req["env_state"]):
+                    row[f"env_v{vi}"] = round(float(vv), 5)
+            traj_rows.append(row)
 
             if fn > args.safety_max_force_n:
                 outcome = "FORCE_EXCEEDED"
@@ -584,6 +655,12 @@ def main() -> int:
         "results": results,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    try:
+        from eval.build_run_report import build_report
+        report_html = build_report(out_dir, render_plots=True)
+        print(f"[REPORT] {report_html}", flush=True)
+    except Exception as exc:
+        print(f"[WARN] report generation skipped: {exc}", flush=True)
     print(f"\n[DONE] {json.dumps(summary, indent=2)}", flush=True)
     node.destroy_node()
     rclpy.shutdown()

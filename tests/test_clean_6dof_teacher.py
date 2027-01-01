@@ -9,6 +9,7 @@ import numpy as np
 
 from data_gen.clean_6dof_teacher import (
     CleanTeacherConfig,
+    camera_mount_metrics,
     optical_cam_up_z,
     sample_clean_6dof_plans,
     triage_clean_demo,
@@ -55,6 +56,12 @@ def test_clean_plans_enforce_upright_optical_camera_on_side_and_oblique():
             if p.tilt_deg >= 25.0:
                 assert p.cam_up_z >= 0.15, f"{name} inverted camera: cam_up_z={p.cam_up_z}"
                 assert optical_cam_up_z(kin.fk_tcp(p.q_pre_rad)[:3, :3]) >= 0.15
+            else:
+                T_pre = kin.fk_tcp(p.q_pre_rad)
+                R_l6 = T_pre[:3, :3]
+                p_l6 = T_pre[:3, 3] - R_l6[:, 2] * 0.21043
+                _u_sc, _cz, torso_deg = camera_mount_metrics(p_l6, R_l6)
+                assert torso_deg <= 115.0, f"{name} top-down camera faces torso: {torso_deg:.1f} deg"
 
 
 def test_swept_jaw_filter_blocks_neighbor_in_open_jaw_path():

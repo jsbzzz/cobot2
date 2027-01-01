@@ -271,6 +271,8 @@ def main() -> int:
     parser.add_argument("--lift-max-ticks", type=int, default=120, help="Anti-hang safety ceiling for LIFT")
     parser.add_argument("--seed", type=int, default=101)
     parser.add_argument("--action-space", choices=("delta_tcp", "delta_tcp_local"), default="delta_tcp_local")
+    parser.add_argument("--objects", type=str, default="", help="Optional comma-separated object allowlist")
+    parser.add_argument("--closing-yaw-jitter-deg", type=float, default=10.0)
     parser.add_argument("--randomize-dr", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
@@ -304,6 +306,7 @@ def main() -> int:
     teacher_cfg = CleanTeacherConfig(
         mode=args.cone_mode,
         half_angle_deg=float(args.cone_half_angle_deg),
+        closing_yaw_jitter_deg=float(args.closing_yaw_jitter_deg),
         max_j6_abs_deg=(float(args.max_j6_abs_deg) if args.max_j6_abs_deg > 0 else None),
     )
     gate_th = CleanDemoThresholds()
@@ -311,16 +314,34 @@ def main() -> int:
     dt = 1.0 / max(1.0, float(args.fps))
     phase_vocab = ("DESCEND", "GRASP", "LIFT")
 
+    # Optional object allowlist for targeted gap-filling collection
+    allow_objs = {s.strip() for s in args.objects.split(",") if s.strip()}
+    if allow_objs:
+        targets_schedule = [
+            (sn, on) for sn, sd in scene_sets.items() for on in sd.keys() if on in allow_objs
+        ]
+        if not targets_schedule:
+            print(f"[ERROR] No objects matched --objects={args.objects!r}", flush=True)
+            node.destroy_node()
+            rclpy.shutdown()
+            return 1
+    else:
+        targets_schedule = []
+
     saved_acc = 0
     saved_rev = 0
     attempts = 0
     ledger_path = out_dir / "attempts.jsonl"
 
     while saved_acc < args.episodes and attempts < args.max_attempts:
-        set_name = set_names[attempts % len(set_names)]
-        set_dict = scene_sets[set_name]
-        set_objs = list(set_dict.keys())
-        target_obj = set_objs[(attempts // len(set_names)) % len(set_objs)]
+        if targets_schedule:
+            set_name, target_obj = targets_schedule[attempts % len(targets_schedule)]
+            set_dict = scene_sets[set_name]
+        else:
+            set_name = set_names[attempts % len(set_names)]
+            set_dict = scene_sets[set_name]
+            set_objs = list(set_dict.keys())
+            target_obj = set_objs[(attempts // len(set_names)) % len(set_objs)]
         entry = set_dict[target_obj]
         sup_z = drawer_top_z_m if str(entry.get("support", "table")) == "drawer" else floor_z_m
         tx0, ty0 = float(entry["xy_m"][0]), float(entry["xy_m"][1])

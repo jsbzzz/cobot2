@@ -34,8 +34,11 @@ from data_gen.grasp_expert_6dof import (
     _world_yaw_delta_rad,
 )
 
-# Measured PARK hand-eye rotation link_6 -> camera_color_optical_frame
-# (configs/robot/m0609_rg2_d435i_real.yaml, quat_link6_to_optical_xyzw).
+# Measured PARK hand-eye transform link_6 -> camera_color_optical_frame
+# (configs/robot/m0609_rg2_d435i_real.yaml:116-117).
+# NOTE: quat_link6_to_optical_xyzw has Rx(180 deg) baked in relative to URDF's Rz(180 deg),
+# so its image-UP axis (`-R[:, 1]`) matches URDF within ~1.9 deg, while columns X/Z are negated.
+T_LINK6_TO_CAM_M = np.array([27.911, 67.996, 21.457], dtype=np.float64) * 0.001
 R_LINK6_TO_OPTICAL = Rotation.from_quat([-0.999834, 0.016552, 0.000779, -0.00728]).as_matrix()
 
 
@@ -43,6 +46,42 @@ def optical_cam_up_z(R_tcp_base: np.ndarray) -> float:
     """World Z component of image-UP (`-Y` in `camera_color_optical_frame`)."""
     R_opt = np.asarray(R_tcp_base, dtype=np.float64) @ R_LINK6_TO_OPTICAL
     return float(-R_opt[2, 1])
+
+
+def camera_mount_metrics(
+    p_l6_base_m: Sequence[float],
+    R_l6_base: np.ndarray,
+) -> tuple[float, float, float]:
+    """Compute continuous 3D wrist-camera orientation metrics relative to base torso and world +Z.
+
+    Returns ``(unified_score, cam_up_z, torso_deg_xy)``:
+      - ``unified_score = dot(v_mount_proj_xy, r_out) + cam_up_z`` (higher is better; smoothly
+        transitions from outward placement on top-down grasps to upright horizon on side grasps).
+      - ``cam_up_z``: world Z component of camera image-UP (`-Y_opt`).
+      - ``torso_deg_xy``: angle [deg] between horizontal `link_6 -> cam` and base->wrist `r_out`
+        (0 deg = fully outward away from robot torso, 180 deg = facing robot torso).
+    """
+    R = np.asarray(R_l6_base, dtype=np.float64)
+    p = np.asarray(p_l6_base_m, dtype=np.float64)
+    cam_up_z = optical_cam_up_z(R)
+    v_mount = R @ T_LINK6_TO_CAM_M
+    v_norm = float(np.linalg.norm(v_mount))
+    v_unit = v_mount / max(1e-9, v_norm)
+    r_out = np.array([p[0], p[1], 0.0], dtype=np.float64)
+    r_norm = float(np.linalg.norm(r_out))
+    if r_norm > 1e-6:
+        r_out /= r_norm
+    else:
+        r_out = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    dot_out_proj = float(v_unit[0] * r_out[0] + v_unit[1] * r_out[1])
+    xy_len = float(math.hypot(v_unit[0], v_unit[1]))
+    if xy_len > 1e-6:
+        dot_out_xy = dot_out_proj / xy_len
+        torso_deg_xy = math.degrees(math.acos(float(np.clip(dot_out_xy, -1.0, 1.0))))
+    else:
+        torso_deg_xy = 90.0
+    unified_score = dot_out_proj + cam_up_z
+    return unified_score, cam_up_z, torso_deg_xy
 
 
 @dataclass(frozen=True)
@@ -338,7 +377,7 @@ def sample_clean_6dof_plans(
                 out_trace.append({"idx": idx, "src": src_tag, "status": sw_reason, "tilt_deg": round(tilt_deg, 2)})
             continue
 
-        # Dual RG2 180-deg branch solve; enforce exact optical camera-up orientation
+        # Dual RG2 180-deg branch solve; continuous 3D camera-mount score (dot_out_proj + cam_up_z)
         mid_pt = 0.5 * (pre_pt + anchor)
         best_branch = None
         any_ik_ok = False
@@ -347,7 +386,8 @@ def sample_clean_6dof_plans(
         for flip in (np.eye(3, dtype=np.float64), np.diag([-1.0, -1.0, 1.0])):
             Rg = R_base_g @ flip
             Rt = Rg @ R_LINK6_TO_RG2.T
-            cam_up = optical_cam_up_z(Rt)
+            p_l6_pre = pre_pt - Rt[:, 2] * 0.21043
+            u_score, cam_up, _torso_deg = camera_mount_metrics(p_l6_pre, Rt)
             if tilt_deg >= cfg.cam_up_tilt_thresh_deg and cam_up < cfg.min_cam_up_z:
                 any_cam_bad = True
                 continue
@@ -368,7 +408,8 @@ def sample_clean_6dof_plans(
             j6_abs = max(abs(math.degrees(float(q[5]))) for q in (q_pre, q_mid, q_gr))
             if cfg.max_j6_abs_deg is not None and j6_abs > float(cfg.max_j6_abs_deg):
                 continue
-            key = -cam_up if tilt_deg >= cfg.cam_up_tilt_thresh_deg else j6_abs
+            # Continuous 3D rule: maximize (dot_out_proj + cam_up_z) at all tilts (no 25 deg discontinuity)
+            key = -u_score
             if best_branch is None or key < best_branch[0]:
                 best_branch = (key, cam_up, Rg, Rt, q_pre, q_gr)
 
