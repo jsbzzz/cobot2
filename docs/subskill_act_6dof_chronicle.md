@@ -125,10 +125,18 @@
 
 ---
 
-## 에필로그. 이 일대기가 남긴 교훈 & 다음 장
+## 에필로그. 최종 `ms45` 기준선 확정, 교훈, 그리고 다음 장
 
+### 최종 `ms45` 멀티 씬 IL 기준선 (`8b3516d`, `36`에피소드)
+- **수집 (`runs/il_baseline_multiscene/`)**: `az0` `15/23`, `azp45` `15/19`, `azm60` `15/22` → **`45 ep` (`4,844`프레임, 역행 `0`회)**. `J1 p10~p90`은 **`-13.3°~+18.1°` → `-63.5°~+67.9°` (`131.4°`, `4.2×`)**로 확장([`j1_coverage_before_after.png`](../runs/il_baseline_multiscene/j1_coverage_before_after.png)). `cracker_box`는 8회 모두 `DESCEND_PUSH (3.5~10.5 mm)`로 탈락했고, 후방 `azp120`(`0/28 ACCEPTED`)은 **`data_gen/delta_tcp_safety.py:43` `workspace_min_m[0]=0.12`**가 목표(`X=-0.491 m`)를 `X=+0.120 m`에 고정 클램프한 결함임이 확인됐습니다.
+- **학습 (`12,000 steps`, `chunk=40`, `ENV: MEAN_STD`, `bf16`)**: `act_ms45_lownoise_c40_12k` (`loss=0.139`, `l1=0.106`), `act_ms45_realcal_c40_12k` (`loss=0.140`, `l1=0.107`).
+- **벤치마크 (`runs/il_baseline_eval_ms45/`, `seed=909`, `3`씬 × `6`종 × `2`모델 = `36`회)**:
+  - `low_noise` (`bias 8 mm / 4°`) · `real_cal` (`bias 15 mm / 8°`) **양 모델 모두 `GRASP_SECURED 18/18 (100%)`, `LIFT_SUCCEEDED 13/18 (72.2%)`, 학습 5종 `12/15 (80.0%)`, `FORCE_EXCEEDED 2/18`** — 노이즈 상향에 따른 정확도 저하 `0`건.
+  - 씬별: `az0 4/6 (F=2)`, `azp45 4/6 (F=0)`, `azm60 5/6 (F=0)` / 객체별: `banana 3/3`, `mustard_bottle 3/3`, `tomato_soup_can 3/3`, `mug 2/3`, `pudding_box 1/3`, `cracker_box (OOD) 1/3`.
+
+### 핵심 교훈과 다음 장
 1. **신경망 탓처럼 보이던 실패의 대부분은 “데이터·좌표계·평가기 불일치”였다.**
    - `ENV` 정규화 누락 → `tcp_z_pre` 기준점 오류 → `LIFT` 역방향 재개방(`350→0`) → `base_link` vs `tcp_local` 불일치 → 평가기 구 샘플러 혼재.
-   - 매번 **1변수 A/B + `traj.csv` 전 틱 + 중간 프레임 육안 확인**으로 원인을 분리했기에 `25% → 88.9%` 점프가 가능했습니다.
-2. **다음 장 (기준선 마무리)**:
-   - 강체 파지점 자체는 `Contact-GraspNet`이, 교사 상한 돌파는 `Residual RL`이 더 적합한 영역이지만, 먼저 **현재 알고리즘 기반 IL 파이프라인을 멀티 씬(`0°/+45°/-60°/+120°`, `cracker_box` 포함 `60~72 ep`) + `done` 종료 신호 + `real_cal` 실측 노이즈 A/B**까지 완결해 **흔들리지 않는 비교 기준선**으로 확정합니다.
+   - 매번 **1변수 A/B + `traj.csv` 전 틱 + 중간 프레임 육안 확인**으로 원인을 분리했기에 `25% → 88.9%` 점프와 `ms45` 멀티 씬 `100% GRASP_SECURED` 기준선이 완성됐습니다.
+2. **다음 장 (비교 트랙)**:
+   - 이 `ms45` 기준선(`13/18`, 학습 5종 `80%`)을 고정 비교 앵커로 두고 ① **`delta_tcp_safety.py` 방사형 클램프(`azp120` 해금) + `done` 헤드 보강**, ② **`act_ms45_realcal_c40_12k` 기반 `Residual RL`**, ③ **`Contact-GraspNet` 파지점 교체** 순으로 동일 지표 비교를 진행합니다.

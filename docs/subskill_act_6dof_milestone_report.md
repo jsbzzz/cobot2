@@ -1,6 +1,6 @@
 # 6-DoF Sub-skill (`DESCEND → GRASP → LIFT`) ACT 파이프라인 마일스톤 정리
 
-- **브랜치 / 기준 커밋**: `feat/isaac-sim` (`591929f`, `upstream/main` 대비 보호 경로 `src/ config/ docs/interface_contract.md` 변경 `0`줄)
+- **브랜치 / 기준 커밋**: `feat/isaac-sim` (`8b3516d` 기준, `upstream/main` 대비 보호 경로 `src/ config/ docs/interface_contract.md` 변경 `0`줄)
 - **범위**: `cobot2_isaac` 독립 비교 하네스 (`data_gen/`, `eval/`, `training/`, `sim/`, `configs/scenes/`)
 - **HTML 상세/요약 뷰**: [`docs/subskill_act_6dof_milestone_report.html`](subskill_act_6dof_milestone_report.html)
 
@@ -18,14 +18,18 @@
 | **`v8_diverse`** | 신규 시드 `505`, 전 객체 6종 다양화 (평가기 구 샘플러 사용) | 다양 9 | `7/9 (77.8%)` | `3/9 (33.3%)` | `4/9` | `runs/clean_v2_diverse_eval_v8/` |
 | **`v9_unified`** | 평가기 `pick_clean_6dof_plan` 통일 + 동적 `J1` `lookout` + 경량 물체 기준 (`591929f`) | 다양 9 | **`9/9 (100%)`** | **`8/9 (88.9%)`** | **`0/9 (0.0%)`** | `runs/clean_v2_diverse_eval_v9_unified/` |
 | **회전 씬 스모크** | `azp45` (`+65.1°`), `azm60` (`-39.9°`, `-67.7°`) 제로샷 (`J1` 정면 학습 모델) | 회전 4 | **`4/4 (100%)`** | `2/4 (50.0%)` | `1/4` | `runs/multiscene_az_smoke/` |
+| **`ms45` 기준선 (`low_noise`)** | 3씬(`az0/azp45/azm60`) `45 ep` + 동적 `J1` + `done_flag` (`12k steps`, 평가 `bias 8 mm/4°`) | 3씬 18 | **`18/18 (100%)`** | **`13/18 (72.2%)`** (학습 5종 **`12/15 = 80.0%`**) | `2/18` | `runs/il_baseline_eval_ms45/lownoise_eval_low/` |
+| **`ms45` 기준선 (`real_cal`)** | 동일 `45 ep` `real_cal` 노이즈 모델 (`12k steps`, 평가 `bias 15 mm/8°`) | 3씬 18 | **`18/18 (100%)`** | **`13/18 (72.2%)`** (학습 5종 **`12/15 = 80.0%`**) | `2/18` | `runs/il_baseline_eval_ms45/realcal_eval_rc/` |
 
 *\*`v6`의 `EP0 banana`는 실제로 `399.7 mm` 공중 리프트(`25.4 s` 유지)를 수행했으나 `tcp_z_start` 버그로 `MAX_STEPS` 오분류됨.*
 
-- **학습 손실 추이 (`ACT chunk=40`, `10,000 steps`, `bf16`, `RTX 5070`)**:
-  - `B-1 v5` (`20 ep`, 혼입 데이터): `loss = 0.333`, `l1_loss = 0.293`, `kld_loss = 0.004`
-  - `clean v2` (`30 ep`, 꼬리 정돈): `loss = 0.160`, `l1_loss = 0.121`, `kld_loss = 0.004` (`-52% / -59%`)
-  - `clean v2 mono` (`30 ep`, 단조 압착): `loss = 0.155`, `l1_loss = 0.116`, `kld_loss = 0.004`
-  - `clean v2 tcp_local` (`30 ep`, TCP 로컬): `loss = 0.183`, `l1_loss = 0.142`, `kld_loss = 0.004` *(행동 `std` 30× 축소에 따른 정규화 L1 상대 증가)*
+- **학습 손실 추이 (`ACT chunk=40`, `bf16`, `RTX 5070`)**:
+  - `B-1 v5` (`20 ep`, 혼입 데이터, `10k steps`): `loss = 0.333`, `l1_loss = 0.293`, `kld_loss = 0.004`
+  - `clean v2` (`30 ep`, 꼬리 정돈, `10k steps`): `loss = 0.160`, `l1_loss = 0.121`, `kld_loss = 0.004` (`-52% / -59%`)
+  - `clean v2 mono` (`30 ep`, 단조 압착, `10k steps`): `loss = 0.155`, `l1_loss = 0.116`, `kld_loss = 0.004`
+  - `clean v2 tcp_local` (`30 ep`, TCP 로컬, `10k steps`): `loss = 0.183`, `l1_loss = 0.142`, `kld_loss = 0.004` *(행동 `std` 30× 축소에 따른 정규화 L1 상대 증가)*
+  - `act_ms45_lownoise_c40_12k` (`45 ep`, `4,844`프레임, `12k steps`, `39.64 ep`): `loss = 0.139`, `l1_loss = 0.106`, `kld_loss = 0.003`
+  - `act_ms45_realcal_c40_12k` (`45 ep`, `4,844`프레임, `12k steps`, `39.64 ep`): `loss = 0.140`, `l1_loss = 0.107`, `kld_loss = 0.003`
 
 ---
 
@@ -101,12 +105,31 @@
 - `runs/clean_v2_closed_loop_eval_{v6,v6b,v7,v8}/` — 1변수 A/B 평가 GIF·PNG·`traj.csv`·`summary.json`
 - `runs/clean_v2_diverse_eval_{v8,v9_unified}/` — 9케이스 다양화 평가(`3/9 → 8/9`)
 - `runs/multiscene_az_smoke/{azp45,azm60}/` — 회전 멀티 씬 제로샷 스모크
+- `runs/il_baseline_multiscene/` — 3씬 균형 수집 `45 ep`(`4,844`프레임, `GRASP/LIFT` 역행 `0`회), `j1_coverage_before_after.png` (`J1 p10~p90 = -63.5°~+67.9°`)
+- `runs/il_baseline_models/` — `act_ms45_lownoise_c40_12k`, `act_ms45_realcal_c40_12k` (`12,000 steps`)
+- `runs/il_baseline_eval_ms45/` — 최종 36에피소드 멀티 씬 벤치마크 (`seed=909`, `lownoise_eval_low` · `realcal_eval_rc` 모두 `13/18`, 학습 5종 `12/15 = 80.0%`, `GRASP_SECURED 18/18 = 100%`)
 
 ---
 
-## 4. 알고리즘 기반 IL 기준선 마무리 계획
-1. **데이터셋 확장 수집 (하드코딩 각도 컷 배제)**: `0°`, `+45°`, `-60°`, `+120°` 4개 씬 프리셋 × 6종 객체 균등 쿼터(`60~90 ep`), 동적 `q_lookout[0] = atan2(y, x)`, `cracker_box` 폭 여유 기반 `closing_yaw_jitter_deg` 적응 축소, `tcp_z_lift_start` + 단조 압착 + `delta_tcp_local` 일괄 적용.
-2. **종료 신호(`done`) 및 `real_cal` 노이즈 A/B**:
-   - `clean` 기준선 재학습(`phase` 없음 vs `done` 보조 출력)으로 `LIFT` 과다 상승 및 실패 후 충돌 감소 확인.
-   - 실측 `real_cal` 오차(`σ ≈ 5.3 mm`, `Hand-Eye 2.61 ⊕ Depth 1.97 ⊕ MAE 4.16 mm`) 주입 평가.
-3. **고정 벤치마크 보고서 확정**: 4개 씬 × 6종(`16~24`케이스) 다중 시드 평가를 최종 `IL` 기준선으로 고정한 뒤, `Residual RL` 및 `Contact-GraspNet` 비교 트랙과 동일 지표로 대조.
+## 4. 최종 `ms45` 알고리즘 기반 IL 기준선 확정 결과 & 후속 트랙
+
+### 4.1 수집 · 커버리지 요약 (`8b3516d`, `runs/il_baseline_multiscene/`)
+- **씬별 수율**: `az0` `15/23` (`REVIEW 1`, `REJECT 7`), `azp45` `15/19` (`REVIEW 0`, `REJECT 4`), `azm60` `15/22` (`REVIEW 1`, `REJECT 6`) → **합계 `45 ep` (`4,844`프레임, `GRASP/LIFT` 역행 `0`회)**.
+- **`J1` 분포 확장**: `p10~p90 = -13.3°~+18.1°` (`31.4°`) → **`-63.5°~+67.9°` (`131.4°`, `4.2×` 확대)**, 전체 `[-103.5°, +94.5°]`.
+- **객체 분포**: `tomato_soup_can 14`, `pudding_box 9`, `mustard_bottle 8`, `mug 8`, `banana 6`, **`cracker_box 0`** *(8회 시도 전부 `DESCEND_PUSH 3.5~10.5 mm`로 탈락)*.
+- **`azp120` 후방 씬 차단 원인 확정**: `0/28 ACCEPTED` (`REVIEW 20`, `REJECT 8`). `rev_0000.npz` 기준 목표가 `X=-0.491 m`이나 **`data_gen/delta_tcp_safety.py:43`의 `workspace_min_m = (0.12, -0.65, 0.031)`**가 후방 TCP를 `X=+0.120 m`에 고정 클램프함.
+
+### 4.2 36-에피소드 멀티 씬 벤치마크 (`seed=909`, `J1 = [-100.7°, +88.5°]`)
+- **`low_noise` (`bias 8 mm / 4°`)** vs **`real_cal` (`bias 15 mm / 8°`)**: 두 조건 모두 **`GRASP_SECURED 18/18 (100%)`**, **`LIFT_SUCCEEDED 13/18 (72.2%)`**, **학습 5종 `12/15 (80.0%)`**, `FORCE_EXCEEDED 2/18` — **노이즈 상향에 따른 정확도 저하 `0`건**.
+- **씬별 / 객체별 (`low_noise` · `real_cal` 동일)**:
+  - 씬: `az0 4/6 (F=2)`, `azp45 4/6 (F=0)`, `azm60 5/6 (F=0)`
+  - 객체: `banana 3/3`, `mustard_bottle 3/3`, `tomato_soup_can 3/3`, `mug 2/3`, `pudding_box 1/3`, `cracker_box (OOD) 1/3`
+- **미통과 5건 원인 요약**:
+  - `az0/ep1_mug` (`FORCE_EXCEEDED`, `peak_lift 51.3/49.2 mm`, `peakF 67.8/123.2 N`), `az0/ep5_pudding_box` (`FORCE_EXCEEDED`, `peak_lift 66.2/64.0 mm`, `peakF 60.6/56.9 N` — `70 mm` 직전)
+  - `azp45/ep5_pudding_box` (`MAX_STEPS`, `102.6/105.6 mm` 상승 후 직립 낙하, `end 2.5/0.3 mm`)
+  - `azp45/ep3_cracker_box` (OOD, `MAX_STEPS`, `low_noise 278.5 mm` / `real_cal 66.3 mm` 후 낙하), `azm60/ep3_cracker_box` (OOD, `MAX_STEPS`, `0.7/0.3 mm`)
+
+### 4.3 다음 비교 트랙
+1. **후방 작업공간 & 데이터 보강**: `delta_tcp_safety.py` 방사형 클램프(`r ∈ [0.12, 0.78] m`) 전환으로 `azp120` 해금, `cracker_box` 수율 확보 및 `done_flag` 보조 헤드 실험.
+2. **`Residual RL` 비교**: `act_ms45_realcal_c40_12k` (`13/18`, `100% GRASP_SECURED`)를 기준 정책으로 고정하고 잔차 행동 학습으로 미통과 5건(`pudding_box`·`mug`·OOD) 돌파 여부 측정.
+3. **`Contact-GraspNet` 비교**: 강체 6-DoF 파지점 생성기 교체 시 `cracker_box` 및 비정형 자세 성공률 비교.

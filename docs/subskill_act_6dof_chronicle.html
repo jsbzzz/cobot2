@@ -233,12 +233,13 @@
   </div>
 
   <section class="epilogue">
-    <h2>에필로그. 이 일대기가 보여 주는 핵심 교훈과 다음 장</h2>
+    <h2>에필로그. 최종 <code>ms45</code> 기준선 확정, 교훈, 그리고 다음 장</h2>
     <ul>
+      <li><strong>최종 <code>ms45</code> 멀티 씬 IL 기준선 (<code>8b3516d</code>, 36 ep)</strong> — 3씬(<code>az0/azp45/azm60</code>) <code>45 ep (4,844 frames)</code>, <code>J1 p10~p90 = -63.5°~+67.9°</code>(<code>4.2×</code> 확대). <code>12k steps</code> 기준 <strong><code>low_noise</code>(<code>loss=0.139</code>) · <code>real_cal</code>(<code>loss=0.140</code>) 양 모델 모두 <code>GRASP_SECURED 18/18 (100%)</code>, <code>LIFT_SUCCEEDED 13/18 (72.2%)</code>, 학습 5종 <code>12/15 (80.0%)</code></strong>로 노이즈 상향 저하 <code>0</code>건. (<code>azp120</code> <code>0/28</code>은 <code>delta_tcp_safety.py:43</code>의 <code>workspace_min_m[0]=0.12</code> 클램프가 원인.)</li>
       <li><strong>신경망 문제처럼 보였던 실패의 다수는 파이프라인 정합 문제였다</strong> — <code>ENV</code> 정규화, <code>tcp_z_pre</code> 기준점, <code>LIFT</code> 역방향 재개방, <code>base_link/tcp_local</code> 불일치, 평가기 구 샘플러 혼재를 <strong>1변수 A/B + 전 틱 3D CSV + 프레임 확인</strong>으로 하나씩 제거했습니다.</li>
-      <li><strong>한계의 정직한 인식</strong> — 강체 파지점·접근각 결정 자체는 <code>Contact-GraspNet</code>이, 교사 상한 돌파·접촉 복구는 <code>Residual RL</code>이 유리합니다.</li>
-      <li><strong>다음 장 (기준선 확정)</strong> — 현재 알고리즘 기반 IL 파이프라인을 4개 회전 씬 × 6종(<code>60~72 ep</code>) + <code>done</code> 종료 신호 + <code>real_cal</code> 노이즈 A/B로 완결해 고정 비교 기준으로 삼습니다.</li>
+      <li><strong>다음 장 (비교 트랙)</strong> — 이 <code>ms45</code> 기준선을 고정 앵커로 두고 ① 방사형 작업공간 클램프(<code>azp120</code> 해금) + <code>done</code> 헤드 실험, ② <code>act_ms45_realcal_c40_12k</code> 기반 <strong><code>Residual RL</code></strong>, ③ <strong><code>Contact-GraspNet</code></strong> 6-DoF 파지점 비교를 동일 지표로 수행합니다.</li>
     </ul>
+    <div class="links" style="margin-top:10px;"><a href="../runs/il_baseline_multiscene/j1_coverage_before_after.png">J1 커버리지 전/후</a><a href="../runs/il_baseline_eval_ms45/lownoise_eval_low/az0/frames/ep3_cracker_box_tilt78_end.png">az0 OOD cracker_box</a><a href="../runs/il_baseline_eval_ms45/lownoise_eval_low/azp45/frames/ep1_mug_tilt66_end.png">azp45 mug</a><a href="../runs/il_baseline_eval_ms45/lownoise_eval_low/azm60/frames/ep0_mustard_bottle_tilt72_end.png">azm60 mustard</a></div>
   </section>
 </div>
 
