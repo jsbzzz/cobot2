@@ -50,7 +50,7 @@ def rotate_scene(base_cfg: dict[str, Any], az_deg: float, name_suffix: str) -> d
 
     ov = cfg.get("overview_camera")
     if ov:
-        for key in ("eye_m", "target_m"):
+        for key in ("position_m", "eye_m", "target_m"):
             p = ov.get(key)
             if p and len(p) >= 3:
                 rx, ry = _rot_xy(p[:2], az_deg)

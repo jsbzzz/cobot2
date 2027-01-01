@@ -36,7 +36,17 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18765)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--temporal-ensemble-coeff", type=float, default=None)
+    parser.add_argument(
+        "--temporal-ensemble-coeff",
+        type=float,
+        default=0.01,
+        help="Temporal ensemble decay coeff (default: 0.01 -> n_action_steps=1 smooth closed-loop). Pass --no-temporal-ensemble for open-loop chunks.",
+    )
+    parser.add_argument(
+        "--no-temporal-ensemble",
+        action="store_true",
+        help="Disable temporal ensembling and use checkpoint's open-loop n_action_steps (e.g. 40).",
+    )
     args = parser.parse_args()
 
     ckpt = args.checkpoint.resolve()
@@ -45,10 +55,14 @@ def main() -> int:
 
     print(f"[ACT SERVER] Loading {ckpt} on {args.device} ...", flush=True)
     policy = ACTPolicy.from_pretrained(str(ckpt))
-    if args.temporal_ensemble_coeff is not None:
+    if not args.no_temporal_ensemble and args.temporal_ensemble_coeff is not None and args.temporal_ensemble_coeff > 0.0:
         policy.config.temporal_ensemble_coeff = float(args.temporal_ensemble_coeff)
         policy.config.n_action_steps = 1
         policy.temporal_ensembler = ACTTemporalEnsembler(policy.config.temporal_ensemble_coeff, policy.config.chunk_size)
+        policy.reset()
+    elif args.no_temporal_ensemble:
+        policy.config.temporal_ensemble_coeff = None
+        policy.temporal_ensembler = None
         policy.reset()
     policy.to(args.device)
     policy.eval()

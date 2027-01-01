@@ -404,7 +404,7 @@ def _render_html(run_root: Path, records: list[dict[str, Any]]) -> str:
         )
 
         gif_html = (
-            f'<figure class="gif-hero"><img loading="lazy" src="{html.escape(r["gif_rel"])}" alt="실행 GIF"/>'
+            f'<figure class="gif-hero"><img src="{html.escape(r["gif_rel"])}" alt="실행 GIF"/>'
             f'<figcaption>전체 실행 영상 GIF (왼쪽: 손목 카메라 시점 · 오른쪽: 전체 씬 시점)</figcaption></figure>'
             if r.get("gif_rel") else ""
         )
@@ -414,7 +414,7 @@ def _render_html(run_root: Path, records: list[dict[str, Any]]) -> str:
             else ""
         )
         plot_html = (
-            f'<div class="plot-box"><img loading="lazy" src="{html.escape(r["plot_rel"])}" alt="5단 시계열 그래프"/></div>'
+            f'<div class="plot-box"><img src="{html.escape(r["plot_rel"])}" alt="5단 시계열 그래프"/></div>'
             if r.get("plot_rel") else ""
         )
         raw_links = []
@@ -493,7 +493,8 @@ def _render_html(run_root: Path, records: list[dict[str, Any]]) -> str:
   .badge.bad {{ background:rgba(248,113,113,0.18); color:var(--bad); border:1px solid rgba(248,113,113,0.4); }}
   .muted {{ color:var(--muted); font-size:0.75rem; }}
   code {{ background:#0b1324; color:#7dd3fc; padding:1px 4px; border-radius:4px; font-size:0.85em; }}
-  .ep-card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin:14px 0; }}
+  .ep-card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin:14px 0; scroll-margin-top:16px; transition:box-shadow 0.25s, border-color 0.25s; }}
+  .ep-card.jump-highlight {{ border-color:var(--accent); box-shadow:0 0 0 3px rgba(56,189,248,0.45); }}
   .ep-head {{ display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin-bottom:8px; }}
   .ep-head h3 {{ margin:0; font-size:1rem; }}
   .ep-head .sub {{ font-size:0.78rem; color:var(--muted); margin-top:2px; }}
@@ -669,7 +670,16 @@ def _render_html(run_root: Path, records: list[dict[str, Any]]) -> str:
 
   window.jumpCard = function(id) {{
     const el = document.getElementById(id);
-    if (el) el.scrollIntoView({{ behavior:'smooth', block:'start' }});
+    if (!el || el.classList.contains('hidden')) return;
+    document.querySelectorAll('.ep-card.jump-highlight').forEach(c => c.classList.remove('jump-highlight'));
+    el.classList.add('jump-highlight');
+    const doScroll = () => {{
+      const y = el.getBoundingClientRect().top + window.scrollY - 16;
+      window.scrollTo({{ top: Math.max(0, y), behavior: 'smooth' }});
+    }};
+    doScroll();
+    setTimeout(doScroll, 180);
+    setTimeout(() => el.classList.remove('jump-highlight'), 2200);
   }};
 }})();
 </script>

@@ -183,6 +183,15 @@ def main() -> int:
     # Initial pose values (set once on USD blueprint + used to flush controller buffer on reboot)
     preset_name = args.pose or scene_cfg["scene"].get("robot_pose_preset", "lookout")
     init_pose_deg = dict(robot_cfg["robot"]["poses_deg"][preset_name])
+    # Rotate initial J1 with scene azimuth so link_2 clears rotated tabletop fixtures on spawn & reset.
+    base_azimuth_deg = float(scene_cfg["scene"].get("base_azimuth_deg", 0.0))
+    if abs(base_azimuth_deg) > 1e-6:
+        j1_deg = ((float(init_pose_deg["joint_1"]) + base_azimuth_deg + 180.0) % 360.0) - 180.0
+        init_pose_deg["joint_1"] = j1_deg
+        print(
+            f"[INFO] Scene base_azimuth_deg={base_azimuth_deg:+.1f} -> init joint_1={j1_deg:+.1f} deg",
+            flush=True,
+        )
     init_q_rad = np.array([math.radians(init_pose_deg[j]) for j in ARM_JOINTS], dtype=np.float64)
     init_gripper_w = float(robot_cfg["gripper"]["max_open_width_m"])
     init_rg2_map = width_to_rg2_joints(init_gripper_w)
