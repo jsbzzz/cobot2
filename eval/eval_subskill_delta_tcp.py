@@ -29,11 +29,13 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from scipy.spatial.transform import Rotation
-from sensor_msgs.msg import Image, JointState
+from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Float64, Float64MultiArray, String
+from tf2_ros import Buffer, TransformListener
 import yaml
 
 from data_gen.action_space import rotmat_to_zyz_rad
+from data_gen.cgn_6dof_teacher import CgnFilterConfig, select_cgn_clean_plan
 from data_gen.clean_6dof_teacher import (
     CleanTeacherConfig,
     optical_cam_up_z,
@@ -131,6 +133,10 @@ class SubskillEvalNode(Node):
         self.wrist_wh = wrist_wh
         self.top_wh = top_wh
         self.wrist_rgb: Optional[np.ndarray] = None
+        self.wrist_rgb_full: Optional[np.ndarray] = None
+        self.wrist_depth_m: Optional[np.ndarray] = None
+        self.cam_intrinsics: Optional[tuple[float, float, float, float]] = None
+        self.cam_frame_id: str = ""
         self.top_rgb: Optional[np.ndarray] = None
         self.arm_q_rad: Optional[np.ndarray] = None
         self.rg2_q_rad: float = 0.0
@@ -139,7 +145,12 @@ class SubskillEvalNode(Node):
         self.object_states: dict[str, dict[str, list[float]]] = {}
         self.reset_ack: Optional[dict[str, Any]] = None
 
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
         self.create_subscription(Image, "/camera/color/image_raw", self._on_wrist, qos_profile_sensor_data)
+        self.create_subscription(Image, "/camera/aligned_depth_to_color/image_raw", self._on_depth, qos_profile_sensor_data)
+        self.create_subscription(CameraInfo, "/camera/color/camera_info", self._on_cam_info, qos_profile_sensor_data)
         self.create_subscription(Image, "/overview/image_raw", self._on_top, qos_profile_sensor_data)
         self.create_subscription(JointState, "/dsr01/joint_states", self._on_arm_js, 10)
         self.create_subscription(JointState, "/sim/rg2/joint_states", self._on_rg2_js, 10)
@@ -153,9 +164,47 @@ class SubskillEvalNode(Node):
         self.reset_pub = self.create_publisher(String, "/sim/reset_scene", 10)
 
     def _on_wrist(self, msg: Image) -> None:
-        arr = _img_msg_to_rgb(msg, self.wrist_wh)
-        if arr is not None:
-            self.wrist_rgb = arr
+        if msg.data and msg.width > 0 and msg.height > 0:
+            if msg.encoding == "rgb8":
+                full = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3).copy()
+            elif msg.encoding == "bgr8":
+                full = cv2.cvtColor(np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3), cv2.COLOR_BGR2RGB)
+            else:
+                full = None
+            if full is not None:
+                self.wrist_rgb_full = full
+                tw, th = self.wrist_wh
+                self.wrist_rgb = cv2.resize(full, (tw, th), interpolation=cv2.INTER_AREA) if (full.shape[1] != tw or full.shape[0] != th) else full
+
+    def _on_depth(self, msg: Image) -> None:
+        if not msg.data or msg.width == 0 or msg.height == 0:
+            return
+        enc = msg.encoding.lower()
+        if enc == "32fc1":
+            self.wrist_depth_m = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.width).copy()
+        elif enc in ("16uc1", "mono16"):
+            self.wrist_depth_m = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.width).astype(np.float32) * 1e-3
+
+    def _on_cam_info(self, msg: CameraInfo) -> None:
+        if msg.k[0] > 1e-6 and msg.k[4] > 1e-6:
+            self.cam_intrinsics = (float(msg.k[0]), float(msg.k[4]), float(msg.k[2]), float(msg.k[5]))
+            self.cam_frame_id = str(msg.header.frame_id or "").strip("/")
+
+    def lookup_T_base_cam(self) -> Optional[np.ndarray]:
+        src = self.cam_frame_id or "d435i_optical_frame"
+        for tgt in ("base_link", "world"):
+            for s in (src, "d435i_optical_frame", "camera_color_optical_frame"):
+                try:
+                    tf = self.tf_buffer.lookup_transform(tgt, s, rclpy.time.Time())
+                    t = tf.transform.translation
+                    q = tf.transform.rotation
+                    T = np.eye(4, dtype=np.float64)
+                    T[:3, :3] = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
+                    T[:3, 3] = [t.x, t.y, t.z]
+                    return T
+                except Exception:
+                    continue
+        return None
 
     def _on_top(self, msg: Image) -> None:
         arr = _img_msg_to_rgb(msg, self.top_wh)
@@ -267,6 +316,7 @@ def _rg2_width_to_q_rad(width_mm: float) -> float:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy-url", default="http://127.0.0.1:18765")
+    parser.add_argument("--cgn-url", default="", help="Optional SAM2+Contact-GraspNet HTTP server URL (replaces GT cone planner)")
     parser.add_argument("--scene-config", type=Path, default=Path("configs/scenes/assistive_room_drawer.yaml"))
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--cases", default="kitchen_breakfast:banana,pantry_shelf:cracker_box,desk_mixed:tomato_soup_can,desk_mixed:mug")
@@ -302,6 +352,13 @@ def main() -> int:
     health = _http_json(f"{args.policy_url}/health")
     print(f"[EVAL] policy health={health}", flush=True)
     env_dim = int(health.get("env_state_dim", 0))
+    use_cgn = bool(str(args.cgn_url).strip())
+    cgn_dir = out_dir / "cgn_proposals"
+    cgn_records: list[dict[str, Any]] = []
+    if use_cgn:
+        cgn_health = _http_json(f"{args.cgn_url.rstrip('/')}/health")
+        print(f"[EVAL] cgn health={cgn_health}", flush=True)
+        cgn_dir.mkdir(parents=True, exist_ok=True)
 
     scfg = yaml.safe_load(args.scene_config.read_text(encoding="utf-8")) or {}
     floor_z_m = float(scfg.get("scene", {}).get("floor_z_m", 0.099))
@@ -345,7 +402,15 @@ def main() -> int:
         tx0, ty0 = float(entry["xy_m"][0]), float(entry["xy_m"][1])
         az_target = math.atan2(ty0, tx0)
         # Align lookout J1 dynamically with target azimuth (no hardcoded front-only cap).
-        q_lookout_ep = np.array([az_target, math.radians(-5.0), math.radians(80.0), 0.0, math.radians(105.0), 0.0])
+        if use_cgn:
+            # Tilted forward lookout so wrist camera sees BOTH drawer-top and table objects in FOV
+            r_tgt_xy = math.hypot(tx0, ty0)
+            if sup_z > floor_z_m + 0.05 or r_tgt_xy > 0.42:
+                q_lookout_ep = np.array([az_target, math.radians(-28.0), math.radians(88.0), 0.0, math.radians(72.0), 0.0])
+            else:
+                q_lookout_ep = np.array([az_target, math.radians(-15.0), math.radians(80.0), 0.0, math.radians(95.0), 0.0])
+        else:
+            q_lookout_ep = np.array([az_target, math.radians(-5.0), math.radians(80.0), 0.0, math.radians(105.0), 0.0])
         cam_pos_ep = tuple((kin.fk_tcp(q_lookout_ep)[:3, 3] + np.array([-0.04, 0.0, 0.08])).tolist())
         print(f"\n=== [EP {idx}] set={set_name} target={target_obj} sup_z={sup_z:.3f} az={math.degrees(az_target):+.1f}deg ===", flush=True)
 
@@ -378,35 +443,163 @@ def main() -> int:
         rej: dict[str, int] = {}
         n_ok = 0
         q_open_pre = 0.0
-        for pre_try in range(4):
-            plan_try, rej, n_ok = pick_clean_6dof_plan(
-                target_obj,
-                st["pos_m"],
-                st["quat_xyzw"],
-                kin=kin,
-                q_lookout_rad=q_lookout_ep,
-                cam_pos_m=cam_pos_ep,
-                neighbor_obstacles=neighbors,
-                floor_z_m=floor_z_m,
-                support_z_m=sup_z,
-                cfg=teacher_cfg,
-                rng=rng,
+        if use_cgn:
+            # Move to forward-tilted lookout AFTER reset_scene (reset_scene restores YAML init pose!)
+            node.move_j_smooth(q_lookout_ep, _rg2_width_to_q_rad(100.0), duration_s=1.8)
+            # Capture fresh RGB-D + TF at lookout, project target center -> (u, v), query SAM2+CGN
+            t_settle = time.monotonic() + 0.5
+            while time.monotonic() < t_settle:
+                rclpy.spin_once(node, timeout_sec=0.02)
+            T_bc = node.lookup_T_base_cam()
+            if node.wrist_rgb_full is None or node.wrist_depth_m is None or node.cam_intrinsics is None or T_bc is None:
+                print(f"[EP {idx}] CGN_MISSING_SENSOR rgb={node.wrist_rgb_full is not None} depth={node.wrist_depth_m is not None} intr={node.cam_intrinsics is not None} tf={T_bc is not None}", flush=True)
+                continue
+            rgb_f = node.wrist_rgb_full.copy()
+            dep_f = node.wrist_depth_m.copy()
+            fx, fy, cx, cy = node.cam_intrinsics
+            # Downsample 1280x720 -> 640x360 so Contact-GraspNet FPS runs in ~0.4s instead of ~8s
+            if rgb_f.shape[1] > 640:
+                scale = 640.0 / float(rgb_f.shape[1])
+                nw = 640
+                nh = int(round(rgb_f.shape[0] * scale))
+                rgb_f = cv2.resize(rgb_f, (nw, nh), interpolation=cv2.INTER_AREA)
+                dep_f = cv2.resize(dep_f, (nw, nh), interpolation=cv2.INTER_NEAREST)
+                fx *= scale
+                fy *= scale
+                cx *= scale
+                cy *= scale
+            intr = (fx, fy, cx, cy)
+            T_cb = np.linalg.inv(T_bc)
+            p_obj_cam = T_cb[:3, :3] @ np.asarray(st["pos_m"], dtype=np.float64) + T_cb[:3, 3]
+            if p_obj_cam[2] <= 0.05:
+                print(f"[EP {idx}] CGN_TARGET_BEHIND_CAM z={p_obj_cam[2]:.3f}", flush=True)
+                continue
+            u_px = int(round(p_obj_cam[0] * fx / p_obj_cam[2] + cx))
+            v_px = int(round(p_obj_cam[1] * fy / p_obj_cam[2] + cy))
+            h_f, w_f = rgb_f.shape[:2]
+            in_fov = (0 <= u_px < w_f) and (0 <= v_px < h_f)
+            cgn_resp: dict[str, Any] = {"ok": False, "reason": "OUT_OF_FOV", "raw_count": 0, "candidates": [], "sam_ms": 0.0, "cgn_ms": 0.0, "mask_area_px": 0}
+            if in_fov:
+                cgn_resp = _http_json(
+                    f"{args.cgn_url.rstrip('/')}/propose",
+                    {
+                        "width": w_f,
+                        "height": h_f,
+                        "rgb_b64": base64.b64encode(np.ascontiguousarray(rgb_f, dtype=np.uint8).tobytes()).decode("ascii"),
+                        "depth_f32_b64": base64.b64encode(np.ascontiguousarray(dep_f, dtype=np.float32).tobytes()).decode("ascii"),
+                        "intrinsics": list(intr),
+                        "u": u_px,
+                        "v": v_px,
+                        "T_base_cam": T_bc.tolist(),
+                    },
+                    timeout_s=30.0,
+                )
+            if cgn_resp.get("candidates"):
+                plan, rej, n_ok = select_cgn_clean_plan(
+                    cgn_resp["candidates"],
+                    label=target_obj,
+                    obj_pos_m=st["pos_m"],
+                    obj_quat_xyzw=st["quat_xyzw"],
+                    kin=kin,
+                    q_lookout_rad=q_lookout_ep,
+                    neighbor_obstacles=neighbors,
+                    support_z_m=sup_z,
+                    cfg=CgnFilterConfig(),
+                    teacher_cfg=teacher_cfg,
+                )
+            # Save individual full-res visual overlay PNG for CGN inspection
+            vis_bgr = cv2.cvtColor(rgb_f, cv2.COLOR_RGB2BGR)
+            if cgn_resp.get("mask_b64"):
+                m_u8 = np.frombuffer(base64.b64decode(cgn_resp["mask_b64"]), dtype=np.uint8).reshape(h_f, w_f)
+                vis_bgr[m_u8 > 127] = (0.65 * vis_bgr[m_u8 > 127] + 0.35 * np.array([40, 220, 80])).astype(np.uint8)
+            if in_fov:
+                cv2.drawMarker(vis_bgr, (u_px, v_px), (0, 0, 255), cv2.MARKER_CROSS, 18, 2)
+            def _proj(p_base: np.ndarray) -> Optional[tuple[int, int]]:
+                pc = T_cb[:3, :3] @ p_base + T_cb[:3, 3]
+                if pc[2] <= 0.03:
+                    return None
+                return (int(round(pc[0] * fx / pc[2] + cx)), int(round(pc[1] * fy / pc[2] + cy)))
+            for rc in (cgn_resp.get("candidates") or [])[:5]:
+                p0_uv = _proj(np.asarray(rc["center_base_m"], dtype=np.float64))
+                if p0_uv is not None:
+                    cv2.circle(vis_bgr, p0_uv, 4, (255, 160, 40), -1)
+            if plan is not None:
+                p_anc = _proj(plan.anchor_base_m)
+                p_pre = _proj(plan.pre_grasp_m)
+                if p_anc is not None and p_pre is not None:
+                    cv2.arrowedLine(vis_bgr, p_pre, p_anc, (0, 255, 255), 2, tipLength=0.25)
+                if p_anc is not None:
+                    cv2.circle(vis_bgr, p_anc, 6, (0, 255, 255), 2)
+            top_rej = max(rej.items(), key=lambda kv: kv[1])[0] if (rej and max(rej.values()) > 0) else ""
+            hdr = (
+                f"EP{idx} {target_obj} | raw={cgn_resp.get('raw_count',0)} pass={n_ok} "
+                f"sam={cgn_resp.get('sam_ms',0):.0f}ms cgn={cgn_resp.get('cgn_ms',0):.0f}ms "
+                + (f"W={plan.width_m*1000:.0f}mm tilt={plan.tilt_deg:.0f}d" if plan else f"FAIL:{cgn_resp.get('reason') or top_rej}")
             )
-            if plan_try is None:
-                break
-            q_open_try = _rg2_width_to_q_rad(plan_try.open_width_m * 1000.0)
-            node.move_j_smooth(plan_try.q_pre_rad, q_open_try, duration_s=2.4)
-            f_pre = float(np.linalg.norm(node.rt_force))
-            if f_pre <= float(args.pregrasp_max_contact_n) or pre_try == 3:
-                plan = plan_try
-                q_open_pre = q_open_try
-                if pre_try > 0:
-                    print(f"[EP {idx}] pre_grasp retry={pre_try} settled F={f_pre:.1f}N", flush=True)
-                break
-            print(f"[EP {idx}] pre_grasp collision F={f_pre:.1f}N (try {pre_try+1}/4) -> resampling", flush=True)
-            node.move_j_smooth(q_lookout_ep, _rg2_width_to_q_rad(100.0), duration_s=1.6)
-            node.reset_scene(_build_set_reset_payload(set_dict, all_objs, floor_z_m, drawer_top_z_m))
-            st = node.object_states.get(target_obj) or st
+            cv2.rectangle(vis_bgr, (0, 0), (w_f, 26), (12, 16, 22), -1)
+            cv2.putText(vis_bgr, hdr, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (80, 255, 180) if plan else (80, 120, 255), 1, cv2.LINE_AA)
+            ov_path = cgn_dir / f"ep{idx}_{target_obj}_cgn.png"
+            cv2.imwrite(str(ov_path), vis_bgr)
+            cgn_records.append({
+                "ep": idx,
+                "object": target_obj,
+                "in_fov": in_fov,
+                "uv": [u_px, v_px],
+                "mask_area_px": cgn_resp.get("mask_area_px", 0),
+                "sam_ms": cgn_resp.get("sam_ms", 0.0),
+                "cgn_ms": cgn_resp.get("cgn_ms", 0.0),
+                "raw_count": cgn_resp.get("raw_count", 0),
+                "passed_count": n_ok,
+                "selected": plan is not None,
+                "width_mm": round(plan.width_m * 1000.0, 1) if plan else None,
+                "tilt_deg": plan.tilt_deg if plan else None,
+                "rejects": rej,
+                "overlay": f"cgn_proposals/{ov_path.name}",
+            })
+            if plan is None:
+                res_fail = {
+                    "ep": idx, "scene_set": set_name, "object": target_obj,
+                    "azimuth_deg": round(math.degrees(az_target), 1),
+                    "tilt_deg": 0.0, "cone_src": "contact_graspnet", "cone_ok": 0, "cam_up_z": 0.0,
+                    "outcome": "CGN_NO_VALID_PLAN", "grasp_stage": "NO_CONTACT",
+                    "max_squeeze_hold_ticks": 0, "steps": 0, "max_lift_mm": 0.0,
+                    "peak_force_n": 0.0, "infer_ms_mean": 0.0, "gif": "",
+                }
+                results.append(res_fail)
+                print(f"[EP {idx}] CGN_NO_VALID_PLAN raw={cgn_resp.get('raw_count',0)} rejects={rej}", flush=True)
+                continue
+            q_open_pre = _rg2_width_to_q_rad(plan.open_width_m * 1000.0)
+            node.move_j_smooth(plan.q_pre_rad, q_open_pre, duration_s=2.4)
+        else:
+            for pre_try in range(4):
+                plan_try, rej, n_ok = pick_clean_6dof_plan(
+                    target_obj,
+                    st["pos_m"],
+                    st["quat_xyzw"],
+                    kin=kin,
+                    q_lookout_rad=q_lookout_ep,
+                    cam_pos_m=cam_pos_ep,
+                    neighbor_obstacles=neighbors,
+                    floor_z_m=floor_z_m,
+                    support_z_m=sup_z,
+                    cfg=teacher_cfg,
+                    rng=rng,
+                )
+                if plan_try is None:
+                    break
+                q_open_try = _rg2_width_to_q_rad(plan_try.open_width_m * 1000.0)
+                node.move_j_smooth(plan_try.q_pre_rad, q_open_try, duration_s=2.4)
+                f_pre = float(np.linalg.norm(node.rt_force))
+                if f_pre <= float(args.pregrasp_max_contact_n) or pre_try == 3:
+                    plan = plan_try
+                    q_open_pre = q_open_try
+                    if pre_try > 0:
+                        print(f"[EP {idx}] pre_grasp retry={pre_try} settled F={f_pre:.1f}N", flush=True)
+                    break
+                print(f"[EP {idx}] pre_grasp collision F={f_pre:.1f}N (try {pre_try+1}/4) -> resampling", flush=True)
+                node.move_j_smooth(q_lookout_ep, _rg2_width_to_q_rad(100.0), duration_s=1.6)
+                node.reset_scene(_build_set_reset_payload(set_dict, all_objs, floor_z_m, drawer_top_z_m))
+                st = node.object_states.get(target_obj) or st
 
         if plan is None:
             print(f"[EP {idx}] NO_CLEAN_PLAN rejects={rej}", flush=True)
@@ -718,6 +911,8 @@ def main() -> int:
         "results": results,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if use_cgn:
+        (cgn_dir / "cgn_summary.json").write_text(json.dumps(cgn_records, indent=2), encoding="utf-8")
     try:
         from eval.build_run_report import build_report
         report_html = build_report(out_dir, render_plots=True)
