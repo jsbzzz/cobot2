@@ -11,6 +11,8 @@ from data_gen.clean_6dof_teacher import (
     CleanTeacherConfig,
     camera_mount_metrics,
     optical_cam_up_z,
+    rg2_tip_below_tcp_m,
+    rg2_width_to_q_rad,
     sample_clean_6dof_plans,
     triage_clean_demo,
     update_live_target_from_plan,
@@ -134,3 +136,42 @@ def test_triage_separates_accepted_review_and_reject():
     assert s_rej == "REJECT"
     assert any("CAM_UP_INVERTED" in x for x in r_rej)
     assert any("PRE_GRASP_PUSH" in x for x in r_rej)
+
+    # Accidental grasp that only closes after LIFT pulls off the surface -> hard REJECT
+    s_acc, r_acc = triage_clean_demo(
+        descend_peak_force_n=0.5, descend_obj_disp_m=0.0, descend_obj_tilt_deg=0.0,
+        min_cam_up_z_seen=0.20, grasp_tilt_deg=5.0,
+        descend_ticks=50, grasp_ticks=12, lift_ticks=40,
+        grasp_secured=True, lift_succeeded=True, max_other_disp_m=0.0, peak_force_n=35.0,
+        lift_extra_rg2_close_rad=0.22,
+    )
+    assert s_acc == "REJECT"
+    assert any("LIFT_ACCIDENTAL_GRASP" in x for x in r_acc)
+
+
+def test_rg2_closed_fingertip_z_clearance_protects_thin_objects():
+    # URDF 4-bar check: closing from wide open (-0.30) to thin marker (+0.65) extends tip by ~29.6 mm
+    ext_open = rg2_tip_below_tcp_m(-0.30)
+    ext_thin = rg2_tip_below_tcp_m(rg2_width_to_q_rad(16.0))
+    assert ext_thin > 0.025 and (ext_thin - ext_open) > 0.028
+
+    kin, q_look, cam_pos = _kin_and_cam()
+    spec = OBJECT_GEOM_SPECS["large_marker"]
+    sup_z = 0.259
+    plans, rej = sample_clean_6dof_plans(
+        "large_marker",
+        (0.49, 0.06, sup_z + 0.008),
+        spec.spawn_quat_xyzw,
+        kin=kin,
+        q_lookout_rad=q_look,
+        cam_pos_m=cam_pos,
+        floor_z_m=0.099,
+        support_z_m=sup_z,
+        cfg=CleanTeacherConfig(mode="world_z_cone", half_angle_deg=18.0, num_samples=24),
+        rng=random.Random(11),
+    )
+    assert plans, f"large_marker got 0 plans; rejects={rej}"
+    for p in plans:
+        q_cls = rg2_width_to_q_rad(p.width_m * 1000.0)
+        tip_z_closed = float(p.anchor_base_m[2]) - rg2_tip_below_tcp_m(q_cls) * (-float(p.R_grasp[2, 2]))
+        assert tip_z_closed >= sup_z + 0.0029, f"closed tip penetrates drawer: tip_z={tip_z_closed:.4f} vs sup_z={sup_z}"

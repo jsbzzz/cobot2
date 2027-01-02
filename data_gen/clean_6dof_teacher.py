@@ -130,6 +130,29 @@ class CleanGraspPlan:
     local_closing_dir: np.ndarray
 
 
+def rg2_width_to_q_rad(width_mm: float) -> float:
+    """Calibrated RG2 opening [mm] -> `rg2_finger_joint` angle [rad] (`100.2 mm -> -0.5585`, `1.2 mm -> +0.8497`)."""
+    w = max(0.0, min(100.2, float(width_mm)))
+    frac = (w - 1.2) / (100.2 - 1.2)
+    return float(0.8497 + frac * (-0.5585 - 0.8497))
+
+
+def rg2_tip_below_tcp_m(q_rad: float, tcp_z_offset_m: float = 0.21043) -> float:
+    """Exact RG2 fingertip `+Z` protrusion beyond `tcp_z_offset_m` from URDF 4-bar linkage + `inner_finger.stl`.
+
+    URDF chain (`assets/m0609_rg2_d435i.urdf`):
+      `joint0 (+4.0 mm)` + `rg2_finger_joint (+125.797 mm)`
+      + outer-knuckle 4-bar `z_k(q) = 39.592*sin(q) + 38.177*cos(q) [mm]`
+      + `inner_finger.stl max_z (+52.80 mm)`.
+    Closing from `q=+0.14 rad` (64 mm) to `q=+0.65 rad` (13 mm) extends the fingertips by `+11.0 mm`
+    (`+15.5 -> +26.5 mm` below fixed TCP `210.43 mm`).
+    """
+    q = float(q_rad)
+    z_k = 0.039592 * math.sin(q) + 0.038177 * math.cos(q)
+    z_tip_l6 = 0.004 + 0.125797 + z_k + 0.05280
+    return float(z_tip_l6 - tcp_z_offset_m)
+
+
 @dataclass(frozen=True)
 class CleanDemoThresholds:
     # Hard reject boundaries (clear physical failure)
@@ -137,7 +160,8 @@ class CleanDemoThresholds:
     max_descend_obj_disp_m: float = 0.003
     max_descend_obj_tilt_deg: float = 3.0
     max_other_disp_m: float = 0.012
-    max_peak_force_n: float = 50.0
+    max_peak_force_n: float = 45.0
+    max_lift_extra_rg2_close_rad: float = 0.08  # rejects accidental grasp that only closes after LIFT clears surface
     # Review boundaries (preserved in review_candidates/ for visual inspection)
     clean_descend_force_n: float = 2.0
     review_descend_ticks: int = 135
@@ -161,6 +185,7 @@ def triage_clean_demo(
     lift_succeeded: bool,
     max_other_disp_m: float,
     peak_force_n: float,
+    lift_extra_rg2_close_rad: float = 0.0,
     th: CleanDemoThresholds = CleanDemoThresholds(),
 ) -> tuple[str, tuple[str, ...]]:
     """Classify an episode into `'ACCEPTED' | 'REVIEW' | 'REJECT'` with explicit reasons."""
@@ -182,6 +207,10 @@ def triage_clean_demo(
         reject_reasons.append(f"NEIGHBOR_BUMP({max_other_disp_m*1000:.1f}mm>{th.max_other_disp_m*1000:.1f}mm)")
     if peak_force_n > th.max_peak_force_n:
         reject_reasons.append(f"FORCE_EXCEEDED({peak_force_n:.1f}N>{th.max_peak_force_n:.1f}N)")
+    if lift_extra_rg2_close_rad > th.max_lift_extra_rg2_close_rad:
+        reject_reasons.append(
+            f"LIFT_ACCIDENTAL_GRASP(d_rg2={lift_extra_rg2_close_rad:+.3f}>{th.max_lift_extra_rg2_close_rad:.2f})"
+        )
 
     if descend_ticks > th.review_descend_ticks:
         review_reasons.append(f"SLOW_DESCEND({descend_ticks}f)")
@@ -335,7 +364,13 @@ def sample_clean_6dof_plans(
         z_span = min(cfg.cyl_height_span_m, 0.25 * height_m)
         gz_jit = r.uniform(-z_span, 0.0 if (spec.mode == "mug_rim" and tilt_deg < 38.0) else z_span)
         grasp_z_m = min(top_z_m - top_margin_m, sup_z + base_gz_m + gz_jit)
-        grasp_z_m = max(sup_z + min(0.026 if tilt_deg >= 45.0 else 0.010, 0.35 * height_m), grasp_z_m)
+        # Account for RG2 4-bar fingertip +Z extension at the target closed width so closing
+        # during GRASP clears the support surface by >= 3 mm instead of jamming on the table/drawer.
+        q_closed_est = rg2_width_to_q_rad(eff_width_m * 1000.0)
+        tip_ext_closed_m = max(0.0, rg2_tip_below_tcp_m(q_closed_est))
+        closed_tip_min_z_m = sup_z + tip_ext_closed_m * max(0.0, -float(app_ax[2])) + 0.003
+        min_geom_z_m = sup_z + min(0.026 if tilt_deg >= 45.0 else 0.010, 0.35 * height_m)
+        grasp_z_m = max(min_geom_z_m, closed_tip_min_z_m, grasp_z_m)
 
         if spec.mode == "symmetric":
             cyaw = r.uniform(0.0, math.pi)

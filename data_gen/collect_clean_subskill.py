@@ -276,6 +276,7 @@ def main() -> int:
     parser.add_argument("--action-space", choices=("delta_tcp", "delta_tcp_local"), default="delta_tcp_local")
     parser.add_argument("--objects", type=str, default="", help="Optional comma-separated object allowlist")
     parser.add_argument("--closing-yaw-jitter-deg", type=float, default=10.0)
+    parser.add_argument("--max-peak-force-n", type=float, default=50.0, help="Hard peak contact force abort threshold [N]")
     parser.add_argument("--randomize-dr", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
@@ -313,7 +314,7 @@ def main() -> int:
         closing_yaw_jitter_deg=float(args.closing_yaw_jitter_deg),
         max_j6_abs_deg=(float(args.max_j6_abs_deg) if args.max_j6_abs_deg > 0 else None),
     )
-    gate_th = CleanDemoThresholds()
+    gate_th = CleanDemoThresholds(max_peak_force_n=float(args.max_peak_force_n))
     rng = random.Random(args.seed)
     dt = 1.0 / max(1.0, float(args.fps))
     phase_vocab = ("DESCEND", "GRASP", "LIFT")
@@ -427,6 +428,9 @@ def main() -> int:
         lift_hold_ticks = 0
         lift_dbg_printed = False
         max_lift_mm = 0.0
+        prev_rg2_act = q_open
+        rg2_at_grasp_end: Optional[float] = None
+        rg2_max_in_lift = -1.0
         phase_ticks = {"DESCEND": 0, "GRASP": 0, "LIFT": 0}
 
         phase = "DESCEND"
@@ -502,21 +506,30 @@ def main() -> int:
                 rg2_target = min(0.8497, rg2_act + args.sqz_bias_rad)
                 rg2_cmd_cur = min(0.8497, max(rg2_cmd_cur, min(rg2_cmd_cur + 0.055, rg2_target)))
                 act7 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, rg2_cmd_cur], dtype=np.float64)
-                if (rg2_cmd_cur - rg2_act) >= 0.025 and fn >= 2.5:
+                # Require fingers to actually stall on the object (|d_rg2| <= 0.008 rad/tick) so
+                # GRASP does not exit prematurely into LIFT while fingers are still closing.
+                rg2_vel = abs(rg2_act - prev_rg2_act)
+                if (rg2_cmd_cur - rg2_act) >= 0.025 and fn >= 2.0 and rg2_vel <= 0.008:
                     squeeze_ticks += 1
-                    if squeeze_ticks >= 8:
+                    if squeeze_ticks >= 6:
                         grasp_secured = True
+                        rg2_at_grasp_end = float(rg2_act)
+                        rg2_max_in_lift = float(rg2_act)
                         phase = "LIFT"
                         lift_goal_p = T_ref[:3, 3].copy() + np.array([0.0, 0.0, 0.110])
                         lift_goal_R = T_ref[:3, :3].copy()
                         tcp_z_lift_start = float(T_cur[2, 3])
                         lift_hold_ticks = 0
+                else:
+                    squeeze_ticks = 0
                 if phase_ticks["GRASP"] >= args.grasp_max_ticks and not grasp_secured:
                     abort_reason = "GRASP_CEILING"
                     break
 
             else:  # LIFT
                 assert lift_goal_p is not None and lift_goal_R is not None
+                if phase_ticks["LIFT"] <= 15:
+                    rg2_max_in_lift = max(rg2_max_in_lift, float(rg2_act))
                 err_p = lift_goal_p - T_ref[:3, 3]
                 dist_p = float(np.linalg.norm(err_p))
                 if not lift_dbg_printed and float(T_cur[2, 3] - lift_goal_p[2]) > 0.040:
@@ -571,9 +584,15 @@ def main() -> int:
                 abort_reason = f"FORCE_EXCEEDED({fn:.1f}N)"
                 break
 
+            prev_rg2_act = float(rg2_act)
             node.spin_for(max(0.0, dt - (time.monotonic() - t_tick)))
 
         other_disp = _max_other_disp_m(states_before, node.object_states, target_obj)
+        lift_extra_rg2 = (
+            max(0.0, float(rg2_max_in_lift - rg2_at_grasp_end))
+            if rg2_at_grasp_end is not None
+            else 0.0
+        )
         verdict, reasons = triage_clean_demo(
             descend_peak_force_n=desc_peak_f,
             descend_obj_disp_m=desc_obj_disp,
@@ -587,6 +606,7 @@ def main() -> int:
             lift_succeeded=lift_succeeded,
             max_other_disp_m=other_disp,
             peak_force_n=peak_f,
+            lift_extra_rg2_close_rad=lift_extra_rg2,
             th=gate_th,
         )
         all_reasons = ([abort_reason] if abort_reason else []) + list(reasons)

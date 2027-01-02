@@ -34,7 +34,13 @@ from std_msgs.msg import Float64, Float64MultiArray, String
 import yaml
 
 from data_gen.action_space import rotmat_to_zyz_rad
-from data_gen.clean_6dof_teacher import CleanTeacherConfig, optical_cam_up_z, pick_clean_6dof_plan
+from data_gen.clean_6dof_teacher import (
+    CleanTeacherConfig,
+    optical_cam_up_z,
+    pick_clean_6dof_plan,
+    rg2_tip_below_tcp_m,
+    rg2_width_to_q_rad,
+)
 from data_gen.delta_tcp_safety import DeltaTcpSafetyWrapper, ServoSafetyConfig
 from data_gen.grasp_expert_6dof import OBJECT_GEOM_SPECS
 from data_gen.target_vec import TargetNoiseConfig, compute_target_vec7, quat_xyzw_to_approach_axis
@@ -267,6 +273,9 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int, default=260)
     parser.add_argument("--fps", type=float, default=10.0)
     parser.add_argument("--safety-max-force-n", type=float, default=55.0)
+    parser.add_argument("--max-rg2-squeeze-rad", type=float, default=0.18, help="Cap rg2_cmd <= rg2_actual + cap (models real RG2 force-limited grip; <=0 disables)")
+    parser.add_argument("--min-surface-clearance-m", type=float, default=0.014, help="Min TCP Z above support surface (models zones_real min_z_mm; <=0 disables)")
+    parser.add_argument("--pregrasp-max-contact-n", type=float, default=5.0, help="Resample pre_grasp plan if t=0 contact force exceeds this threshold")
     parser.add_argument("--bias-pos-m", type=float, default=0.008)
     parser.add_argument("--bias-rot-deg", type=float, default=4.0)
     parser.add_argument(
@@ -302,8 +311,16 @@ def main() -> int:
 
     urdf_path = Path(__file__).resolve().parent.parent / "assets" / "m0609_rg2_d435i.urdf"
     kin = M0609Kinematics(urdf_path, tcp_z_offset_m=0.21043, end_link="link_6")
-    wrapper = DeltaTcpSafetyWrapper(kin, ServoSafetyConfig(action_frame=args.action_frame))
-    print(f"[EVAL] action_frame={args.action_frame} servo_ref={args.servo_ref}", flush=True)
+    sqz_cap = float(args.max_rg2_squeeze_rad) if float(args.max_rg2_squeeze_rad) > 0.0 else None
+    wrapper = DeltaTcpSafetyWrapper(
+        kin,
+        ServoSafetyConfig(action_frame=args.action_frame, max_rg2_squeeze_rad=sqz_cap),
+    )
+    print(
+        f"[EVAL] action_frame={args.action_frame} servo_ref={args.servo_ref} "
+        f"sqz_cap={sqz_cap} min_surf_clr={args.min_surface_clearance_m:.3f}m",
+        flush=True,
+    )
     q_lookout = np.radians([0.0, -5.0, 80.0, 0.0, 105.0, 0.0])
 
     rclpy.init()
@@ -357,19 +374,40 @@ def main() -> int:
                 orad = max(0.032, 0.5 * max(ospec.width_mm, ospec.side_width_mm) * 0.001)
             neighbors.append((np.asarray(op, dtype=np.float64), orad))
 
-        plan, rej, n_ok = pick_clean_6dof_plan(
-            target_obj,
-            st["pos_m"],
-            st["quat_xyzw"],
-            kin=kin,
-            q_lookout_rad=q_lookout_ep,
-            cam_pos_m=cam_pos_ep,
-            neighbor_obstacles=neighbors,
-            floor_z_m=floor_z_m,
-            support_z_m=sup_z,
-            cfg=teacher_cfg,
-            rng=rng,
-        )
+        plan = None
+        rej: dict[str, int] = {}
+        n_ok = 0
+        q_open_pre = 0.0
+        for pre_try in range(4):
+            plan_try, rej, n_ok = pick_clean_6dof_plan(
+                target_obj,
+                st["pos_m"],
+                st["quat_xyzw"],
+                kin=kin,
+                q_lookout_rad=q_lookout_ep,
+                cam_pos_m=cam_pos_ep,
+                neighbor_obstacles=neighbors,
+                floor_z_m=floor_z_m,
+                support_z_m=sup_z,
+                cfg=teacher_cfg,
+                rng=rng,
+            )
+            if plan_try is None:
+                break
+            q_open_try = _rg2_width_to_q_rad(plan_try.open_width_m * 1000.0)
+            node.move_j_smooth(plan_try.q_pre_rad, q_open_try, duration_s=2.4)
+            f_pre = float(np.linalg.norm(node.rt_force))
+            if f_pre <= float(args.pregrasp_max_contact_n) or pre_try == 3:
+                plan = plan_try
+                q_open_pre = q_open_try
+                if pre_try > 0:
+                    print(f"[EP {idx}] pre_grasp retry={pre_try} settled F={f_pre:.1f}N", flush=True)
+                break
+            print(f"[EP {idx}] pre_grasp collision F={f_pre:.1f}N (try {pre_try+1}/4) -> resampling", flush=True)
+            node.move_j_smooth(q_lookout_ep, _rg2_width_to_q_rad(100.0), duration_s=1.6)
+            node.reset_scene(_build_set_reset_payload(set_dict, all_objs, floor_z_m, drawer_top_z_m))
+            st = node.object_states.get(target_obj) or st
+
         if plan is None:
             print(f"[EP {idx}] NO_CLEAN_PLAN rejects={rej}", flush=True)
             continue
@@ -380,11 +418,18 @@ def main() -> int:
         cand_quat_upright = tuple(Rotation.from_matrix(R_grasp).as_quat().tolist())
         print(f"[EP {idx}] plan src={plan.source} tilt={plan.tilt_deg:.1f}deg j6={plan.j6_deg:.1f}deg cam_up_z={plan.cam_up_z:+.3f} n_ok={n_ok}", flush=True)
 
-        q_open_pre = _rg2_width_to_q_rad(plan.open_width_m * 1000.0)
-        node.move_j_smooth(q_pre, q_open_pre, duration_s=2.4)
         _http_json(f"{args.policy_url}/reset", {})
         wrapper.reset(q_open_pre)
         q_ref_cmd = q_pre.copy()
+        ep_min_z_m = None
+        if float(args.min_surface_clearance_m) > 0.0:
+            q_cls_ep = rg2_width_to_q_rad(plan.width_m * 1000.0)
+            tip_ext_ep = max(0.0, rg2_tip_below_tcp_m(q_cls_ep))
+            # Dynamic closed-fingertip floor clearance (at least user min_surface_clearance_m)
+            ep_min_z_m = sup_z + max(
+                float(args.min_surface_clearance_m),
+                tip_ext_ep * max(0.0, -float(R_grasp[2, 2])) + 0.002,
+            )
 
         obj_start_xyz = np.asarray(node.object_poses[target_obj][:3], dtype=np.float64)
         other_start_xyz = {
@@ -407,11 +452,26 @@ def main() -> int:
         noise_cfg = TargetNoiseConfig(bias_pos_m=args.bias_pos_m, bias_rot_deg=args.bias_rot_deg)
 
         # Sample one episode-fixed perception bias on the target (simulates real grasp_estimator)
+        # Clamp noisy perceived Z above physical support surface (matches real perception min_z_mm guard).
+        anchor_eval_m = anchor_m.copy()
+        app_eval_dir = app_dir_base.copy()
         if env_dim == 7:
-            # Dummy 1-step call just to draw consistent bias offset? Compute directly per step via fixed seed!
-            bias_vec_seed = args.seed * 1000 + idx
-        else:
-            bias_vec_seed = 0
+            bias_rng = random.Random(args.seed * 1000 + idx)
+            if args.bias_pos_m > 0.0:
+                anchor_eval_m = anchor_m + np.array(
+                    [bias_rng.uniform(-args.bias_pos_m, args.bias_pos_m) for _ in range(3)],
+                    dtype=np.float64,
+                )
+                if ep_min_z_m is not None:
+                    anchor_eval_m[2] = max(float(anchor_eval_m[2]), ep_min_z_m)
+            if args.bias_rot_deg > 0.0:
+                axis_r = np.array([bias_rng.gauss(0.0, 1.0) for _ in range(3)], dtype=np.float64)
+                n_ax = float(np.linalg.norm(axis_r))
+                if n_ax > 1e-6:
+                    ang_r = math.radians(bias_rng.uniform(-args.bias_rot_deg, args.bias_rot_deg))
+                    app_eval_dir = Rotation.from_rotvec((axis_r / n_ax) * ang_r).apply(app_dir_base)
+                    app_eval_dir /= max(1e-9, float(np.linalg.norm(app_eval_dir)))
+        zero_noise_cfg = TargetNoiseConfig(bias_pos_m=0.0, bias_rot_deg=0.0, jitter_pos_m=0.0, jitter_rot_deg=0.0)
 
         traj_rows: list[dict[str, Any]] = []
         gif_frames: list[PILImage.Image] = []
@@ -438,14 +498,14 @@ def main() -> int:
             }
             if env_dim == 7:
                 v7, _ = compute_target_vec7(
-                    tcp6, anchor_m, app_dir_base, plan.width_m, noise_cfg=noise_cfg, rng=random.Random(bias_vec_seed)
+                    tcp6, anchor_eval_m, app_eval_dir, plan.width_m, noise_cfg=zero_noise_cfg, rng=None
                 )
                 req["env_state"] = [float(v) for v in v7[0]]
 
             resp = _http_json(f"{args.policy_url}/predict", req)
             act = np.asarray(resp["action"], dtype=np.float64)
             q_servo_in = q_ref_cmd if args.servo_ref == "q_cmd" else q_act
-            safe = wrapper.step(act, q_servo_in, rg2_act)
+            safe = wrapper.step(act, q_servo_in, rg2_act, min_z_override_m=ep_min_z_m)
             # Keep command lead bounded relative to measured joint state (prevents runaway on contact)
             q_next = np.clip(safe.q_cmd_rad, q_act - 0.12, q_act + 0.12)
             q_ref_cmd = q_next.copy()

@@ -58,6 +58,7 @@ class ServoSafetyConfig:
     rg2_min_rad: float = -0.5585        # fully open
     rg2_max_rad: float = 0.8497         # real RG2 full close (~1.2 mm)
     max_rg2_step_rad: float = 0.06      # ~0.567 rad/s @ 10 Hz
+    max_rg2_squeeze_rad: float | None = None  # optional cap above rg2_actual_rad (models RG2 force-limited grip)
     action_frame: str = "base"          # "base" (legacy delta_tcp) | "tcp_local" (delta_tcp_local)
 
 
@@ -108,6 +109,8 @@ class DeltaTcpSafetyWrapper:
         action7: np.ndarray,
         q_actual_rad: np.ndarray,
         rg2_actual_rad: float,
+        *,
+        min_z_override_m: float | None = None,
     ) -> DeltaTcpSafetyResult:
         """Convert `[dx, dy, dz, rx, ry, rz, rg2_target]` into a safe joint target."""
         q_act = np.asarray(q_actual_rad, dtype=np.float64)
@@ -166,12 +169,20 @@ class DeltaTcpSafetyWrapper:
                 s = self.cfg.workspace_max_radius_m / r_xy
                 p_clamped[0] *= s
                 p_clamped[1] *= s
-            p_clamped[2] = float(np.clip(p_clamped[2], self.cfg.workspace_min_z_m, self.cfg.workspace_max_z_m))
+            eff_min_z = self.cfg.workspace_min_z_m
+            if min_z_override_m is not None and math.isfinite(float(min_z_override_m)):
+                eff_min_z = max(eff_min_z, float(min_z_override_m))
+            p_clamped[2] = float(np.clip(p_clamped[2], eff_min_z, self.cfg.workspace_max_z_m))
         else:
             lo = np.asarray(self.cfg.workspace_min_m, dtype=np.float64)
+            if min_z_override_m is not None and math.isfinite(float(min_z_override_m)):
+                lo = lo.copy()
+                lo[2] = max(float(lo[2]), float(min_z_override_m))
             hi = np.asarray(self.cfg.workspace_max_m, dtype=np.float64)
             p_clamped = np.clip(p_des, lo, hi)
         if not np.allclose(p_clamped, p_des, atol=1e-9):
+            if min_z_override_m is not None and p_des[2] < float(min_z_override_m) - 1e-9:
+                flags.append("SURFACE_Z_CLAMP")
             flags.append("WORKSPACE_CLAMP")
         p_des = p_clamped
 
@@ -223,6 +234,12 @@ class DeltaTcpSafetyWrapper:
             flags.append("RG2_RATE_CLAMP")
         else:
             rg2_cmd = rg2_tgt
+        # Force-limited RG2 invariant: prevent unbounded position-PD crush once fingers stall on object
+        if self.cfg.max_rg2_squeeze_rad is not None and self.cfg.max_rg2_squeeze_rad > 0.0:
+            max_allowed = float(rg2_actual_rad) + float(self.cfg.max_rg2_squeeze_rad)
+            if rg2_cmd > max_allowed:
+                rg2_cmd = max_allowed
+                flags.append("RG2_SQUEEZE_CLAMP")
         self._last_rg2_cmd = rg2_cmd
 
         return DeltaTcpSafetyResult(
